@@ -250,12 +250,48 @@ class Runner:
         raise PrepError("发布页打不开")
 
     # ---------------- 1. 上传视频 ----------------
+    def _click_continue_upload(self) -> bool:
+        """视频超 500M 时企鹅号会弹提示框（「确认」会取消，必须点「继续上传」才会继续传）。"""
+        r = self.ev("""(() => {
+            const ds = [...document.querySelectorAll('.omui-dialog')].filter(e => window.__qe.vis(e));
+            for (let i = ds.length - 1; i >= 0; i--) {
+                const d = ds[i];
+                const txt = d.innerText || '';
+                if (!txt.includes('继续上传')) continue;
+                const b = [...d.querySelectorAll('button')].find(x => window.__qe.vis(x) && (x.innerText || '').trim() === '继续上传');
+                if (!b) continue;
+                if (window.__qe.bad((b.innerText || '').trim())) return 'forbidden';
+                b.scrollIntoView({block: 'center'});
+                b.click();
+                return 'clicked';
+            }
+            return '';
+        })()""")
+        return r == "clicked"
+
     def upload(self, videos) -> None:
         self.page.set_files("input[type=file]", [v.path for v in videos])
         want = [v.title for v in videos]
         self.log(f"传 {len(videos)} 条视频…")
-        self.wait("(() => { const w = %s; const have = window.__qe.tabs().map(e => (e.innerText||'').trim());"
-                  " return w.every(t => have.includes(t)); })()" % _js_list(want), 120, "每条视频的小页签出来")
+        check_js = (
+            "(() => { const w = %s; const have = window.__qe.tabs().map(e => (e.innerText||'').trim());"
+            " return w.every(t => have.includes(t)); })()" % _js_list(want)
+        )
+        end = time.time() + 120
+        while time.time() < end:
+            self._chk()
+            self.awake()
+            try:
+                if self._click_continue_upload():
+                    self.log("检测到视频超 500M 提示，已自动点「继续上传」")
+                    self.sleep(0.8)
+                    continue
+                if self.ev(check_js):
+                    return
+            except CdpError:
+                pass
+            time.sleep(0.5)
+        raise PrepError("等不到每条视频的小页签出来(等了 120 秒)")
 
     def select_tab(self, title: str):
         r = self.ev("""((w) => { const e = window.__qe.tabs().find(e => (e.innerText||'').trim() === w); if (!e) return false; e.click(); return true; })(%r)""" % title)
@@ -273,6 +309,13 @@ class Runner:
         while time.time() < end:
             self._chk()
             self.awake()
+            try:
+                if self._click_continue_upload():
+                    self.log("检测到视频超 500M 提示，已自动点「继续上传」")
+                    self.sleep(0.8)
+                    continue
+            except CdpError:
+                pass
             st = self.ev("""(() => { const f = [...document.querySelectorAll('.omui-inputautogrowing__inner')].find(e => window.__qe.vis(e));
                 const box = f && f.closest('.omui-panel');
                 const t = (box || document.body).innerText || '';

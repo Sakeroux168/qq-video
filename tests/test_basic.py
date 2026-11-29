@@ -9347,6 +9347,48 @@ def test_multidash_override_and_waitdone(tmp: Path):
           and by_t["2027 昆明小升初周期较长 (2) (2)"].png.endswith("图片修改需求 (5) (2) (2).png"),
           f"带单层/多层「 (2)」后缀的教育视频自动配上无后缀封面工具文件夹 -> {[(v.title, v.png) for v in vs_edu]}")
 
+    # 5. 创作罐头超 500M 弹窗自动点「继续上传」
+    from qe import prepare as P
+    logs_500 = []
+    state = {"dlg_open": True, "tabs_ready": False, "uploaded": False}
+
+    class FakePage500:
+        def set_files(self, sel, files, index=0):
+            state["files"] = list(files)
+
+        def ev(self, js, timeout=20):
+            if js == P._JS_LIB:
+                return None
+            if "继续上传" in js:
+                if state["dlg_open"]:
+                    state["dlg_open"] = False
+                    state["tabs_ready"] = True
+                    return "clicked"
+                return ""
+            if "window.__qe.tabs()" in js:
+                return state["tabs_ready"]
+            if "视频添加成功" in js:
+                return "ok" if state["uploaded"] else "wait"
+            return None
+
+    r500 = object.__new__(P.Runner)
+    r500.log = logs_500.append
+    r500.stopped = lambda: False
+    r500.page = FakePage500()
+    r500.awake = lambda force=False: None
+    r500.sleep = lambda s: None
+    v500 = F.Video(path=str(tmp / "big.mp4"), title="超大教育片", account="家长研习空间", employee="没分人", date="11.29")
+    r500.upload([v500])
+    check(not state["dlg_open"] and state["tabs_ready"] and any("继续上传" in x for x in logs_500),
+          f"超过 500M 弹窗在 upload 阶段自动点「继续上传」并继续等页签 -> {logs_500}")
+    # wait_uploaded 期间如果再次弹出也能自动点掉
+    state["dlg_open"] = True
+    state["uploaded"] = True
+    logs_500.clear()
+    r500.wait_uploaded("超大教育片")
+    check(not state["dlg_open"] and any("继续上传" in x for x in logs_500),
+          f"wait_uploaded 期间遇到 500M 弹窗同样自动点「继续上传」 -> {logs_500}")
+
 
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
