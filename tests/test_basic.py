@@ -9326,7 +9326,7 @@ def test_multidash_override_and_waitdone(tmp: Path):
           f"聊天一句话「把三角洲拦下的放行发了」成功补发 -> {r_rel}")
     apiacc.save([])
 
-    # 4. 教育号视频带「 (2)」副本后缀时自动匹配无后缀封面工具文件夹
+    # 4. 教育号视频带「 (2)」「 (2) (2)」副本后缀时自动匹配无后缀封面工具文件夹（含多层括号的「图片修改需求 (5) (2) (2).png」）
     edu_d = tmp / "edu_copy2" / "研习社"
     cov_d = edu_d / "0-6_岁养育开销居高不下"
     cov_d.mkdir(parents=True)
@@ -9334,10 +9334,18 @@ def test_multidash_override_and_waitdone(tmp: Path):
     (edu_d / "0-6 岁养育开销居高不下 (2).jpg").write_bytes(b"j")
     from PIL import Image
     Image.new("RGB", (1280, 720), (10, 20, 30)).save(cov_d / "横屏16x9.png")
+    cov_d2 = edu_d / "2027_昆明小升初周期较长"
+    cov_d2.mkdir(parents=True)
+    (edu_d / "2027 昆明小升初周期较长 (2) (2).mp4").write_bytes(b"v")
+    (edu_d / "2027 昆明小升初周期较长 (2) (2).jpg").write_bytes(b"j")
+    Image.new("RGB", (1280, 720), (30, 40, 50)).save(cov_d2 / "图片修改需求 (5) (2) (2).png")
     from qe import folders as F
     vs_edu = F.scan_account(str(edu_d), "家长研习空间", "11.29")
-    check(len(vs_edu) == 1 and vs_edu[0].png.endswith("横屏16x9.png"),
-          f"带「 (2)」后缀的教育视频自动配上无后缀封面工具文件夹 -> {vs_edu[0].png if vs_edu else None}")
+    by_t = {v.title: v for v in vs_edu}
+    check(len(vs_edu) == 2
+          and by_t["0-6 岁养育开销居高不下 (2)"].png.endswith("横屏16x9.png")
+          and by_t["2027 昆明小升初周期较长 (2) (2)"].png.endswith("图片修改需求 (5) (2) (2).png"),
+          f"带单层/多层「 (2)」后缀的教育视频自动配上无后缀封面工具文件夹 -> {[(v.title, v.png) for v in vs_edu]}")
 
 
 if __name__ == "__main__":
