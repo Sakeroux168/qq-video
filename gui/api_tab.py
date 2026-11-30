@@ -1202,7 +1202,7 @@ class ApiTab(QWidget):
             if not gamecheck.account_game(nick) or s.batch_ok(nick, day):
                 continue
             n = sum(1 for i in idx if gamecheck.alien(nick, self.videos[i].title))
-            if n >= 3 or (n and n * 10 > len(idx)):
+            if gamecheck.is_batch_blocked(n, len(idx)):
                 out[nick] = n
         old, self._blocked = self._blocked, out
         for nick in {k for k in set(old) | set(out) if old.get(k) != out.get(k)}:   # 变了的号:那几行和号那一行重画
@@ -2999,34 +2999,8 @@ class ApiTab(QWidget):
                     quiet=quiet, kind="quiet" if quiet else ("deep" if deep else "check"), accounts=accs)
 
     def _ai_games_vs(self, vs_list, emit, stopped) -> int:
-        if not self.st.get("game_ai_check", True):
-            return 0
-        from qe import aiconf, gamecheck
-        key = aiconf.text(self.st)                    # 填了「自己的模型」就问它
-        if not key.key:
-            return 0
-        by: dict[str, list] = {}
-        for v in vs_list:
-            if gamecheck.need_ai(v.account, v.title):
-                by.setdefault(v.account, []).append(v)
-        if by:
-            emit(PROGRESS, f"问 AI 这些标题是哪个游戏的 · {sum(map(len, by.values()))} 条…")
-        n = 0
-        for nick, part_all in by.items():
-            for k in range(0, len(part_all), 40):
-                if stopped():
-                    return n
-                part = part_all[k:k + 40]
-                try:
-                    got = gamecheck.ask_ai(gamecheck.account_game(nick), [v.title for v in part], key)
-                except Exception as e:
-                    emit(-1, f"AI 判断是哪个游戏没成({str(e)[:60]}),这次只按关键词查")
-                    return n
-                gamecheck.store().set_ai(got)
-                n += len(got)
-                for v in part:
-                    emit(v, "")
-        return n
+        # 用户 2026-11-30：停用 AI 看标题猜游戏，仅由程序按标题关键词精准识别
+        return 0
 
     def _ai_games(self, rows: list[int], emit, stopped) -> int:
         """关键词看不出是哪个游戏的标题(「哈哈哈」「G镇六个苟分点」),按号一批问 AI(百炼),答案记在 游戏判断.json。

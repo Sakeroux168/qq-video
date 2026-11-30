@@ -3636,9 +3636,6 @@ class MainWindow(QMainWindow):
         k_long = QCheckBox("查超过 10 分钟的视频：超过 10 分钟默认先不发，觉得可以发右键「时长没问题」放行")
         k_long.setChecked(bool(self.st.get("long_check", True)))
         f_chk.addRow("", k_long)
-        k_game_ai = QCheckBox("串游戏 AI 判断：标题看不出是哪个游戏时问 AI 防止放错号（16 个号）")
-        k_game_ai.setChecked(bool(self.st.get("game_ai_check", True)))
-        f_chk.addRow("", k_game_ai)
         outer.addWidget(g_chk)
 
         g2 = QGroupBox("接口发(16 个游戏 / 动漫号)")
@@ -3935,7 +3932,7 @@ class MainWindow(QMainWindow):
             batch_size=sp.value(), ai_key=e_key.text().strip(),
             sharp_check=k_sharp.isChecked(),
             crop_check=k_crop.isChecked(), outro_check=k_outro.isChecked(), audio_check=k_audio.isChecked(),
-            long_check=k_long.isChecked(), game_ai_check=k_game_ai.isChecked(),
+            long_check=k_long.isChecked(), game_ai_check=False,
             bad_cover_auto=k_bad_cov.isChecked(),
             bad_cover_dir=e_bad_dir.text().strip() or DEFAULTS["bad_cover_dir"],
             api_threads=sp_thr.value(), api_per_acc=sp_per.value(), quota_open=k_gate.isChecked(),

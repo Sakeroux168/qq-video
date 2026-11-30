@@ -34,7 +34,6 @@ CHECK_LABELS = [
     ("outro_check", "求关注结尾"),
     ("audio_check", "无声音检查"),
     ("long_check", "超过10分钟"),
-    ("game_ai_check", "AI查串游戏"),
 ]
 
 
@@ -101,6 +100,8 @@ def snapshot_accounts(
     for wf in prep.get("waiting_folders") or []:
         wait_map.setdefault(wf["account"], []).append(wf)
     skip_set = set(watch.skip_accounts) if watch is not None else set()
+    batch_blocks = dict(watch.batch_game_blocks) if watch is not None else {}
+    md_s = str(prep.get("md") or _day_to_md(day_iso))
 
     out: list[dict[str, Any]] = []
     for a in _load_enabled_api_accounts(deps):
@@ -110,6 +111,9 @@ def snapshot_accounts(
         sent = int(sent_now.get(nick, 0))
         q = int(plan.quota_on(st, nick, day_iso) or 0)
         is_free = bool(st.get("quota_open", False) or plan.is_free(st, nick))
+        blk = batch_blocks.get(nick)
+        if blk and gamecheck.store().batch_ok(nick, md_s):
+            blk = None
         if nick in skip_set:
             out.append({
                 "account": nick, "status": "idle", "stage": "已跳过",
@@ -122,6 +126,15 @@ def snapshot_accounts(
                 "account": nick, "status": "done", "stage": "已发满",
                 "sent": sent, "target": t_val, "ready_count": 0,
                 "detail": f"今日已完成 {sent}/{t_val} 条", "skipped": 0, "outro_cut": 0, "failed": 0,
+            })
+        elif blk is not None:
+            hn = len(blk.get("hits") or [])
+            tn = int(blk.get("total_count") or 0)
+            out.append({
+                "account": nick, "status": "error", "stage": "整批拦下",
+                "sent": sent, "target": (0 if is_free else q), "ready_count": 0,
+                "detail": f"关键词疑似串游戏（{hn}/{tn} 条），请在左侧战报拍板",
+                "skipped": tn, "outro_cut": 0, "failed": 0,
             })
         elif nick in ready_map:
             rinfo = ready_map[nick]
@@ -208,6 +221,7 @@ class WatchState:
     total_cleaned: int = 0
     waiting_summary: list[dict[str, Any]] = field(default_factory=list)
     undated_summary: list[dict[str, Any]] = field(default_factory=list)
+    batch_game_blocks: dict[str, dict[str, Any]] = field(default_factory=dict)
     recent_notes: list[str] = field(default_factory=list)
 
     def skip_account(self, nick: str, on: bool = True) -> None:
@@ -683,7 +697,8 @@ def _check_video_issues(
     # 6) 串游戏本地关键词（标题里明明白白写了别的游戏名）
     gw = gamecheck.alien(v.account, v.title)
     if gw:
-        reasons.append(f"标题像是《{gw}》的(串游戏)")
+        own_g = gamecheck.account_game(v.account)
+        reasons.append(f"标题提到《{gw}》（不是《{own_g}》）" if own_g else f"标题提到《{gw}》")
 
     needs_vert = bool(c.get("landscape") or c.get("squarish"))
     return c, reasons, needs_vert, outro_plan
@@ -1021,6 +1036,7 @@ def run(
     explicit_videos: list[apisrc.ApiVideo] | None = None,
     watch: WatchState | None = None,
     ignore_platform_words: bool = False,
+    skip_batch_game_guard: bool = False,
 ) -> dict[str, Any]:
     """执行 16 个号全链路自动驾驶（6 阶段），返回结构化战报 dict。"""
     deps = deps or {}
@@ -1151,14 +1167,72 @@ def run(
             if nt:
                 sent_title_keys.setdefault(str(r.get("account") or ""), set()).add(nt)
 
-    # ②/⑥ 发前检查（严格按设置 6 项开关）
+    # ②/⑥ 发前检查（严格按设置开关 + 纯程序关键词串游戏分级拦截）
     ff = deps.get("ffmpeg_path") or vertical.ffmpeg_path()
     words = [] if ignore_platform_words else (st.get("api_platform_words") or None)
     skipped_items: list[dict[str, Any]] = []
+    batch_game_blocks: list[dict[str, Any]] = []
     clean_vs: list[apisrc.ApiVideo] = []
     needs_vert_ids: set[int] = set()
     outro_plans: dict[int, dict] = {}
     seen_batch_titles: dict[str, set[str]] = {}
+
+    # ②a 先按账号跑纯程序关键词整批预检（命中 >= 3 条 或 >= 2 条且 >= 20% 整批停住并生成拍板专卡，不占单条清单）
+    if not skip_batch_game_guard and cand_vs and not (stopped and stopped()):
+        by_acc_all: dict[str, list[apisrc.ApiVideo]] = {}
+        for v in cand_vs:
+            by_acc_all.setdefault(v.account, []).append(v)
+        blocked_accs: set[str] = set()
+        for nick, vs_acc in by_acc_all.items():
+            own_g = gamecheck.account_game(nick)
+            if not own_g or gamecheck.store().batch_ok(nick, md):
+                continue
+            hits = [(v, gamecheck.alien(nick, v.title)) for v in vs_acc]
+            hits = [(v, g) for v, g in hits if g]
+            if gamecheck.is_batch_blocked(len(hits), len(vs_acc)):
+                blocked_accs.add(nick)
+                hit_ids = {id(v) for v, _g in hits}
+                folder_p = os.path.dirname(vs_acc[0].path) if vs_acc else ""
+                blk = {
+                    "account": nick,
+                    "own_game": own_g,
+                    "folder": folder_p,
+                    "folder_name": os.path.basename(folder_p) if folder_p else "",
+                    "total_count": len(vs_acc),
+                    "hits": [
+                        {
+                            "account": nick,
+                            "title": v.title,
+                            "path": v.path,
+                            "alien_game": g,
+                            "target_account": gamecheck.account_of_game(g),
+                        }
+                        for v, g in hits
+                    ],
+                    "all_items": [{"account": nick, "title": v.title, "path": v.path} for v in vs_acc],
+                    "clean_items": [{"account": nick, "title": v.title, "path": v.path} for v in vs_acc if id(v) not in hit_ids],
+                    "day_iso": day_iso,
+                    "md": md,
+                }
+                batch_game_blocks.append(blk)
+                aplog.write(
+                    "②检查",
+                    f"关键词串游戏整批拦截（{len(hits)}/{len(vs_acc)} 条标题含别的游戏名），暂停该号待拍板",
+                    level="WARN", account=nick, day_iso=day_iso,
+                )
+                _set_acc(
+                    nick, status="error", stage="整批拦下",
+                    detail=f"关键词疑似串游戏（{len(hits)}/{len(vs_acc)} 条），请在左侧战报拍板",
+                    skip_delta=len(vs_acc),
+                )
+                if watch is not None:
+                    watch.batch_game_blocks[nick] = blk
+                    for v in vs_acc:
+                        fp_v = _file_fp(v.path)
+                        if fp_v is not None:
+                            watch.skipped_fingerprints[pkey(v.path)] = fp_v
+        if blocked_accs:
+            cand_vs = [v for v in cand_vs if v.account not in blocked_accs]
 
     for idx, v in enumerate(cand_vs, 1):
         if stopped and stopped():
@@ -1173,7 +1247,12 @@ def run(
         elif nt and nt in seen_batch_titles.get(v.account, set()):
             reasons.append("本批里有同名重复视频")
         if reasons:
-            skipped_items.append({"account": v.account, "title": v.title, "reasons": reasons, "path": v.path})
+            sk_entry: dict[str, Any] = {"account": v.account, "title": v.title, "reasons": reasons, "path": v.path}
+            gw_one = gamecheck.alien(v.account, v.title)
+            if gw_one:
+                sk_entry["alien_game"] = gw_one
+                sk_entry["target_account"] = gamecheck.account_of_game(gw_one)
+            skipped_items.append(sk_entry)
             aplog.write("②检查", f"拦截跳过：《{v.title}》—— {'、'.join(reasons)}", level="SKIP", account=v.account, day_iso=day_iso)
             _set_acc(v.account, detail=f"跳过：《{v.title[:18]}》", skip_delta=1)
         else:
@@ -1184,46 +1263,6 @@ def run(
                 needs_vert_ids.add(id(v))
             if o_plan is not None:
                 outro_plans[id(v)] = o_plan
-
-    # ②b AI 查串游戏（仅在设置开启 game_ai_check 时触发）
-    if flags.get("game_ai_check", True) and clean_vs and not (stopped and stopped()):
-        ai_game_fn = deps.get("game_ai_fn")
-        ai_cfg = aiconf.text(st, str(st.get("topic_model") or aiconf.TEXT_MODEL))
-        if ai_game_fn is not None or ai_cfg.key:
-            by_acc_clean: dict[str, list[apisrc.ApiVideo]] = {}
-            for v in clean_vs:
-                if gamecheck.account_game(v.account) and not gamecheck.store().batch_ok(v.account, md):
-                    by_acc_clean.setdefault(v.account, []).append(v)
-            blocked_vids: set[int] = set()
-            for nick, vs_acc in by_acc_clean.items():
-                if stopped and stopped():
-                    break
-                own_g = gamecheck.account_game(nick)
-                to_ask = [v.title for v in vs_acc if gamecheck.need_ai(nick, v.title)]
-                if to_ask:
-                    if on_progress:
-                        on_progress(f"②/⑥ AI 核对游戏是否放错：{nick}（{len(to_ask)} 条）…")
-                    try:
-                        got = ai_game_fn(nick, to_ask) if ai_game_fn is not None else gamecheck.ask_ai(own_g, to_ask, ai_cfg)
-                        if got:
-                            gamecheck.store().set_ai(got)
-                    except Exception:
-                        pass
-                hits = [(v, gamecheck.ai_hint(nick, v.title)) for v in vs_acc]
-                hits = [(v, g) for v, g in hits if g]
-                if len(hits) >= 3 or (len(vs_acc) > 0 and len(hits) / len(vs_acc) >= 0.10):
-                    aplog.write("②检查", f"AI 串游戏整批拦截（{len(hits)}/{len(vs_acc)} 条像别的游戏），跳过整个账号", level="WARN", account=nick, day_iso=day_iso)
-                    for v in vs_acc:
-                        blocked_vids.add(id(v))
-                        why = f"AI 判断整批有 {len(hits)} 条像别的游戏(疑似放错文件夹)"
-                        skipped_items.append({"account": nick, "title": v.title, "reasons": [why], "path": v.path})
-                else:
-                    for v, g in hits:
-                        blocked_vids.add(id(v))
-                        skipped_items.append({"account": nick, "title": v.title, "reasons": [f"AI 觉得像《{g}》"], "path": v.path})
-                        aplog.write("②检查", f"AI 串游戏拦截：《{v.title}》像《{g}》", level="SKIP", account=nick, day_iso=day_iso)
-            if blocked_vids:
-                clean_vs = [v for v in clean_vs if id(v) not in blocked_vids]
 
     # 按每个号剩余规定条数截断，避免给今天超额用不上的视频做无谓的转竖屏
     trimmed_vs: list[apisrc.ApiVideo] = []
@@ -1452,6 +1491,7 @@ def run(
     # 结算每个参与账号的最终卡片状态
     sent_final = rec.sent_on(day_iso)
     key_err_nicks = {e.get("account") for e in key_errors}
+    batch_block_map = {b["account"]: b for b in batch_game_blocks}
     was_stopped_now = bool(stopped and stopped())
     for nk in sorted(ready_nicks):
         s_now = int(sent_final.get(nk, 0))
@@ -1462,6 +1502,11 @@ def run(
         skip_k = sum(1 for x in skipped_items if x["account"] == nk)
         if nk in key_err_nicks:
             _set_acc(nk, status="error", stage="密钥失效", sent=s_now, detail="密钥失效，请到设置重新搬账号")
+        elif nk in batch_block_map:
+            blk_n = batch_block_map[nk]
+            hn, tn = len(blk_n.get("hits") or []), int(blk_n.get("total_count") or 0)
+            _set_acc(nk, status="error", stage="整批拦下", sent=s_now,
+                     detail=f"关键词疑似串游戏（{hn}/{tn} 条），请在左侧战报拍板")
         elif was_stopped_now:
             _set_acc(nk, status="waiting", stage="已停止", sent=s_now, detail=f"已手动停止（本轮已发 {pub_k} 条）")
         elif fail_k > 0:
@@ -1491,16 +1536,18 @@ def run(
     fail_n = len(batch1["failed"]) + len(retried_fail)
     uns_n = len(batch1["unsure"])
     skip_n = len(skipped_items)
+    blk_acc_n = len(batch_game_blocks)
     summary = (
         ("已手动停止。" if was_stopped else "今日 16 个号全自动运行完成。")
         + f" 共发布 {pub_n} 条"
         + (f"（含自动补发 {ret_n} 条）" if ret_n else "")
+        + (f"，整批串游戏拦截 {blk_acc_n} 个号" if blk_acc_n else "")
         + (f"，拦下异常 {skip_n} 条" if skip_n else "")
         + (f"，失败 {fail_n} 条" if fail_n else "")
         + (f"，发现问题封面 {len(black_items)} 条" if black_items else "，无黑封面")
         + "。"
     )
-    aplog.write("批次结束", summary, level=("WARN" if (fail_n or was_stopped) else "OK"), day_iso=day_iso)
+    aplog.write("批次结束", summary, level=("WARN" if (fail_n or blk_acc_n or was_stopped) else "OK"), day_iso=day_iso)
 
     return {
         "day_iso": day_iso,
@@ -1520,6 +1567,7 @@ def run(
         "exported_covers_count": exported_covers,
         "uncertain_missing": uncertain_missing,
         "skipped_items": skipped_items,
+        "batch_game_blocks": batch_game_blocks,
         "failed_items": batch1["failed"] + retried_fail,
         "key_errors": key_errors,
         "missing_accounts": prep["missing_accounts"],
@@ -1573,7 +1621,7 @@ def classify_issue_item(item: dict[str, Any]) -> dict[str, str]:
         badge = "疑似超长"
     elif "没有声音" in joined or "无音轨" in joined or "静音" in joined:
         badge = "疑似无声"
-    elif "像《" in joined or "放错" in joined or "串游戏" in joined:
+    elif "像《" in joined or "提到《" in joined or "放错" in joined or "串游戏" in joined:
         badge = "疑似串游戏"
     elif "水印" in joined:
         badge = "疑似水印"
@@ -1830,6 +1878,7 @@ def rename_and_publish(
         on_progress=on_progress,
         stopped=stopped,
         deps=deps,
+        skip_batch_game_guard=True,
     )
     rep["renamed_items"] = renamed_items
     rep["rename_errors"] = rename_errors
@@ -1930,10 +1979,157 @@ def override_and_publish(
         stopped=stopped,
         deps=deps,
         ignore_platform_words=True,
+        skip_batch_game_guard=True,
     )
     if rejected:
         rep["rejected_overrides"] = rejected
     return rep
+
+
+def move_to_game_account(
+    st,
+    items: list[dict[str, Any]],
+    *,
+    day: str = "",
+    watch: WatchState | None = None,
+    deps: dict | None = None,
+) -> dict[str, Any]:
+    """把单条串游戏视频连同名封面安全挪到正确游戏号的今日文件夹（绝不覆盖已有文件）。"""
+    deps = deps or {}
+    from .assistant import day_to_md, parse_day
+    day_iso = parse_day(day, deps.get("today_fn"))
+    md = day_to_md(day_iso)
+    roots = list(st.get("api_roots") or apisrc.DEFAULT_ROOTS)
+    known = {str(a.get("nick") or "") for a in _load_enabled_api_accounts(deps) if a.get("nick")}
+    acc_dirs = apisrc.account_folders(roots, known or None)
+
+    moved: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for it in items or []:
+        src_acc = str(it.get("account") or "").strip()
+        path = str(it.get("path") or "").strip()
+        title = str(it.get("title") or (os.path.splitext(os.path.basename(path))[0] if path else "")).strip()
+        alien_g = str(it.get("alien_game") or gamecheck.alien(src_acc, title) or "").strip()
+        dst_acc = str(it.get("target_account") or gamecheck.account_of_game(alien_g) or "").strip()
+        if not path or not os.path.isfile(path):
+            errors.append({"title": title, "error": "原视频文件已不在原目录"})
+            continue
+        if not dst_acc:
+            errors.append({"title": title, "error": f"咱们 16 个号里没有《{alien_g or '该游戏'}》对应的账号"})
+            continue
+        base_dir = acc_dirs.get(dst_acc)
+        if not base_dir or not os.path.isdir(base_dir):
+            errors.append({"title": title, "error": f"找不到「{dst_acc}」的素材目录"})
+            continue
+        dst_dir = os.path.join(base_dir, md)
+        os.makedirs(dst_dir, exist_ok=True)
+        try:
+            covs = apicover.find_all(path)
+            new_p = plan.move_noclobber(path, dst_dir)
+            for c in covs:
+                if os.path.isfile(c):
+                    try:
+                        plan.move_noclobber(c, dst_dir)
+                    except OSError:
+                        pass
+            if watch is not None:
+                watch.skipped_fingerprints.pop(pkey(path), None)
+            moved.append({"from_account": src_acc, "to_account": dst_acc, "title": title, "old_path": path, "new_path": new_p})
+            aplog.write("跨号挪移", f"已将《{title}》从「{src_acc}」挪到「{dst_acc}/{md}」", level="OK", account=dst_acc, day_iso=day_iso)
+        except Exception as e:
+            errors.append({"title": title, "error": str(e)[:80]})
+            aplog.write("跨号挪移", f"挪移失败：《{title}》—— {str(e)[:80]}", level="ERROR", account=src_acc, day_iso=day_iso)
+
+    parts = []
+    if moved:
+        to_names = "、".join(dict.fromkeys(m["to_account"] for m in moved))
+        parts.append(f"已将 {len(moved)} 条视频连同封面挪到「{to_names}」今日文件夹（{md}）")
+    if errors:
+        parts.append(f"{len(errors)} 条未能挪移：" + "；".join(f"《{x['title'][:14]}》({x['error']})" for x in errors[:3]))
+    return {
+        "ok": bool(moved) and not errors,
+        "moved": moved,
+        "moved_count": len(moved),
+        "errors": errors,
+        "summary": "；".join(parts) if parts else "没有可跨号挪移的视频。",
+    }
+
+
+def resolve_batch_game_block(
+    st,
+    rec,
+    block: dict[str, Any],
+    *,
+    mode: str = "release_all",
+    day: str = "",
+    watch: WatchState | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    stopped: Callable[[], bool] | None = None,
+    deps: dict | None = None,
+) -> dict[str, Any]:
+    """处理「整批串游戏拦截专卡」的拍板操作：
+      - mode='release_all' : 确认没放错，给整批和命中条写放行标记并立刻发布全部；
+      - mode='clean_only'  : 写本批放行标记，只把未命中的干净视频立刻发出去，命中的留在原夹不动。
+    """
+    deps = deps or {}
+    from .assistant import day_to_md, parse_day
+    day_iso = parse_day(day or str(block.get("day_iso") or ""), deps.get("today_fn"))
+    md = str(block.get("md") or day_to_md(day_iso))
+    nick = str(block.get("account") or "").strip()
+
+    try:
+        if nick:
+            gamecheck.store().set_batch_ok(nick, md, True)
+    except Exception:
+        pass
+
+    if mode == "release_all":
+        raw_items = list(block.get("all_items") or [])
+        for h in block.get("hits") or []:
+            try:
+                gamecheck.store().set_ok(nick, str(h.get("title") or ""), True)
+            except Exception:
+                pass
+        act_note = f"用户确认「{nick}」没放错文件夹，整批放行发布（{len(raw_items)} 条）"
+    else:
+        raw_items = list(block.get("clean_items") or [])
+        act_note = f"用户选择跳过疑似串游戏条，仅发布「{nick}」其余 {len(raw_items)} 条干净视频"
+
+    aplog.write("整批拍板", act_note, level="INFO", account=nick, day_iso=day_iso)
+    if watch is not None and nick:
+        watch.batch_game_blocks.pop(nick, None)
+
+    vs_to_go: list[apisrc.ApiVideo] = []
+    for it in raw_items:
+        p = str(it.get("path") or "").strip()
+        t = str(it.get("title") or (os.path.splitext(os.path.basename(p))[0] if p else "")).strip()
+        if p and os.path.isfile(p):
+            if watch is not None:
+                watch.skipped_fingerprints.pop(pkey(p), None)
+            vs_to_go.append(apisrc.ApiVideo(path=p, title=t, account=nick, date=md, folder=os.path.dirname(p)))
+
+    if not vs_to_go:
+        return {
+            "day_iso": day_iso, "md": md, "stopped": False,
+            "published_count": 0, "retried_count": 0, "failed_count": 0, "unsure_count": 0,
+            "skipped_count": 0, "converted_count": 0, "outro_cut_count": 0, "outro_cut_items": [],
+            "renamed_count": 0, "cleaned_dirs_count": 0, "black_covers": [], "exported_covers_count": 0,
+            "uncertain_missing": [], "skipped_items": [], "batch_game_blocks": [], "failed_items": [],
+            "key_errors": [], "missing_accounts": [], "waiting_folders": [], "done_accounts": [],
+            "per_account": [], "enabled_checks": [],
+            "summary": f"「{nick}」当前目录里没有待发视频了（可能已发或已移走）。",
+        }
+
+    return run(
+        st, rec,
+        day=day_iso,
+        explicit_videos=vs_to_go,
+        watch=watch,
+        on_progress=on_progress,
+        stopped=stopped,
+        deps=deps,
+        skip_batch_game_guard=True,
+    )
 
 
 def _now_hm(deps: dict | None = None) -> str:

@@ -990,6 +990,29 @@ class AssistantAgent:
         if act == "release_skipped":
             nk = self._resolve_api_nick(account) if (account or "").strip() else ""
             kw = (folder or "").strip().casefold()
+            # 若该号正处于「整批串游戏拦截」待拍板态，且未指定单条关键词，直接走整批放行发布
+            if w is not None and not kw:
+                blk_targets = [
+                    b for k_acc, b in list(w.batch_game_blocks.items())
+                    if (not nk or k_acc == nk)
+                ]
+                if blk_targets:
+                    blk0 = blk_targets[0]
+                    rep = autopilot.resolve_batch_game_block(
+                        self.st, self.rec, blk0,
+                        mode="release_all",
+                        day=w.day_iso,
+                        watch=w,
+                        deps=self.deps,
+                    )
+                    return {
+                        "ok": True,
+                        "message": rep["summary"],
+                        "published_count": rep["published_count"],
+                        "failed_count": rep["failed_count"],
+                        "report": rep,
+                        "mutated": bool(rep["published_count"]),
+                    }
             cands = []
             for it in list(self._pending_issue_items.values()):
                 if nk and it.get("account") != nk:
@@ -1838,6 +1861,40 @@ class AssistantAgent:
             msg = res.get("summary") or "已完成移入「重复删除」。"
             self.history.append({"role": "assistant", "content": msg})
             return {"reply": msg, "actions": [], "mutated": bool(trashed), "trashed_paths": trashed}
+
+        if kind == "move_to_game":
+            items = list(payload.get("items") or [])
+            day_arg = str(payload.get("day") or (self.watch.day_iso if self.watch is not None else ""))
+            res = autopilot.move_to_game_account(
+                self.st, items,
+                day=day_arg,
+                watch=self.watch,
+                deps=self.deps,
+            )
+            moved_p = []
+            for mv in res.get("moved") or []:
+                op = str(mv.get("old_path") or "")
+                if op:
+                    self._pending_issue_items.pop(pkey(op), None)
+                    moved_p.append(op)
+            msg = res.get("summary") or "已完成跨号挪移。"
+            self.history.append({"role": "assistant", "content": msg})
+            return {"reply": msg, "actions": [], "mutated": bool(moved_p), "trigger_tick": bool(moved_p)}
+
+        if kind == "resolve_game_batch":
+            block = dict(payload.get("block") or {})
+            mode_g = str(payload.get("mode") or "release_all")
+            day_arg = str(payload.get("day") or block.get("day_iso") or (self.watch.day_iso if self.watch is not None else ""))
+            rep = autopilot.resolve_batch_game_block(
+                self.st, self.rec, block,
+                mode=mode_g,
+                day=day_arg,
+                watch=self.watch,
+                on_progress=on_progress,
+                stopped=stopped,
+                deps=self.deps,
+            )
+            return self._wrap_autopilot_report(rep)
 
         if kind == "add_watch_folder":
             nk = str(payload.get("account") or "")

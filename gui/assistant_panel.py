@@ -591,7 +591,7 @@ class AssistantHub(QObject):
         is_ap = (
             mode == "action"
             and isinstance(arg, dict)
-            and arg.get("kind") in ("run_autopilot", "watch_tick", "override_publish", "rename_publish")
+            and arg.get("kind") in ("run_autopilot", "watch_tick", "override_publish", "rename_publish", "resolve_game_batch")
         )
         if is_ap:
             self._live_active = True
@@ -681,7 +681,7 @@ class AssistantHub(QObject):
             return
         if self.is_busy():
             return
-        if kind in ("pull_back", "clean_old_folders", "run_autopilot", "override_publish", "rename_publish", "trash_issues") and self.owner is not None:
+        if kind in ("pull_back", "clean_old_folders", "run_autopilot", "override_publish", "rename_publish", "trash_issues", "move_to_game", "resolve_game_batch") and self.owner is not None:
             busy = redo.busy_reason(self.owner)
             if busy:
                 self._append("assistant", f"暂时不能启动：{busy}")
@@ -1590,7 +1590,9 @@ class _AutopilotReportCard(QFrame):
 
         pub_n = int(self.rep.get("published_count") or 0)
         ret_n = int(self.rep.get("retried_count") or 0)
-        skip_n = int(self.rep.get("skipped_count") or 0) + int(self.rep.get("failed_count") or 0)
+        batch_blocks = list(self.rep.get("batch_game_blocks") or [])
+        blk_vids_n = sum(int(b.get("total_count") or 0) for b in batch_blocks)
+        skip_n = int(self.rep.get("skipped_count") or 0) + int(self.rep.get("failed_count") or 0) + blk_vids_n
         blk_n = len(self.rep.get("black_covers") or [])
         metrics = [
             (str(pub_n), "已发布", "ok"),
@@ -1685,6 +1687,142 @@ class _AutopilotReportCard(QFrame):
             self.outro_group = og
             v.addWidget(og)
 
+        # 独立专卡：疑似放错文件夹（关键词整批拦截）
+        self.game_group = None
+        self.lab_game_head = None
+        self._game_cards: list[dict] = []
+        if batch_blocks:
+            gg = QFrame()
+            gg.setObjectName("apGameGroup")
+            gl = QVBoxLayout(gg)
+            gl.setContentsMargins(10, 10, 10, 10)
+            gl.setSpacing(8)
+            self.lab_game_head = QLabel(f"🎮 疑似放错文件夹（整批拦截 · {len(batch_blocks)} 个号）")
+            self.lab_game_head.setWordWrap(True)
+            gl.addWidget(self.lab_game_head)
+
+            for blk in batch_blocks:
+                acc_g = str(blk.get("account") or "")
+                folder_p = str(blk.get("folder") or "")
+                folder_nm = str(blk.get("folder_name") or (os.path.basename(folder_p) if folder_p else ""))
+                total_c = int(blk.get("total_count") or 0)
+                hits_g = list(blk.get("hits") or [])
+                clean_g = list(blk.get("clean_items") or [])
+
+                gc = QFrame()
+                gc.setObjectName("apGameItem")
+                gcl = QVBoxLayout(gc)
+                gcl.setContentsMargins(10, 9, 10, 9)
+                gcl.setSpacing(6)
+
+                r1 = QHBoxLayout()
+                r1.setSpacing(6)
+                lb_tag = QLabel("整批拦下")
+                r1.addWidget(lb_tag, 0)
+                lb_acc = QLabel(f"{acc_g} · {folder_nm}（共 {total_c} 条）" if folder_nm else f"{acc_g}（共 {total_c} 条）")
+                lb_acc.setWordWrap(True)
+                r1.addWidget(lb_acc, 1)
+                lb_cnt = QLabel(f"{len(hits_g)} / {total_c} 条疑似")
+                r1.addWidget(lb_cnt, 0)
+                gcl.addLayout(r1)
+
+                lb_tip = QLabel(f"程序检测到下面这 {len(hits_g)} 条标题含别的游戏名（达到整批拦截线，先停住让你拍板）：")
+                lb_tip.setWordWrap(True)
+                gcl.addWidget(lb_tip)
+
+                hits_box = QFrame()
+                hits_box.setObjectName("apGameHits")
+                hl = QVBoxLayout(hits_box)
+                hl.setContentsMargins(8, 6, 8, 6)
+                hl.setSpacing(4)
+                hit_labels: list[tuple[QLabel, QLabel, QPushButton | None]] = []
+                for h in hits_g[:6]:
+                    hr = QHBoxLayout()
+                    hr.setSpacing(6)
+                    ht = QLabel(f"• 《{str(h.get('title') or '')[:30]}》")
+                    ht.setWordWrap(True)
+                    hr.addWidget(ht, 1)
+                    hg = QLabel(f"含《{h.get('alien_game') or '别的游戏'}》")
+                    hr.addWidget(hg, 0)
+                    hp = str(h.get("path") or "")
+                    hb = None
+                    if hp:
+                        hb = QPushButton("看原片")
+                        hb.setFixedHeight(22)
+                        hb.setCursor(Qt.CursorShape.PointingHandCursor)
+                        hb.clicked.connect(lambda _c=False, p=hp: self._open_shot(p))
+                        hr.addWidget(hb, 0)
+                    hl.addLayout(hr)
+                    hit_labels.append((ht, hg, hb))
+                if len(hits_g) > 6:
+                    hm = QLabel(f"… 另有 {len(hits_g) - 6} 条命中标题")
+                    hl.addWidget(hm)
+                    hit_labels.append((hm, None, None))
+                gcl.addWidget(hits_box)
+
+                gbar = QWidget()
+                gbar.setStyleSheet("background:transparent; border:none;")
+                gr3 = QHBoxLayout(gbar)
+                gr3.setContentsMargins(0, 1, 0, 0)
+                gr3.setSpacing(6)
+                g_btns: list[tuple[QPushButton, str]] = []
+                card_ref: dict = {}
+
+                if self.on_action is not None:
+                    b_all = QPushButton(f"✓ 没放错，整批放行发布 ({total_c} 条)")
+                    b_all.setFixedHeight(27)
+                    b_all.setCursor(Qt.CursorShape.PointingHandCursor)
+                    act_ga = {
+                        "label": f"整批放行发布：{acc_g}（{total_c} 条）",
+                        "kind": "resolve_game_batch",
+                        "payload": {"block": blk, "mode": "release_all", "day": self.rep.get("day_iso") or ""},
+                    }
+                    b_all.clicked.connect(
+                        lambda _c=False, a=act_ga, btn=b_all, cref=card_ref:
+                            self._clicked_game_batch(btn, a, cref, f"✓ 已发起整批放行发布（{total_c} 条）")
+                    )
+                    gr3.addWidget(b_all, 0)
+                    g_btns.append((b_all, "solid_ok"))
+                    self._release_btns.append(b_all)
+
+                    if clean_g:
+                        b_cln = QPushButton(f"只发其余 {len(clean_g)} 条")
+                        b_cln.setFixedHeight(27)
+                        b_cln.setCursor(Qt.CursorShape.PointingHandCursor)
+                        act_gc = {
+                            "label": f"跳过疑似条，仅发 {acc_g} 其余 {len(clean_g)} 条",
+                            "kind": "resolve_game_batch",
+                            "payload": {"block": blk, "mode": "clean_only", "day": self.rep.get("day_iso") or ""},
+                        }
+                        b_cln.clicked.connect(
+                            lambda _c=False, a=act_gc, btn=b_cln, cref=card_ref:
+                                self._clicked_game_batch(btn, a, cref, f"✓ 已发起仅发布其余 {len(clean_g)} 条干净视频")
+                        )
+                        gr3.addWidget(b_cln, 0)
+                        g_btns.append((b_cln, "soft_acc"))
+                        self._release_btns.append(b_cln)
+
+                gr3.addStretch(1)
+                if folder_p:
+                    b_dir = QPushButton("打开文件夹")
+                    b_dir.setFixedHeight(27)
+                    b_dir.setCursor(Qt.CursorShape.PointingHandCursor)
+                    b_dir.clicked.connect(lambda _c=False, fp=folder_p: self._open_dir(fp))
+                    gr3.addWidget(b_dir, 0)
+                    g_btns.append((b_dir, "link"))
+
+                gcl.addWidget(gbar)
+                card_ref.update({
+                    "frame": gc, "tag": lb_tag, "title": lb_acc, "cnt": lb_cnt,
+                    "tip": lb_tip, "hits_box": hits_box, "hit_labels": hit_labels,
+                    "bar": gbar, "btns": g_btns, "done": False,
+                })
+                self._game_cards.append(card_ref)
+                gl.addWidget(gc)
+
+            self.game_group = gg
+            v.addWidget(gg)
+
         # 待拍板 / 失败清单（按原因分类提供对症操作按钮 + 顶部快捷批量栏 + 原地处理反馈）
         issue_items: list[dict] = []
         for x in self.rep.get("skipped_items") or []:
@@ -1694,6 +1832,8 @@ class _AutopilotReportCard(QFrame):
                 "path": x.get("path") or "",
                 "reasons": list(x.get("reasons") or []),
                 "desc": "、".join(x.get("reasons") or []) or "发前检查未通过",
+                "alien_game": x.get("alien_game") or "",
+                "target_account": x.get("target_account") or "",
             }
             it_d["_cls"] = AP.classify_issue_item(it_d)
             issue_items.append(it_d)
@@ -1932,7 +2072,9 @@ class _AutopilotReportCard(QFrame):
                         self._release_btns.append(b2)
 
                     elif kind_c == "override":
-                        b1 = QPushButton("✓ 没问题，放行补发")
+                        is_game_alien = bool(it.get("alien_game")) or ("串游戏" in cls.get("badge", ""))
+                        b1_txt = "✓ 没放错，放行补发" if is_game_alien else "✓ 没问题，放行补发"
+                        b1 = QPushButton(b1_txt)
                         b1.setFixedHeight(26)
                         b1.setCursor(Qt.CursorShape.PointingHandCursor)
                         act_ov = {
@@ -1947,6 +2089,25 @@ class _AutopilotReportCard(QFrame):
                         r3.addWidget(b1, 0)
                         row_btns.append((b1, "soft_ok"))
                         self._release_btns.append(b1)
+
+                        tgt_acc = str(it.get("target_account") or "").strip()
+                        alien_g = str(it.get("alien_game") or "").strip()
+                        if tgt_acc and alien_g:
+                            bm = QPushButton(f"挪到《{alien_g}》今日夹")
+                            bm.setFixedHeight(26)
+                            bm.setCursor(Qt.CursorShape.PointingHandCursor)
+                            act_mv = {
+                                "label": f"挪到 {tgt_acc} 今日夹：《{it['title'][:14]}》",
+                                "kind": "move_to_game",
+                                "payload": {"items": [clean_it], "day": self.rep.get("day_iso") or ""},
+                            }
+                            bm.clicked.connect(
+                                lambda _c=False, a=act_mv, btn=bm, p=vp, ta=tgt_acc:
+                                    self._clicked_issue_action(btn, a, [p], f"✓ 已挪到「{ta}」今日文件夹")
+                            )
+                            r3.addWidget(bm, 0)
+                            row_btns.append((bm, "soft_acc"))
+                            self._release_btns.append(bm)
 
                         b2 = QPushButton("移走不发")
                         b2.setFixedHeight(26)
@@ -2091,6 +2252,20 @@ class _AutopilotReportCard(QFrame):
         if self.on_action is not None:
             self.on_action(act)
 
+    def _clicked_game_batch(self, btn: QPushButton, act: dict, card_ref: dict, done_note: str):
+        self._released_btns.add(id(btn))
+        btn.setEnabled(False)
+        card_ref["done"] = True
+        card_ref["tag"].setText("已处理")
+        card_ref["tip"].setText(done_note)
+        card_ref["bar"].hide()
+        for rb, _st in card_ref.get("btns") or []:
+            self._released_btns.add(id(rb))
+            rb.setEnabled(False)
+        self.retheme()
+        if self.on_action is not None:
+            self.on_action(act)
+
     def _open_shot(self, path: str):
         import os
         if path and os.path.isfile(path):
@@ -2105,7 +2280,9 @@ class _AutopilotReportCard(QFrame):
         if not path:
             return
         try:
-            if os.path.isfile(path):
+            if os.path.isdir(path):
+                os.startfile(os.path.normpath(path))
+            elif os.path.isfile(path):
                 subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
             elif os.path.isdir(os.path.dirname(path)):
                 os.startfile(os.path.dirname(path))
@@ -2147,6 +2324,83 @@ class _AutopilotReportCard(QFrame):
                 ic.setStyleSheet(f"QFrame#apOutroItem {{ background:{t['card']}; border:1px solid {t['line2']}; border-radius:8px; }}")
                 lt.setStyleSheet(f"color:{t['tx']}; font-size:12px; font-weight:bold; border:none; background:transparent;")
                 ls.setStyleSheet(f"color:{t['mu']}; font-size:11px; border:none; background:transparent;")
+        btn_styles = {
+            "primary": (
+                f"QPushButton {{ background:{t['acc']}; color:#ffffff; border:none; border-radius:7px; "
+                f"padding:0 10px; font-size:11px; font-weight:bold; }}"
+                f"QPushButton:hover {{ background:{t['acc_h']}; }}"
+                f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; }}"
+            ),
+            "solid_ok": (
+                f"QPushButton {{ background:{t['ok']}; color:#ffffff; border:none; border-radius:7px; "
+                f"padding:0 10px; font-size:11px; font-weight:bold; }}"
+                f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; }}"
+            ),
+            "soft_acc": (
+                f"QPushButton {{ background:{t['acc_bg']}; color:{t['acc']}; border:1px solid {t['acc']}; "
+                f"border-radius:7px; padding:0 9px; font-size:11px; font-weight:bold; }}"
+                f"QPushButton:hover {{ background:{t['acc']}; color:#ffffff; }}"
+                f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
+            ),
+            "soft_ok": (
+                f"QPushButton {{ background:{t['ok_bg']}; color:{t['ok']}; border:1px solid {t['ok']}; "
+                f"border-radius:7px; padding:0 9px; font-size:11px; font-weight:bold; }}"
+                f"QPushButton:hover {{ background:{t['ok']}; color:#ffffff; }}"
+                f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
+            ),
+            "soft_bad": (
+                f"QPushButton {{ background:{t['card']}; color:{t['bad']}; border:1px solid {t['line']}; "
+                f"border-radius:7px; padding:0 9px; font-size:11px; }}"
+                f"QPushButton:hover {{ background:{t['bad_bg']}; border-color:{t['bad']}; }}"
+                f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
+            ),
+            "neutral": (
+                f"QPushButton {{ background:{t['card']}; color:{t['tx2']}; border:1px solid {t['line']}; "
+                f"border-radius:7px; padding:0 9px; font-size:11px; }}"
+                f"QPushButton:hover {{ background:{t['soft']}; }}"
+                f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
+            ),
+            "link": (
+                f"QPushButton {{ background:transparent; color:{t['acc']}; border:none; "
+                f"padding:0 6px; font-size:11px; font-weight:bold; }}"
+                f"QPushButton:hover {{ text-decoration:underline; }}"
+            ),
+        }
+        if self.game_group is not None:
+            self.game_group.setStyleSheet(
+                f"QFrame#apGameGroup {{ background:{t['bad_bg']}; border:1px solid {t['bad']}; border-radius:12px; }}"
+            )
+            self.lab_game_head.setStyleSheet(f"color:{t['bad']}; font-weight:bold; font-size:13px; border:none; background:transparent;")
+            for g in self._game_cards:
+                done_g = bool(g.get("done"))
+                bg_g = t["soft"] if done_g else t["card"]
+                g["frame"].setStyleSheet(
+                    f"QFrame#apGameItem {{ background:{bg_g}; border:1px solid {t['line']}; border-radius:10px; }}"
+                )
+                tg_bg, tg_fg = (t["ok_bg"], t["ok"]) if done_g else (t["bad_bg"], t["bad"])
+                g["tag"].setStyleSheet(
+                    f"background:{tg_bg}; color:{tg_fg}; border:none; border-radius:5px; padding:1px 6px; font-size:11px; font-weight:bold;"
+                )
+                g["title"].setStyleSheet(
+                    f"color:{t['dim'] if done_g else t['tx']}; font-size:12px; font-weight:bold; border:none; background:transparent;"
+                )
+                g["cnt"].setStyleSheet(
+                    f"color:{t['ok'] if done_g else t['bad']}; font-size:11px; font-weight:bold; border:none; background:transparent;"
+                )
+                g["tip"].setStyleSheet(f"color:{t['mu']}; font-size:11px; border:none; background:transparent;")
+                g["hits_box"].setStyleSheet(
+                    f"QFrame#apGameHits {{ background:{t['soft']}; border:none; border-radius:8px; }}"
+                )
+                for ht, hg, hb in g["hit_labels"]:
+                    ht.setStyleSheet(f"color:{t['dim'] if done_g else t['tx']}; font-size:11px; border:none; background:transparent;")
+                    if hg is not None:
+                        hg.setStyleSheet(
+                            f"background:{t['warn_bg']}; color:{t['warn']}; border:none; border-radius:4px; padding:1px 5px; font-size:10px; font-weight:bold;"
+                        )
+                    if hb is not None:
+                        hb.setStyleSheet(btn_styles["link"])
+                for gb, st_key in g["btns"]:
+                    gb.setStyleSheet(btn_styles.get(st_key, btn_styles["neutral"]))
         if self.issue_group is not None:
             self.issue_group.setStyleSheet(
                 f"QFrame#apIssueGroup {{ background:{t['warn_bg']}; border:1px solid {t['warn']}; border-radius:12px; }}"
@@ -2154,43 +2408,6 @@ class _AutopilotReportCard(QFrame):
             self.lab_issue_head.setStyleSheet(f"color:{t['warn']}; font-weight:bold; font-size:13px; border:none; background:transparent;")
             if self.lab_issue_stat is not None:
                 self.lab_issue_stat.setStyleSheet(f"color:{t['tx2']}; font-size:11px; border:none; background:transparent;")
-            btn_styles = {
-                "primary": (
-                    f"QPushButton {{ background:{t['acc']}; color:#ffffff; border:none; border-radius:7px; "
-                    f"padding:0 10px; font-size:11px; font-weight:bold; }}"
-                    f"QPushButton:hover {{ background:{t['acc_h']}; }}"
-                    f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; }}"
-                ),
-                "soft_acc": (
-                    f"QPushButton {{ background:{t['acc_bg']}; color:{t['acc']}; border:1px solid {t['acc']}; "
-                    f"border-radius:7px; padding:0 9px; font-size:11px; font-weight:bold; }}"
-                    f"QPushButton:hover {{ background:{t['acc']}; color:#ffffff; }}"
-                    f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
-                ),
-                "soft_ok": (
-                    f"QPushButton {{ background:{t['ok_bg']}; color:{t['ok']}; border:1px solid {t['ok']}; "
-                    f"border-radius:7px; padding:0 9px; font-size:11px; font-weight:bold; }}"
-                    f"QPushButton:hover {{ background:{t['ok']}; color:#ffffff; }}"
-                    f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
-                ),
-                "soft_bad": (
-                    f"QPushButton {{ background:{t['card']}; color:{t['bad']}; border:1px solid {t['line']}; "
-                    f"border-radius:7px; padding:0 9px; font-size:11px; }}"
-                    f"QPushButton:hover {{ background:{t['bad_bg']}; border-color:{t['bad']}; }}"
-                    f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
-                ),
-                "neutral": (
-                    f"QPushButton {{ background:{t['card']}; color:{t['tx2']}; border:1px solid {t['line']}; "
-                    f"border-radius:7px; padding:0 9px; font-size:11px; }}"
-                    f"QPushButton:hover {{ background:{t['soft']}; }}"
-                    f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
-                ),
-                "link": (
-                    f"QPushButton {{ background:transparent; color:{t['acc']}; border:none; "
-                    f"padding:0 6px; font-size:11px; font-weight:bold; }}"
-                    f"QPushButton:hover {{ text-decoration:underline; }}"
-                ),
-            }
             if self._batch_bar is not None:
                 self._batch_bar.setStyleSheet(
                     f"QFrame#apBatchBar {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:9px; }}"

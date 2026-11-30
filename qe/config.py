@@ -78,7 +78,7 @@ DEFAULTS = {
     "outro_check": True,       # 发布前查结尾求关注 / 别人账号 / 二维码
     "audio_check": True,       # 发布前查有没有声音(没音轨 / 整条静音;只提醒,不拦发布)
     "long_check": True,        # 发布前查超过 10 分钟的视频(标黄先不发,右键放行)
-    "game_ai_check": True,     # 串游戏 AI 判断(标题看不出哪个游戏时问 AI)
+    "game_ai_check": False,    # 串游戏 AI 判断已停用（仅用程序关键词精准识别）
     "ai_cover": False,         # 已取消 AI 看封面(保留键兼容旧配置)
     "bad_cover_auto": True,    # 查出黑封面 / 模糊封面后自动从视频挑一帧清晰封面放进指定文件夹
     "bad_cover_dir": r"E:\图片\企鹅号",

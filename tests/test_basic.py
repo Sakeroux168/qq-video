@@ -4013,16 +4013,13 @@ def test_game_guard(tmp: Path):
     AI_GAME_CALLS.clear()
     tab = load(["cs2 急停教学", "今天和嫂子一起打和平精英", "G镇六个苟分点", "残局一打三", "大狙甩枪", "沙二A点",
                 "经济局", "道具教学", "残局二", "残局三", "残局四", "残局五"] + [f"日常{k}" for k in range(10)])
-    asked = [t for _o, ts in AI_GAME_CALLS for t in ts]
-    check(AI_GAME_CALLS and AI_GAME_CALLS[0][0] == "CSGO" and "G镇六个苟分点" in asked and "cs2 急停教学" not in asked
-          and "今天和嫂子一起打和平精英" not in asked,
-          f"检查时只把关键词看不出来的问 AI(按号一批)-> {AI_GAME_CALLS[:1]}")
+    check(not AI_GAME_CALLS, f"已停用 AI 猜游戏：检查时不再调用 AI 猜标题 -> {AI_GAME_CALLS[:1]}")
     a, b, ok = idx(tab, "和平精英"), idx(tab, "苟分"), idx(tab, "急停")
     check("标题像是《和平精英》的" in checks.problems(tab.videos[a]) and not tab._can_send(a),
           f"一条像和平精英:标「标题像是《和平精英》的」,不发 -> {checks.problems(tab.videos[a])}")
-    check(not checks.problems(tab.videos[b]) and tab._can_send(b) and "AI 觉得像《PUBG》,不拦" in tab.items[b].text(2),
-          f"AI 说像 PUBG 的:只提示、不拦(用户 2026-10-22:AI 误判太多)-> {tab.items[b].text(2)}")
-    check(not tab._blocked and tab._can_send(ok), f"22 条里 2 条(不到一成):不算整批放错,别的照常能发 -> {tab._blocked}")
+    check(not checks.problems(tab.videos[b]) and tab._can_send(b) and not gamecheck.ai_hint("CSGO战神君", tab.videos[b].title),
+          f"无游戏关键词的普通标题不误拦、不再弹出 AI 猜测提示 -> {tab.items[b].text(2)}")
+    check(not tab._blocked and tab._can_send(ok), f"22 条里 1 条关键词命中:不算整批放错,别的照常能发 -> {tab._blocked}")
     AI_GAME_CALLS.clear()
     tab.run_check()
     _wait(app, lambda: not tab.busy())
@@ -9542,6 +9539,139 @@ def test_issue_actions_and_vert_retry(tmp: Path):
     apiacc.save([])
 
 
+def test_keyword_game_guard_and_batch_card(tmp: Path):
+    print("[纯程序关键词串游戏保护(停AI) + 泛词防误伤 + 整批专卡 + 单条跨号挪移 + 右侧看板标红 + 值守不刷屏]")
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from qe import apiacc, autopilot as AP, assistant as A, gamecheck as GC
+    from qe.config import Settings
+    from qe.records import Records
+    from gui import assistant_panel as P
+
+    # 1. 泛词防误伤 + 热门游戏识别 + 阈值判定
+    check(GC.alien("CSGO战神君", "绝地反击！一打五翻盘") == "", "泛词「绝地反击」不再误判 PUBG")
+    check(GC.alien("CSGO战神君", "愿世界和平，和平相处") == "", "泛词「世界和平」不再误判和平精英")
+    check(GC.alien("CSGO战神君", "老六教学 #和平") == "和平精英", "话题「#和平」精准识别为和平精英")
+    check(GC.alien("CSGO战神君", "绝地求生空投教学") == "PUBG", "「绝地求生」精准识别为 PUBG")
+    check(GC.alien("CSGO战神君", "原神抽卡欧皇时刻") == "原神", "「原神」精准识别")
+    check(GC.alien("CSGO战神君", "崩铁新版本配队攻略") == "崩坏星穹铁道", "新增「崩铁」精准识别")
+    check(GC.alien("CSGO战神君", "无心的月为折枝树上绘画了霜") == "", "文青标题不再被 AI 瞎猜成原神")
+    check(GC.ai_hint("CSGO战神君", "任意标题") == "" and not GC.need_ai("CSGO战神君", "任意标题"), "彻底停用 AI 猜游戏")
+    check(not GC.is_batch_blocked(2, 20) and GC.is_batch_blocked(2, 10) and GC.is_batch_blocked(3, 20),
+          "分级阈值：2/20(10%)只拦单条，2/10(20%)和3/20均整批拦")
+
+    # 2. 准备 CSGO 与 和平精英 双号环境
+    root = tmp / "kg_root" / "游戏视频"
+    d_cs = root / "CSGO--CSGO战神君" / "11.30未改比例"
+    d_hp = root / "和平精英--和平精英上分君"
+    d_cs.mkdir(parents=True)
+    d_hp.mkdir(parents=True)
+    accs = [
+        {"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "cs", "secret": apiacc.seal("s"), "category": 1604, "enabled": True},
+        {"nick": "和平精英上分君", "source_name": "和平精英", "client_id": "hp", "secret": apiacc.seal("s"), "category": 1604, "enabled": True},
+    ]
+    apiacc.save(accs)
+    st = Settings(tmp / "st_kg.json")
+    st["api_roots"] = [str(root)]
+    st["api_archive"] = str(tmp / "kg_arch" / "{date}")
+    st["api_interval"] = 0
+    st["api_cover"] = "不传"
+    st["daily_plan"] = [{"cat": "游戏", "label": "游戏", "accounts": {"CSGO战神君": 20, "和平精英上分君": 80}}]
+    for k in ("sharp_check", "crop_check", "outro_check", "audio_check", "long_check"):
+        st[k] = False
+    rec = Records(tmp / "rec_kg.sqlite")
+
+    sent_titles = []
+
+    class FakeClientKG:
+        def send(self, path, title, cat, **kw):
+            sent_titles.append(title)
+            return {"vid": "V", "article_id": "A_" + title[:8], "transaction_id": "T", "status": "成功"}
+
+    deps = {
+        "today_fn": lambda: "2026-11-30",
+        "api_accounts_fn": lambda: accs,
+        "make_client": lambda _a: FakeClientKG(),
+        "check_one_fn": lambda v, words=None, ff="": {"bad_read": False, "landscape": False, "squarish": False, "w": 1080, "h": 1920, "dur": 25.0, "tags": [], "platform": []},
+        "check_account_fn": lambda cl, r_db, nick, d: {"nick": nick, "ours": 1, "live": 1, "ok": 1, "review": 0, "missing": [], "extra": []},
+        "scan_one_fn": lambda acc, s, e, **_k: ([], 0),
+        "api_interval": 0,
+    }
+
+    # 3. 零散 1 条命中（1/5 < 20% 且 < 3 条）：其余 4 条先发，1 条进单条待拍板且支持「挪到和平精英今日夹」
+    for nm in ("残局一", "残局二", "残局三", "残局四", "混进来的老六 #和平"):
+        (d_cs / f"{nm}.mp4").write_bytes(b"v")
+    (d_cs / "混进来的老六 #和平.jpg").write_bytes(b"j")
+
+    rep_single = AP.run(st, rec, day="2026-11-30", deps=deps)
+    check(rep_single["published_count"] == 4 and len(rep_single["batch_game_blocks"]) == 0
+          and len(rep_single["skipped_items"]) == 1
+          and rep_single["skipped_items"][0].get("alien_game") == "和平精英"
+          and rep_single["skipped_items"][0].get("target_account") == "和平精英上分君",
+          f"零散 1 条串游戏仅拦单条、其余 4 条先发，并标注目标账号 -> {rep_single['skipped_items']}")
+
+    # 验证单条「挪到《和平精英》今日夹」连封面挪过去
+    mv_res = AP.move_to_game_account(st, rep_single["skipped_items"], day="2026-11-30", deps=deps)
+    check(mv_res["ok"] and mv_res["moved_count"] == 1
+          and (d_hp / "11.30" / "混进来的老六 #和平.mp4").is_file()
+          and (d_hp / "11.30" / "混进来的老六 #和平.jpg").is_file()
+          and not (d_cs / "混进来的老六 #和平.mp4").exists(),
+          f"单条跨号挪移把视频和封面挪到和平精英 11.30 目录 -> {mv_res}")
+
+    # 4. 整批拦截（5 条里 2 条 = 40% >= 20%）：生成 batch_game_blocks 专卡、不塞单条清单、看板标红、值守不刷屏
+    d_cs.mkdir(parents=True, exist_ok=True)
+    for nm in ("正经CS1", "正经CS2", "正经CS3", "原神深渊满星", "和平精英决赛圈"):
+        (d_cs / f"{nm}.mp4").write_bytes(b"v")
+    w = AP.WatchState(day_iso="2026-11-30", md="11.30", min_stable_sec=0.0)
+    tick1 = AP.run_watch_tick(st, rec, w, deps=deps)
+    rep_b = tick1.get("report") or {}
+    cs_pub = next((x["published"] for x in (rep_b.get("per_account") or []) if x["account"] == "CSGO战神君"), 0)
+    check(cs_pub == 0 and len(rep_b.get("skipped_items") or []) == 0
+          and len(rep_b.get("batch_game_blocks") or []) == 1
+          and rep_b.get("published_count") == 1,
+          f"CSGO 达到整批阈值生成独立专卡且 0 发布，同时挪去和平精英的那 1 条自动发掉 -> blocks={len(rep_b.get('batch_game_blocks') or [])}, pub={rep_b.get('published_count')}")
+    blk = rep_b["batch_game_blocks"][0]
+    check(blk["account"] == "CSGO战神君" and blk["total_count"] == 5 and len(blk["hits"]) == 2 and len(blk["clean_items"]) == 3,
+          f"整批专卡内容准确 -> hits={len(blk['hits'])}, clean={len(blk['clean_items'])}")
+
+    # 右侧看板 snapshot_accounts 标红「整批拦下」
+    snap = AP.snapshot_accounts(st, rec, day="2026-11-30", watch=w, deps=deps)
+    cs_card = next(x for x in snap if x["account"] == "CSGO战神君")
+    check(cs_card["status"] == "error" and cs_card["stage"] == "整批拦下",
+          f"右侧看板卡片同步标红「整批拦下」 -> {cs_card}")
+
+    # 下轮值守巡检安静不刷屏
+    tick2 = AP.run_watch_tick(st, rec, w, deps=deps)
+    check(tick2.get("quiet") is True and not tick2.get("has_work"),
+          f"整批拦下后下轮值守巡检静默不重复刷屏 -> {tick2.get('quiet')}")
+
+    # 5. UI 战报整批专卡渲染与点击原地置灰
+    ui_acts = []
+    card_g = P._AutopilotReportCard({"report": rep_b}, compact=False, on_action=lambda a: ui_acts.append(a))
+    check(card_g.game_group is not None and len(card_g._game_cards) == 1,
+          f"战报渲染出独立整批串游戏拍板专卡 -> {len(card_g._game_cards)}")
+    g_btn_txts = [b.text() for b, _ in card_g._game_cards[0]["btns"]]
+    check(any("整批放行发布 (5 条)" in x for x in g_btn_txts) and any("只发其余 3 条" in x for x in g_btn_txts),
+          f"整批专卡包含「整批放行发布」与「只发其余 3 条」 -> {g_btn_txts}")
+    # 点「只发其余 3 条」
+    b_clean = next(b for b, _ in card_g._game_cards[0]["btns"] if "只发其余" in b.text())
+    b_clean.click()
+    check(len(ui_acts) == 1 and ui_acts[0]["kind"] == "resolve_game_batch"
+          and ui_acts[0]["payload"]["mode"] == "clean_only" and card_g._game_cards[0]["done"],
+          f"点击「只发其余 3 条」触发 clean_only 且专卡原地置灰「已处理」 -> {ui_acts}")
+    card_g.deleteLater()
+
+    # 6. 后端执行 clean_only：只发干净的 3 条，2 条命中留在原文件夹不动
+    sent_titles.clear()
+    rep_clean = AP.resolve_batch_game_block(st, rec, blk, mode="clean_only", day="2026-11-30", watch=w, deps=deps)
+    check(rep_clean["published_count"] == 3 and sorted(sent_titles) == ["正经CS1", "正经CS2", "正经CS3"]
+          and (d_cs / "原神深渊满星.mp4").is_file() and (d_cs / "和平精英决赛圈.mp4").is_file()
+          and "CSGO战神君" not in w.batch_game_blocks,
+          f"只发其余 3 条干净视频成功，2 条疑似串游戏留在原夹不动 -> sent={sent_titles}")
+
+    apiacc.save([])
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -9656,6 +9786,7 @@ if __name__ == "__main__":
     test_urgent_sunday_and_log_ui(tmp)
     test_multidash_override_and_waitdone(tmp)
     test_issue_actions_and_vert_retry(tmp)
+    test_keyword_game_guard_and_batch_card(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

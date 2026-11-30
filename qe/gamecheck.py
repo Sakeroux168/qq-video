@@ -13,8 +13,8 @@ import threading
 from .config import data_dir
 
 GAME_WORDS = {
-    "PUBG": ["pubg", "绝地求生", "绝地"],
-    "和平精英": ["和平精英", "和平", "超体", "牢九门", "和平营地"],
+    "PUBG": ["pubg", "绝地求生"],
+    "和平精英": ["和平精英", "#和平", "超体", "牢九门", "和平营地"],
     "CSGO": ["csgo", "cs2", "cs:go", "反恐精英"],
     "英雄联盟": ["英雄联盟", "lol", "撸啊撸"],
     "英雄联盟手游": ["英雄联盟手游", "lolm"],
@@ -27,10 +27,16 @@ GAME_WORDS = {
     "王者荣耀": ["王者荣耀", "kpl"],
     "穿越火线": ["穿越火线", "cf手游"],
     "原神": ["原神"],
+    "崩坏星穹铁道": ["崩坏星穹铁道", "星穹铁道", "崩铁"],
+    "绝区零": ["绝区零"],
+    "鸣潮": ["鸣潮"],
     "无畏契约": ["无畏契约", "瓦罗兰特", "valorant"],
     "永劫无间": ["永劫无间"],
     "第五人格": ["第五人格"],
     "蛋仔派对": ["蛋仔派对", "蛋仔"],
+    "火影忍者": ["火影忍者", "火影手游"],
+    "使命召唤": ["使命召唤", "codm"],
+    "逃离塔科夫": ["逃离塔科夫", "塔科夫"],
     "我的世界": ["我的世界", "minecraft"],
 }
 ACCOUNT_GAME = {"PUBG突围君": "PUBG", "和平精英上分君": "和平精英", "CSGO战神君": "CSGO", "DNF连招档案馆": "DNF",
@@ -61,6 +67,26 @@ def words() -> dict:
 
 def account_game(nick: str) -> str:
     return ACCOUNT_GAME.get(nick, "")
+
+
+def account_of_game(game: str) -> str:
+    """根据游戏名反查对应的游戏号昵称（没有对应单游戏号返回空串）。"""
+    g = (game or "").strip()
+    if not g:
+        return ""
+    for nick, gg in ACCOUNT_GAME.items():
+        if gg == g:
+            return nick
+    return ""
+
+
+def is_batch_blocked(hit_count: int, total_count: int) -> bool:
+    """判定是否达到「整批疑似放错文件夹」阈值：命中 >= 3 条，或（命中 >= 2 条且占比 >= 20%）。"""
+    if hit_count >= 3:
+        return True
+    if hit_count >= 2 and total_count > 0 and (hit_count / total_count) >= 0.20:
+        return True
+    return False
 
 
 def same_family(a: str, b: str) -> bool:
@@ -213,20 +239,13 @@ def alien(nick: str, title: str) -> str:
 
 
 def ai_hint(nick: str, title: str) -> str:
-    """AI 觉得像哪个别的游戏(只提示、不拦;关键词已经拦了的、人确认过的不提示)。"""
-    own = account_game(nick)
-    if not own or store().ok(nick, title):
-        return ""
-    g, known = by_words(nick, title)
-    if known:
-        return ""
-    a = store().ai(title) or ""
-    return a if a and a in _WORDS and not same_family(own, a) else ""
+    """已停用 AI 看标题猜游戏（用户 2026-11-30：只由程序按标题里的明确游戏关键词识别，避免 AI 误判）。"""
+    return ""
 
 
 def need_ai(nick: str, title: str) -> bool:
-    """要不要问 AI:游戏号、关键词看不出来、还没问过。"""
-    return bool(account_game(nick)) and not by_words(nick, title)[1] and store().ai(title) is None
+    """已停用 AI 看标题猜游戏，始终返回 False。"""
+    return False
 
 
 def ask_ai(own: str, titles: list[str], key: str, model: str = "qwen-plus",
