@@ -9669,6 +9669,19 @@ def test_keyword_game_guard_and_batch_card(tmp: Path):
           and "CSGO战神君" not in w.batch_game_blocks,
           f"只发其余 3 条干净视频成功，2 条疑似串游戏留在原夹不动 -> sent={sent_titles}")
 
+    # 7. 手选夹(api_picked)误指账号根目录时，不挡住下面的今日日期子夹（暗区/LOL 11.30 实机问题回归）
+    d_aq_root = root / "暗区突围--暗区突围情报局"
+    d_aq_day = d_aq_root / "11.30（2）未改比例"
+    d_aq_day.mkdir(parents=True)
+    (d_aq_day / "暗区一.mp4").write_bytes(b"v")
+    (d_aq_day / "暗区二.mp4").write_bytes(b"v")
+    accs_aq = [{"nick": "暗区突围情报局", "source_name": "暗区突围", "client_id": "aq", "secret": apiacc.seal("s"), "category": 1604, "enabled": True}]
+    st["api_picked"] = {"11.30": {"暗区突围情报局": str(d_aq_root)}}
+    scan_aq = AP._scan_smart_folders(st, rec, accs_aq, "11.30", "2026-11-30", check_stability=False)
+    check(len(scan_aq["ready_videos"]) == 2,
+          f"api_picked 误指账号根目录时，仍正常扫出下方 11.30 日期子夹 -> {len(scan_aq['ready_videos'])}")
+    st["api_picked"] = {}
+
     apiacc.save([])
 
 

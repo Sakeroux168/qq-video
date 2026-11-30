@@ -335,64 +335,77 @@ def _scan_smart_folders(
             cand_dirs.append((p, explicit, intent))
 
         pk = picked.get(nick)
-        if pk:
-            _add_dir(pk, True, {"action": "ready", "expected_count": None, "reason": "已手选文件夹", "source": "rule"})
+        acc_dirs = acc_dirs_map.get(nick) or []
+        acc_dir_keys = {os.path.normcase(os.path.abspath(ad)) for ad in acc_dirs if ad}
+        if pk and os.path.isdir(pk):
+            pk_key = os.path.normcase(os.path.abspath(pk))
+            # 手选夹若直接有视频（或不是账号根目录），加入候选；若误选了账号根目录且直属无视频，绝不挡住下面的今日日期子夹
+            try:
+                pk_entries = os.listdir(pk)
+            except OSError:
+                pk_entries = []
+            has_direct_vid = any(
+                os.path.splitext(fn)[1].lower() in apisrc.VIDEO_EXTS and os.path.isfile(os.path.join(pk, fn))
+                for fn in pk_entries
+            )
+            if has_direct_vid or pk_key not in acc_dir_keys:
+                _add_dir(pk, True, {"action": "ready", "expected_count": None, "reason": "已手选文件夹", "source": "rule"})
         if watch is not None:
             for ep in watch.extra_folders.get(nick) or []:
                 _add_dir(ep, True, {"action": "ready", "expected_count": None, "reason": "已加入今日值守", "source": "rule"})
 
-        if not pk:
-            try:
-                is_sunday = (datetime.strptime(day_iso, "%Y-%m-%d").weekday() == 6)
-            except ValueError:
-                is_sunday = False
-            for acc_dir in acc_dirs_map.get(nick) or []:
-                for sub in sorted(apisrc._subdirs(acc_dir)):
-                    sp = os.path.join(acc_dir, sub)
-                    sub_md, _rem = FI.parse_date_and_remark(sub)
-                    is_sun_dir, sun_rem = (False, "") if sub_md else FI.is_sunday_folder(sub)
-                    if sub_md == md or (is_sun_dir and is_sunday):
-                        if is_sun_dir and not sun_rem:
-                            intent = {"action": "ready", "expected_count": None, "needs_vertical_hint": False,
-                                      "priority": False, "reason": "星期天专用目录", "source": "rule"}
-                        else:
-                            intent = FI.interpret_folder(sub, st=st, ask_fn=ask_fn)
-                        if intent["action"] == "ignore":
-                            continue
-                        if intent["action"] == "wait":
-                            waiting_folders.append({
-                                "account": nick, "folder_name": sub, "path": sp,
-                                "reason": intent["reason"], "kind": "remark_wait",
-                            })
-                            continue
-                        _add_dir(sp, False, intent)
-                    elif is_sun_dir and not is_sunday:
-                        # 工作室规矩：「周末 / 星期天 / 周日」留着星期天发，周六及平时静默跳过不误发也不打扰
+        # 始终同时扫描账号根目录下的今日标准日期夹（已由 seen_dir_keys 去重），避免旧手选/误选账号根目录挡住新放进来的今日夹
+        try:
+            is_sunday = (datetime.strptime(day_iso, "%Y-%m-%d").weekday() == 6)
+        except ValueError:
+            is_sunday = False
+        for acc_dir in acc_dirs:
+            for sub in sorted(apisrc._subdirs(acc_dir)):
+                sp = os.path.join(acc_dir, sub)
+                sub_md, _rem = FI.parse_date_and_remark(sub)
+                is_sun_dir, sun_rem = (False, "") if sub_md else FI.is_sunday_folder(sub)
+                if sub_md == md or (is_sun_dir and is_sunday):
+                    if is_sun_dir and not sun_rem:
+                        intent = {"action": "ready", "expected_count": None, "needs_vertical_hint": False,
+                                  "priority": False, "reason": "星期天专用目录", "source": "rule"}
+                    else:
+                        intent = FI.interpret_folder(sub, st=st, ask_fn=ask_fn)
+                    if intent["action"] == "ignore":
                         continue
-                    elif not sub_md and watch is not None:
-                        # 检查不带日期的文件夹：绝不擅自发，但今天刚有新未发视频时静默提示 + 一键加入按钮
-                        if apisrc.is_removable_subdir(sub) or any(w in sub for w in FI.IGNORE_WORDS):
-                            continue
-                        fk = os.path.normcase(os.path.abspath(sp))
-                        if fk in seen_dir_keys or fk in watch.reported_undated:
-                            continue
-                        stab = FI.check_folder_stability(sp, min_age_sec=0.0, now=now_ts)
-                        if not stab["video_paths"]:
-                            continue
-                        latest_day = datetime.fromtimestamp(stab["latest_mtime"], BJ).strftime("%Y-%m-%d") if stab["latest_mtime"] else ""
-                        if latest_day != day_iso:
-                            continue
-                        unsent_cnt = 0
-                        for vp in stab["video_paths"]:
-                            try:
-                                if not rec.blocked(vp):
-                                    unsent_cnt += 1
-                            except Exception:
+                    if intent["action"] == "wait":
+                        waiting_folders.append({
+                            "account": nick, "folder_name": sub, "path": sp,
+                            "reason": intent["reason"], "kind": "remark_wait",
+                        })
+                        continue
+                    _add_dir(sp, False, intent)
+                elif is_sun_dir and not is_sunday:
+                    # 工作室规矩：「周末 / 星期天 / 周日」留着星期天发，周六及平时静默跳过不误发也不打扰
+                    continue
+                elif not sub_md and watch is not None:
+                    # 检查不带日期的文件夹：绝不擅自发，但今天刚有新未发视频时静默提示 + 一键加入按钮
+                    if apisrc.is_removable_subdir(sub) or any(w in sub for w in FI.IGNORE_WORDS):
+                        continue
+                    fk = os.path.normcase(os.path.abspath(sp))
+                    if fk in seen_dir_keys or fk in watch.reported_undated:
+                        continue
+                    stab = FI.check_folder_stability(sp, min_age_sec=0.0, now=now_ts)
+                    if not stab["video_paths"]:
+                        continue
+                    latest_day = datetime.fromtimestamp(stab["latest_mtime"], BJ).strftime("%Y-%m-%d") if stab["latest_mtime"] else ""
+                    if latest_day != day_iso:
+                        continue
+                    unsent_cnt = 0
+                    for vp in stab["video_paths"]:
+                        try:
+                            if not rec.blocked(vp):
                                 unsent_cnt += 1
-                        if unsent_cnt > 0:
-                            undated_discovered.append({
-                                "account": nick, "folder_name": sub, "path": sp, "video_count": unsent_cnt,
-                            })
+                        except Exception:
+                            unsent_cnt += 1
+                    if unsent_cnt > 0:
+                        undated_discovered.append({
+                            "account": nick, "folder_name": sub, "path": sp, "video_count": unsent_cnt,
+                        })
 
         # 时效性文件夹（如 11.28时效性）排最前优先发，防止超时过期
         cand_dirs.sort(key=lambda x: (0 if x[2].get("priority") else 1))
