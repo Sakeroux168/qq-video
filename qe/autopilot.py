@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 from . import (
     aiconf, apiacc, apicover, apisrc, aplog, audiocheck, autocover, blackcover,
-    checks, cropcheck, folder_intent as FI, folders, gamecheck, longcheck, omapi, omcover,
+    checks, cropcheck, dupname, folder_intent as FI, folders, gamecheck, longcheck, omapi, omcover,
     outrocheck, plan, sharp, titleclean, titledate, topic, vertical, wmstore,
 )
 from .config import BJ, bj_now, bj_str, data_dir
@@ -1531,21 +1531,314 @@ def run(
     }
 
 
-HARD_SKIP_KEYWORDS = ("视频打不开", "文件损坏", "以前发过同名", "本批里有同名", "密钥失效")
+HARD_SKIP_KEYWORDS = ("视频打不开", "文件损坏", "0 字节", "0字节", "以前发过同名", "本批里有同名", "密钥失效")
+
+
+def classify_issue_item(item: dict[str, Any]) -> dict[str, str]:
+    """把一条待拍板 / 失败视频归类，给战报卡片与 AI 助手提供对症处理方案。
+
+    kind 取值：
+      - dup        : 历史发过同名（可 AI 改名并发布 / 移到重复删除）
+      - dup_batch  : 本批里有同名重复（可 AI 改名并发布 / 移到重复删除）
+      - retry      : 转竖屏 / 剪片尾 / 上传发布失败（可重试/重转补发 / 移走不发）
+      - override   : 内容质检疑似误拦（可放行补发 / 移走不发）
+      - corrupt    : 0 字节 / 打不开 / 文件损坏（只能移到重复删除）
+      - key_error  : 账号密钥失效（需去设置重填）
+    """
+    reasons = [str(r) for r in (item.get("reasons") or []) if r]
+    if item.get("error"):
+        reasons.append(str(item["error"]))
+    if item.get("desc"):
+        reasons.append(str(item["desc"]))
+    joined = " ".join(reasons)
+
+    if "密钥失效" in joined:
+        return {"kind": "key_error", "badge": "密钥失效", "tone": "bad", "action_label": ""}
+    if any(k in joined for k in ("视频打不开", "文件损坏", "0 字节", "0字节")):
+        return {"kind": "corrupt", "badge": "文件损坏", "tone": "bad", "action_label": ""}
+    if "本批里有同名" in joined:
+        return {"kind": "dup_batch", "badge": "批内重名", "tone": "warn", "action_label": "✦ AI 改名并发布"}
+    if "以前发过同名" in joined or "发过同名" in joined:
+        return {"kind": "dup", "badge": "重名", "tone": "warn", "action_label": "✦ AI 改名并发布"}
+    if "转竖屏失败" in joined:
+        return {"kind": "retry", "badge": "转竖屏失败", "tone": "bad", "action_label": "↻ 重转并补发"}
+    if "剪片尾失败" in joined or "自动剪片尾失败" in joined:
+        return {"kind": "retry", "badge": "剪片尾失败", "tone": "bad", "action_label": "↻ 重试并补发"}
+    if any(k in joined for k in ("发布失败", "上传失败", "超时", "另一个程序", "网络")):
+        return {"kind": "retry", "badge": "发布失败", "tone": "bad", "action_label": "↻ 重试补发"}
+
+    # 内容质检误拦：提炼一眼看懂的短胶囊标签
+    badge = "待核"
+    if "10分钟" in joined or "超长" in joined:
+        badge = "疑似超长"
+    elif "没有声音" in joined or "无音轨" in joined or "静音" in joined:
+        badge = "疑似无声"
+    elif "像《" in joined or "放错" in joined or "串游戏" in joined:
+        badge = "疑似串游戏"
+    elif "水印" in joined:
+        badge = "疑似水印"
+    elif "口播" in joined or "广告" in joined:
+        badge = "疑似广告"
+    elif "日期" in joined:
+        badge = "标题日期"
+    elif "糊" in joined or "清晰" in joined:
+        badge = "画质偏糊"
+    elif "片尾" in joined or "结尾" in joined:
+        badge = "片尾待核"
+    elif "平台" in joined or "敏感" in joined or "禁词" in joined:
+        badge = "标题敏感词"
+    return {"kind": "override", "badge": badge, "tone": "acc", "action_label": "✓ 没问题，放行补发"}
 
 
 def is_overridable_item(item: dict[str, Any]) -> bool:
-    """判断一条待拍板/失败视频是否允许用户一键放行补发（硬防重发与损坏片绝不允许误放行）。"""
+    """判断一条待拍板/失败视频是否允许用户一键放行/重试补发（重名与损坏片不直接放行）。"""
     path = str(item.get("path") or "").strip()
     if not path:
         return False
-    reasons = list(item.get("reasons") or [])
-    if item.get("error"):
-        reasons.append(str(item["error"]))
-    joined = " ".join(str(r) for r in reasons)
-    if any(k in joined for k in HARD_SKIP_KEYWORDS):
-        return False
-    return True
+    cls = classify_issue_item(item)
+    return cls["kind"] in ("override", "retry")
+
+
+def trash_issue_items(
+    items: list[dict[str, Any]],
+    *,
+    day: str = "",
+    watch: WatchState | None = None,
+    deps: dict | None = None,
+) -> dict[str, Any]:
+    """把选中的重复/损坏/不发视频连同名封面安全移进旁边的「重复删除」文件夹（不真删）。"""
+    deps = deps or {}
+    from .assistant import parse_day
+    day_iso = parse_day(day, deps.get("today_fn"))
+    moved: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    seen_p: set[str] = set()
+    for it in items or []:
+        nick = str(it.get("account") or "").strip()
+        path = str(it.get("path") or "").strip()
+        title = str(it.get("title") or (os.path.splitext(os.path.basename(path))[0] if path else "")).strip()
+        if not path:
+            errors.append({"account": nick, "title": title, "error": "缺少文件路径"})
+            continue
+        pk = pkey(path)
+        if pk in seen_p:
+            continue
+        seen_p.add(pk)
+        if not os.path.isfile(path):
+            errors.append({"account": nick, "title": title, "error": "文件已不在原目录（可能已移走或已发）"})
+            continue
+        try:
+            covs = apicover.find_all(path)
+            dsts = dupname.trash(path, covers=covs)
+            if watch is not None:
+                watch.skipped_fingerprints.pop(pk, None)
+            moved.append({"account": nick, "title": title, "old_path": path, "new_path": dsts[0] if dsts else ""})
+            aplog.write("移重复删除", f"已移入「{dupname.TRASH}」：《{title}》", level="OK", account=nick, day_iso=day_iso)
+        except Exception as e:
+            errors.append({"account": nick, "title": title, "error": str(e)[:80]})
+            aplog.write("移重复删除", f"移入失败：《{title}》—— {str(e)[:80]}", level="ERROR", account=nick, day_iso=day_iso)
+    parts = []
+    if moved:
+        parts.append(f"已将 {len(moved)} 条视频安全移入「{dupname.TRASH}」文件夹（随时可找回）")
+    if errors:
+        parts.append(f"{len(errors)} 条未能移动：" + "；".join(f"《{x['title'][:16]}》({x['error']})" for x in errors[:3]))
+    return {
+        "ok": bool(moved) and not errors,
+        "moved": moved,
+        "moved_count": len(moved),
+        "errors": errors,
+        "summary": "；".join(parts) if parts else "没有可移入「重复删除」的文件。",
+    }
+
+
+def _rename_video_and_covers(old_path: str, new_title: str) -> str:
+    """安全将视频及同级同名封面/说明文件改名为 new_title，不覆盖已有文件。"""
+    d, base = os.path.split(old_path)
+    old_stem, ext = os.path.splitext(base)
+    new_path = os.path.join(d, new_title + ext)
+    if os.path.normcase(os.path.abspath(new_path)) == os.path.normcase(os.path.abspath(old_path)):
+        return old_path
+    if os.path.exists(new_path):
+        raise FileExistsError(f"目标文件已存在：{os.path.basename(new_path)}")
+    os.rename(old_path, new_path)
+    try:
+        entries = os.listdir(d)
+    except OSError:
+        entries = []
+    for fn in entries:
+        s2, e2 = os.path.splitext(fn)
+        if s2.strip() == old_stem.strip() and e2.lower() in (".jpg", ".jpeg", ".png", ".webp", ".txt"):
+            src_c = os.path.join(d, fn)
+            dst_c = os.path.join(d, new_title + e2)
+            if os.path.isfile(src_c) and not os.path.exists(dst_c):
+                try:
+                    os.rename(src_c, dst_c)
+                except OSError:
+                    pass
+    return new_path
+
+
+def rename_and_publish(
+    st,
+    rec,
+    items: list[dict[str, Any]],
+    *,
+    day: str = "",
+    watch: WatchState | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    stopped: Callable[[], bool] | None = None,
+    deps: dict | None = None,
+) -> dict[str, Any]:
+    """对同名重名视频调用 AI 换相近标题（保留 #话题，避开历史与本批已用标题），改名后立刻走全自动发布闭环。"""
+    deps = deps or {}
+    from .assistant import day_to_md, parse_day
+    day_iso = parse_day(day, deps.get("today_fn"))
+    md = day_to_md(day_iso)
+
+    ai_cfg = aiconf.text(st, str(st.get("topic_model") or aiconf.TEXT_MODEL))
+    dup_asker = deps.get("dup_asker")
+    if dup_asker is None and not ai_cfg.key:
+        return {
+            "day_iso": day_iso, "md": md, "stopped": False,
+            "published_count": 0, "retried_count": 0, "failed_count": 0, "unsure_count": 0,
+            "skipped_count": 0, "converted_count": 0, "outro_cut_count": 0, "outro_cut_items": [],
+            "renamed_count": 0, "cleaned_dirs_count": 0, "black_covers": [], "exported_covers_count": 0,
+            "uncertain_missing": [], "skipped_items": [], "failed_items": [], "key_errors": [],
+            "missing_accounts": [], "waiting_folders": [], "done_accounts": [], "per_account": [],
+            "enabled_checks": [], "renamed_items": [], "rename_errors": [{"title": "", "error": "未配置阿里百炼 Key"}],
+            "summary": "AI 改名需要先在「设置」里填好阿里百炼 Key。",
+        }
+
+    # 为涉及的每个账号收集所有不能撞名的标题集合（历史已发 + 当前目录所有视频名）
+    taken_by_acc: dict[str, set[str]] = {}
+    accs_needed = {str(it.get("account") or "").strip() for it in (items or []) if str(it.get("account") or "").strip()}
+    for r_row in rec.rows():
+        if r_row.get("status") == "已发":
+            rk_acc = str(r_row.get("account") or "").strip()
+            if rk_acc in accs_needed:
+                nt_r = folders.norm_name(r_row.get("title") or "")
+                if nt_r:
+                    taken_by_acc.setdefault(rk_acc, set()).add(nt_r)
+    for it in items or []:
+        nk = str(it.get("account") or "").strip()
+        p_it = str(it.get("path") or "").strip()
+        if nk and p_it and os.path.isdir(os.path.dirname(p_it)):
+            try:
+                for fn in os.listdir(os.path.dirname(p_it)):
+                    st_fn, ex_fn = os.path.splitext(fn)
+                    if ex_fn.lower() in apisrc.VIDEO_EXTS:
+                        nt_fn = folders.norm_name(st_fn)
+                        if nt_fn:
+                            taken_by_acc.setdefault(nk, set()).add(nt_fn)
+            except OSError:
+                pass
+
+    ledger = topic.Ledger(data_dir() / "改名记录.json")
+    batch_at = f"{bj_str()}¦AI助手重名改名"
+    renamed_vs: list[apisrc.ApiVideo] = []
+    renamed_items: list[dict[str, Any]] = []
+    rename_errors: list[dict[str, Any]] = []
+    seen_p: set[str] = set()
+
+    for idx, it in enumerate(items or [], 1):
+        if stopped and stopped():
+            break
+        nick = str(it.get("account") or "").strip()
+        path = str(it.get("path") or "").strip()
+        title = str(it.get("title") or (os.path.splitext(os.path.basename(path))[0] if path else "")).strip()
+        if not nick or not path:
+            rename_errors.append({"account": nick, "title": title, "error": "缺少账号或文件路径"})
+            continue
+        cls = classify_issue_item(it)
+        if cls["kind"] not in ("dup", "dup_batch"):
+            rename_errors.append({"account": nick, "title": title, "error": "非同名重复视频，无需改名"})
+            continue
+        if not os.path.isfile(path):
+            rename_errors.append({"account": nick, "title": title, "error": "原视频文件已不在原目录"})
+            continue
+        pk = pkey(path)
+        if pk in seen_p:
+            continue
+        seen_p.add(pk)
+
+        if on_progress:
+            on_progress(f"AI 改名中（{idx}/{len(items)}）：[{nick}] 《{title[:18]}》…")
+
+        used_set = taken_by_acc.setdefault(nick, set())
+        if folders.norm_name(title):
+            used_set.add(folders.norm_name(title))
+
+        def _is_taken(cand: str, _s=used_set, _d=os.path.dirname(path), _ext=os.path.splitext(path)[1]) -> bool:
+            nc = folders.norm_name(cand)
+            if not nc or nc in _s:
+                return True
+            if os.path.exists(os.path.join(_d, cand + _ext)):
+                return True
+            return False
+
+        try:
+            new_t = dupname.new_title(title, _is_taken, ai_cfg, asker=dup_asker)
+        except Exception as e:
+            rename_errors.append({"account": nick, "title": title, "error": str(e)[:80]})
+            aplog.write("重名改名", f"AI 改名出错：《{title}》—— {str(e)[:80]}", level="ERROR", account=nick, day_iso=day_iso)
+            continue
+
+        if not new_t:
+            rename_errors.append({"account": nick, "title": title, "error": "AI 多次尝试仍未生成不撞名的合适标题"})
+            aplog.write("重名改名", f"AI 改名失败（未生成合适新标题）：《{title}》", level="WARN", account=nick, day_iso=day_iso)
+            continue
+
+        try:
+            new_p = _rename_video_and_covers(path, new_t)
+            try:
+                ledger.add(batch_at, path, new_p)
+            except Exception:
+                pass
+        except Exception as e:
+            rename_errors.append({"account": nick, "title": title, "error": f"文件改名失败：{str(e)[:60]}"})
+            aplog.write("重名改名", f"文件改名失败：《{title}》→《{new_t}》—— {str(e)[:60]}", level="ERROR", account=nick, day_iso=day_iso)
+            continue
+
+        used_set.add(folders.norm_name(new_t))
+        if watch is not None:
+            watch.skipped_fingerprints.pop(pk, None)
+        renamed_items.append({
+            "account": nick, "old_title": title, "new_title": new_t,
+            "old_path": path, "new_path": new_p,
+        })
+        aplog.write("重名改名", f"AI 改名成功：《{title}》→《{new_t}》", level="OK", account=nick, day_iso=day_iso)
+        renamed_vs.append(apisrc.ApiVideo(path=new_p, title=new_t, account=nick, date=md, folder=os.path.dirname(new_p)))
+
+    if not renamed_vs:
+        why_s = "；".join(f"《{r['title'][:16]}》({r['error']})" for r in rename_errors[:3]) or "没有可改名的同名视频"
+        return {
+            "day_iso": day_iso, "md": md, "stopped": False,
+            "published_count": 0, "retried_count": 0, "failed_count": 0, "unsure_count": 0,
+            "skipped_count": 0, "converted_count": 0, "outro_cut_count": 0, "outro_cut_items": [],
+            "renamed_count": 0, "cleaned_dirs_count": 0, "black_covers": [], "exported_covers_count": 0,
+            "uncertain_missing": [], "skipped_items": [], "failed_items": [], "key_errors": [],
+            "missing_accounts": [], "waiting_folders": [], "done_accounts": [], "per_account": [],
+            "enabled_checks": [], "renamed_items": [], "rename_errors": rename_errors,
+            "summary": f"未能完成 AI 改名补发：{why_s}。",
+        }
+
+    rep = run(
+        st, rec,
+        day=day_iso,
+        explicit_videos=renamed_vs,
+        watch=watch,
+        on_progress=on_progress,
+        stopped=stopped,
+        deps=deps,
+    )
+    rep["renamed_items"] = renamed_items
+    rep["rename_errors"] = rename_errors
+    rep["renamed_count"] = int(rep.get("renamed_count") or 0) + len(renamed_items)
+    pre = f"已 AI 改名 {len(renamed_items)} 条"
+    if rename_errors:
+        pre += f"（另有 {len(rename_errors)} 条改名失败）"
+    rep["summary"] = f"{pre}。" + str(rep.get("summary") or "")
+    return rep
 
 
 def override_and_publish(

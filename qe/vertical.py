@@ -140,11 +140,11 @@ def _convert(src: Path, tmp: Path, ff: str, stop, keep_orig: bool = True) -> tup
         from .topic import _numbered
         out = src.with_name(f"{_numbered(src.stem, k)}.mp4")
         k += 1
-    os.replace(src, orig)
+    _retry_fs(os.replace, src, orig)
     try:
         for _k in range(20):
             try:
-                os.rename(tmp, out)                     # 不用 replace:另一条同时转完放了同名的也不会被盖掉
+                _retry_fs(os.rename, tmp, out)          # 不用 replace:另一条同时转完放了同名的也不会被盖掉
                 break
             except FileExistsError:
                 from .topic import _numbered
@@ -153,9 +153,31 @@ def _convert(src: Path, tmp: Path, ff: str, stop, keep_orig: bool = True) -> tup
         else:
             raise OSError("同名的太多,放不回去")
     except OSError:
-        os.replace(orig, src)                       # 新的放不回去:把原片挪回来,当没转过
+        try:
+            _retry_fs(os.replace, orig, src)            # 新的放不回去:把原片挪回来,当没转过
+        except OSError:
+            pass
         raise
     return str(out), str(orig)
+
+
+def _retry_fs(fn, *args, retries: int = 5, base_wait: float = 0.3):
+    """NAS/共享盘上刚关闭的 ffmpeg 或杀软/缩略图可能短暂锁住文件(WinError 32/5)，短退避重试几次即可避开。"""
+    import time
+    last = None
+    for i in range(max(1, retries)):
+        try:
+            return fn(*args)
+        except OSError as e:
+            last = e
+            winerr = getattr(e, "winerror", None)
+            if not (isinstance(e, PermissionError) or winerr in (5, 32, 33)):
+                raise
+            if i + 1 >= retries:
+                raise
+            time.sleep(base_wait * (i + 1))
+    if last is not None:
+        raise last
 
 
 def _replace_orig(src: Path, tmp: Path) -> tuple[str, str]:
@@ -163,12 +185,17 @@ def _replace_orig(src: Path, tmp: Path) -> tuple[str, str]:
     from .topic import _numbered
     out = src.with_suffix(".mp4")
     if os.path.normcase(str(out)) == os.path.normcase(str(src)):
-        os.replace(tmp, src)                            # 一步换掉:要么还是原片,要么已经是竖屏的
+        _retry_fs(os.replace, tmp, src)                 # 一步换掉:遇到短暂占用自动退避重试
         return str(src), ""
     k = 2
     while out.exists():
         out = src.with_name(f"{_numbered(src.stem, k)}.mp4")
         k += 1
-    os.rename(tmp, out)
-    src.unlink(missing_ok=True)
+    _retry_fs(os.rename, tmp, out)
+    try:
+        _retry_fs(src.unlink)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
     return str(out), ""

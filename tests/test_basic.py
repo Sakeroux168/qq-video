@@ -9390,6 +9390,158 @@ def test_multidash_override_and_waitdone(tmp: Path):
           f"wait_uploaded 期间遇到 500M 弹窗同样自动点「继续上传」 -> {logs_500}")
 
 
+def test_issue_actions_and_vert_retry(tmp: Path):
+    print("[待拍板/失败清单对症处理方案(重名AI改名补发/移重复删除/重转补发/损坏清理) + 转竖屏文件占用重试]")
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from qe import apiacc, autopilot as AP, assistant as A, vertical as V
+    from qe.config import Settings
+    from qe.records import Records
+    from qe import folders as F
+    from gui import assistant_panel as P
+
+    # 1. 转竖屏文件短暂被占用(PermissionError / WinError 32)自动退避重试
+    attempts = [0]
+
+    def _flaky_replace():
+        attempts[0] += 1
+        if attempts[0] < 3:
+            raise PermissionError(13, "另一个程序正在使用此文件")
+        return "ok"
+
+    got_r = V._retry_fs(_flaky_replace, retries=5, base_wait=0.01)
+    check(got_r == "ok" and attempts[0] == 3, f"文件短暂占用自动退避重试成功 -> attempts={attempts[0]}")
+
+    # 2. classify_issue_item 准确归类
+    c_dup = AP.classify_issue_item({"reasons": ["这个号以前发过同名视频"]})
+    c_bat = AP.classify_issue_item({"reasons": ["本批里有同名重复视频"]})
+    c_vrt = AP.classify_issue_item({"reasons": ["转竖屏失败:另一个程序正在使用此文件"]})
+    c_lng = AP.classify_issue_item({"reasons": ["超过10分钟(11分20秒)"]})
+    c_cor = AP.classify_issue_item({"reasons": ["视频打不开/文件损坏"]})
+    check(c_dup["kind"] == "dup" and c_dup["badge"] == "重名", f"历史重名归类 -> {c_dup}")
+    check(c_bat["kind"] == "dup_batch" and c_bat["badge"] == "批内重名", f"批内重名归类 -> {c_bat}")
+    check(c_vrt["kind"] == "retry" and "重转" in c_vrt["action_label"], f"转竖屏失败归类 -> {c_vrt}")
+    check(c_lng["kind"] == "override" and c_lng["badge"] == "疑似超长", f"疑似超长归类 -> {c_lng}")
+    check(c_cor["kind"] == "corrupt" and not AP.is_overridable_item({"path": "a.mp4", "reasons": ["视频打不开/文件损坏"]}),
+          f"损坏片归类且不可放行 -> {c_cor}")
+
+    # 3. 准备隔离账号与测试视频
+    root = tmp / "ia_root" / "游戏视频"
+    d_hp = root / "和平精英--和平精英上分君" / "11.30"
+    d_hp.mkdir(parents=True)
+    f_dup1 = d_hp / "哈哈哈 #和平精英.mp4"
+    f_dup1_jpg = d_hp / "哈哈哈 #和平精英.jpg"
+    f_dup2 = d_hp / "秒换对象 #和平精英.mp4"
+    f_dup2_jpg = d_hp / "秒换对象 #和平精英.jpg"
+    f_bad = d_hp / "坏文件.mp4"
+    for f in (f_dup1, f_dup1_jpg, f_dup2, f_dup2_jpg, f_bad):
+        f.write_bytes(b"vdata")
+
+    apiacc.save([{"nick": "和平精英上分君", "source_name": "和平精英", "client_id": "hp", "secret": apiacc.seal("s"), "category": 1604, "enabled": True}])
+    st = Settings(tmp / "st_ia.json")
+    st["api_roots"] = [str(root)]
+    st["api_archive"] = str(tmp / "ia_arch" / "{date}")
+    st["api_interval"] = 0
+    st["api_cover"] = "不传"
+    st["daily_plan"] = [{"cat": "游戏", "label": "游戏总发布量", "accounts": {"和平精英上分君": 80}}]
+    st["sharp_check"] = st["crop_check"] = st["outro_check"] = st["audio_check"] = st["long_check"] = st["game_ai_check"] = False
+    rec = Records(tmp / "rec_ia.sqlite")
+    rec.api_result(F.Video(path=str(tmp / "old_hp.mp4"), title="哈哈哈 #和平精英", account="和平精英上分君", employee="", date="11.20"), "已发")
+
+    sent_titles = []
+
+    class FakeClientIA:
+        def __init__(self, *a, **k):
+            pass
+
+        def send(self, path, title, cat, **kw):
+            sent_titles.append(title)
+            return {"vid": "V", "article_id": "A_" + title[:8], "transaction_id": "T", "status": "成功"}
+
+        def list_articles(self, page=1, limit=50):
+            return {"articles": [], "total": "0"}
+
+    def _fake_dup_asker(body, avoid):
+        return f"{body}笑死我了"
+
+    deps = {
+        "today_fn": lambda: "2026-11-30",
+        "make_client": lambda _a: FakeClientIA(),
+        "check_one_fn": lambda v, words=None, ff="": {"bad_read": False, "landscape": False, "squarish": False, "w": 1080, "h": 1920, "dur": 20.0, "tags": [], "platform": []},
+        "check_account_fn": lambda cl, r_db, nick, d: {"nick": nick, "ours": 1, "live": 1, "ok": 1, "review": 0, "missing": [], "extra": []},
+        "scan_one_fn": lambda acc, s, e, **_k: ([], 0),
+        "dup_asker": _fake_dup_asker,
+        "api_interval": 0,
+    }
+
+    # 4. 移到重复删除：f_dup2 连同 .jpg 安全移进「重复删除」
+    tr_res = AP.trash_issue_items([
+        {"account": "和平精英上分君", "title": "秒换对象 #和平精英", "path": str(f_dup2), "reasons": ["本批里有同名重复视频"]},
+    ], day="2026-11-30", deps=deps)
+    check(tr_res["ok"] and tr_res["moved_count"] == 1
+          and not f_dup2.exists() and not f_dup2_jpg.exists()
+          and (d_hp / "重复删除" / "秒换对象 #和平精英.mp4").is_file()
+          and (d_hp / "重复删除" / "秒换对象 #和平精英.jpg").is_file(),
+          f"移到重复删除连同封面一起安全挪进「重复删除」 -> {tr_res}")
+
+    # 5. AI 改名并发布：f_dup1 改名为「哈哈哈笑死我了 #和平精英」并直接发出去
+    rn_res = AP.rename_and_publish(
+        st, rec,
+        [{"account": "和平精英上分君", "title": "哈哈哈 #和平精英", "path": str(f_dup1), "reasons": ["这个号以前发过同名视频"]}],
+        day="2026-11-30", deps=deps,
+    )
+    check(rn_res["published_count"] == 1
+          and len(rn_res.get("renamed_items") or []) == 1
+          and rn_res["renamed_items"][0]["new_title"] == "哈哈哈笑死我了 #和平精英"
+          and "哈哈哈笑死我了 #和平精英" in sent_titles,
+          f"同名视频 AI 改名(保留 #和平精英 话题)并一键发布成功 -> {rn_res.get('renamed_items')} / {sent_titles}")
+
+    # 6. 聊天一句话 rename_dups / trash_skipped
+    f_dup3 = d_hp / "老六教学 #和平精英.mp4"
+    f_dup3.write_bytes(b"v3")
+    agent = A.AssistantAgent(st, rec, deps=deps)
+    agent._pending_issue_items["k_dup3"] = {
+        "account": "和平精英上分君", "title": "老六教学 #和平精英", "path": str(f_dup3), "reasons": ["这个号以前发过同名视频"],
+    }
+    agent._pending_issue_items["k_bad"] = {
+        "account": "和平精英上分君", "title": "坏文件", "path": str(f_bad), "reasons": ["视频打不开/文件损坏"],
+    }
+    r_chat_rn = agent.tool_manage_watch("rename_dups", account="和平精英")
+    check(r_chat_rn.get("ok") and r_chat_rn.get("published_count") == 1 and "老六教学笑死我了 #和平精英" in sent_titles,
+          f"聊天一句话「把和平精英重名的改名发了」生效 -> {r_chat_rn}")
+    r_chat_tr = agent.tool_manage_watch("trash_skipped", account="和平精英", folder="坏文件")
+    check(r_chat_tr.get("ok") and r_chat_tr.get("moved_count") == 1 and not f_bad.exists(),
+          f"聊天一句话「把坏文件移到重复删除」生效 -> {r_chat_tr}")
+
+    # 7. UI 卡片验证：重名/失败/待核/损坏各自渲染对应按钮 + 点击后原地置灰「已处理」
+    clicked_acts = []
+    fake_rep = {
+        "day_iso": "2026-11-30", "md": "11.30", "stopped": False,
+        "published_count": 75, "retried_count": 0, "failed_count": 0, "skipped_count": 4,
+        "converted_count": 54, "outro_cut_count": 0, "outro_cut_items": [], "black_covers": [],
+        "skipped_items": [
+            {"account": "和平精英上分君", "title": "哈哈哈 #和平精英", "path": "p1.mp4", "reasons": ["这个号以前发过同名视频"]},
+            {"account": "和平精英上分君", "title": "秒换对象 #和平精英", "path": "p2.mp4", "reasons": ["本批里有同名重复视频"]},
+            {"account": "和平精英上分君", "title": "转竖屏那条", "path": "p3.mp4", "reasons": ["转竖屏失败:另一个程序正在使用此文件"]},
+            {"account": "PUBG突围君", "title": "损坏那条", "path": "p4.mp4", "reasons": ["0 字节/文件损坏"]},
+        ],
+        "failed_items": [],
+    }
+    card_w = P._AutopilotReportCard({"report": fake_rep}, compact=False, on_action=lambda a: clicked_acts.append(a))
+    check(card_w.b_rename_all is not None and "同名全改名补发 (2)" in card_w.b_rename_all.text(),
+          f"顶部出现「同名全改名补发 (2)」 -> {card_w.b_rename_all.text() if card_w.b_rename_all else None}")
+    check(card_w.b_trash_dups is not None and "同名全移重复删除 (2)" in card_w.b_trash_dups.text(),
+          f"顶部出现「同名全移重复删除 (2)」 -> {card_w.b_trash_dups.text() if card_w.b_trash_dups else None}")
+    row3_btns = [b.text() for b, _ in card_w._issue_rows[2]["btns"]]
+    check(any("重转并补发" in x for x in row3_btns), f"转竖屏失败条目显示「重转并补发」 -> {row3_btns}")
+    card_w.b_trash_dups.click()
+    check(len(clicked_acts) == 1 and clicked_acts[0]["kind"] == "trash_issues"
+          and card_w._issue_rows[0]["done"] and card_w._issue_rows[1]["done"] and not card_w._issue_rows[2]["done"],
+          f"点击「同名全移重复删除」触发 trash_issues 且两条重名卡原地变「已处理」 -> {clicked_acts}")
+    card_w.deleteLater()
+    apiacc.save([])
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -9503,6 +9655,7 @@ if __name__ == "__main__":
     test_autopilot_parallel_and_board(tmp)
     test_urgent_sunday_and_log_ui(tmp)
     test_multidash_override_and_waitdone(tmp)
+    test_issue_actions_and_vert_retry(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

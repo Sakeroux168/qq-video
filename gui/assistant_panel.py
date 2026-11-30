@@ -588,7 +588,11 @@ class AssistantHub(QObject):
     def _start(self, mode: str, arg, status: str):
         if self.is_busy():
             return
-        is_ap = (mode == "action" and isinstance(arg, dict) and arg.get("kind") in ("run_autopilot", "watch_tick", "override_publish"))
+        is_ap = (
+            mode == "action"
+            and isinstance(arg, dict)
+            and arg.get("kind") in ("run_autopilot", "watch_tick", "override_publish", "rename_publish")
+        )
         if is_ap:
             self._live_active = True
             self._live_stage = 1
@@ -677,7 +681,7 @@ class AssistantHub(QObject):
             return
         if self.is_busy():
             return
-        if kind in ("pull_back", "clean_old_folders", "run_autopilot", "override_publish") and self.owner is not None:
+        if kind in ("pull_back", "clean_old_folders", "run_autopilot", "override_publish", "rename_publish", "trash_issues") and self.owner is not None:
             busy = redo.busy_reason(self.owner)
             if busy:
                 self._append("assistant", f"暂时不能启动：{busy}")
@@ -1681,93 +1685,333 @@ class _AutopilotReportCard(QFrame):
             self.outro_group = og
             v.addWidget(og)
 
-        # 待拍板 / 失败清单（交互式卡片组：支持一键「看原片」与「没问题，放行补发」，前 4 条展开其余折叠）
+        # 待拍板 / 失败清单（按原因分类提供对症操作按钮 + 顶部快捷批量栏 + 原地处理反馈）
         issue_items: list[dict] = []
         for x in self.rep.get("skipped_items") or []:
-            issue_items.append({
+            it_d = {
                 "account": x.get("account") or "",
                 "title": x.get("title") or "",
                 "path": x.get("path") or "",
                 "reasons": list(x.get("reasons") or []),
                 "desc": "、".join(x.get("reasons") or []) or "发前检查未通过",
-            })
+            }
+            it_d["_cls"] = AP.classify_issue_item(it_d)
+            issue_items.append(it_d)
         for x in self.rep.get("failed_items") or []:
-            issue_items.append({
+            it_d = {
                 "account": x.get("account") or "",
                 "title": x.get("title") or "",
                 "path": x.get("path") or "",
                 "error": x.get("error") or "",
                 "reasons": [f"发布失败：{x.get('error', '')}"],
                 "desc": f"发布失败：{x.get('error', '')}",
-            })
+            }
+            it_d["_cls"] = AP.classify_issue_item(it_d)
+            issue_items.append(it_d)
         self.issue_group = None
         self.lab_issue_head = None
+        self.lab_issue_stat = None
+        self._batch_bar = None
+        self._batch_cap = None
         self.b_release_all = None
+        self.b_rename_all = None
+        self.b_trash_dups = None
         self._more_box = None
         self.b_more = None
         self.lab_issues = None
+        self._issue_rows: list[dict] = []
+        self._batch_btns: list[tuple[QPushButton, str]] = []
         if issue_items:
             ig = QFrame()
             ig.setObjectName("apIssueGroup")
             il_root = QVBoxLayout(ig)
-            il_root.setContentsMargins(10, 8, 10, 8)
-            il_root.setSpacing(6)
+            il_root.setContentsMargins(10, 10, 10, 10)
+            il_root.setSpacing(8)
 
+            dup_items = [it for it in issue_items if it["_cls"]["kind"] in ("dup", "dup_batch") and it.get("path")]
+            retry_items = [it for it in issue_items if it["_cls"]["kind"] == "retry" and it.get("path")]
+            override_only = [it for it in issue_items if it["_cls"]["kind"] == "override" and it.get("path")]
+            corrupt_items = [it for it in issue_items if it["_cls"]["kind"] == "corrupt"]
             overridables = [it for it in issue_items if AP.is_overridable_item(it)]
+
+            stat_parts = []
+            if dup_items:
+                stat_parts.append(f"重名 {len(dup_items)}")
+            if retry_items:
+                stat_parts.append(f"失败 {len(retry_items)}")
+            if override_only:
+                stat_parts.append(f"待核 {len(override_only)}")
+            if corrupt_items:
+                stat_parts.append(f"损坏 {len(corrupt_items)}")
+
             ih = QHBoxLayout()
             ih.setSpacing(6)
             self.lab_issue_head = QLabel(f"⚠ 待拍板 / 失败清单（{len(issue_items)} 条）")
-            ih.addWidget(self.lab_issue_head, 1)
-            if len(overridables) >= 2 and self.on_action is not None:
-                ba = QPushButton(f"全部放行补发 ({len(overridables)})")
-                ba.setObjectName("primary")
-                ba.setCursor(Qt.CursorShape.PointingHandCursor)
-                act_all = {
-                    "label": f"放行补发全部 {len(overridables)} 条",
-                    "kind": "override_publish",
-                    "payload": {"items": overridables, "day": self.rep.get("day_iso") or ""},
-                }
-                ba.clicked.connect(lambda _c=False, a=act_all, btn=ba: self._clicked_release(btn, a, mark_all=True))
-                ih.addWidget(ba, 0)
-                self.b_release_all = ba
-                self._release_btns.append(ba)
+            ih.addWidget(self.lab_issue_head, 0)
+            ih.addStretch(1)
+            if stat_parts:
+                self.lab_issue_stat = QLabel(" · ".join(stat_parts))
+                ih.addWidget(self.lab_issue_stat, 0)
             il_root.addLayout(ih)
 
+            # 顶部快捷批量栏（仅当存在可批量处理组时展示）
+            def _clean_payload(lst: list[dict]) -> list[dict]:
+                return [{k: v for k, v in x.items() if k != "_cls"} for x in lst]
+
+            has_batch = (self.on_action is not None) and (len(dup_items) >= 2 or len(overridables) >= 2)
+            if has_batch:
+                bb = QFrame()
+                bb.setObjectName("apBatchBar")
+                bl = QHBoxLayout(bb)
+                bl.setContentsMargins(9, 6, 9, 6)
+                bl.setSpacing(6)
+                self._batch_cap = QLabel("批量处理")
+                bl.addWidget(self._batch_cap, 0)
+                if len(dup_items) >= 2:
+                    brn = QPushButton(f"✦ 同名全改名补发 ({len(dup_items)})")
+                    brn.setFixedHeight(26)
+                    brn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    act_rn = {
+                        "label": f"同名全改名补发 ({len(dup_items)} 条)",
+                        "kind": "rename_publish",
+                        "payload": {"items": _clean_payload(dup_items), "day": self.rep.get("day_iso") or ""},
+                    }
+                    brn.clicked.connect(
+                        lambda _c=False, a=act_rn, btn=brn, ps=[x["path"] for x in dup_items]:
+                            self._clicked_issue_action(btn, a, ps, "已发起 AI 改名并发布", mark_group="dup")
+                    )
+                    bl.addWidget(brn, 0)
+                    self.b_rename_all = brn
+                    self._batch_btns.append((brn, "primary"))
+                    self._release_btns.append(brn)
+
+                    btd = QPushButton(f"同名全移重复删除 ({len(dup_items)})")
+                    btd.setFixedHeight(26)
+                    btd.setCursor(Qt.CursorShape.PointingHandCursor)
+                    act_td = {
+                        "label": f"同名全移重复删除 ({len(dup_items)} 条)",
+                        "kind": "trash_issues",
+                        "payload": {"items": _clean_payload(dup_items), "day": self.rep.get("day_iso") or ""},
+                    }
+                    btd.clicked.connect(
+                        lambda _c=False, a=act_td, btn=btd, ps=[x["path"] for x in dup_items]:
+                            self._clicked_issue_action(btn, a, ps, "✓ 已移入旁边的「重复删除」文件夹", mark_group="dup")
+                    )
+                    bl.addWidget(btd, 0)
+                    self.b_trash_dups = btd
+                    self._batch_btns.append((btd, "soft_bad"))
+                    self._release_btns.append(btd)
+
+                if len(overridables) >= 2:
+                    ba_txt = (
+                        f"全部重试补发 ({len(overridables)})"
+                        if (retry_items and not override_only)
+                        else f"全部放行补发 ({len(overridables)})"
+                    )
+                    ba = QPushButton(ba_txt)
+                    ba.setFixedHeight(26)
+                    ba.setCursor(Qt.CursorShape.PointingHandCursor)
+                    act_all = {
+                        "label": f"放行补发全部 {len(overridables)} 条",
+                        "kind": "override_publish",
+                        "payload": {"items": _clean_payload(overridables), "day": self.rep.get("day_iso") or ""},
+                    }
+                    ba.clicked.connect(
+                        lambda _c=False, a=act_all, btn=ba, ps=[x["path"] for x in overridables]:
+                            self._clicked_issue_action(btn, a, ps, "已发起放行/重试补发", mark_group="overridable")
+                    )
+                    bl.addWidget(ba, 0)
+                    self.b_release_all = ba
+                    self._batch_btns.append((ba, "primary" if not dup_items else "soft_ok"))
+                    self._release_btns.append(ba)
+
+                bl.addStretch(1)
+                self._batch_bar = bb
+                il_root.addWidget(bb)
+
             def _make_issue_row(it: dict) -> QFrame:
+                cls = it["_cls"]
+                kind_c = cls["kind"]
+                clean_it = {k: v for k, v in it.items() if k != "_cls"}
+                vp = str(it.get("path") or "")
+
                 ic = QFrame()
                 ic.setObjectName("apIssueItem")
-                rl = QHBoxLayout(ic)
-                rl.setContentsMargins(8, 6, 8, 6)
-                rl.setSpacing(6)
-                tv = QVBoxLayout()
-                tv.setSpacing(2)
-                lt = QLabel(f"[{it['account']}] 《{it['title'][:24]}》")
+                cl = QVBoxLayout(ic)
+                cl.setContentsMargins(10, 8, 10, 8)
+                cl.setSpacing(5)
+
+                # 第 1 行：彩色类型胶囊 + 账号标题
+                r1 = QHBoxLayout()
+                r1.setSpacing(6)
+                lb_badge = QLabel(cls["badge"])
+                r1.addWidget(lb_badge, 0)
+                lt = QLabel(f"[{it['account']}] 《{it['title'][:32]}》")
                 lt.setWordWrap(True)
+                r1.addWidget(lt, 1)
+                cl.addLayout(r1)
+
+                # 第 2 行：原因说明
                 ls = QLabel(it["desc"])
                 ls.setWordWrap(True)
-                tv.addWidget(lt)
-                tv.addWidget(ls)
-                rl.addLayout(tv, 1)
-                vp = str(it.get("path") or "")
+                cl.addWidget(ls)
+
+                # 第 3 行：对症操作按钮栏
+                action_bar = QWidget()
+                action_bar.setStyleSheet("background:transparent; border:none;")
+                r3 = QHBoxLayout(action_bar)
+                r3.setContentsMargins(0, 1, 0, 0)
+                r3.setSpacing(6)
+                row_btns: list[tuple[QPushButton, str]] = []
+
+                if self.on_action is not None and vp:
+                    if kind_c in ("dup", "dup_batch"):
+                        b1 = QPushButton("✦ AI 改名并发布")
+                        b1.setFixedHeight(26)
+                        b1.setCursor(Qt.CursorShape.PointingHandCursor)
+                        act_rn1 = {
+                            "label": f"AI 改名并发布：{it['account']}《{it['title'][:14]}》",
+                            "kind": "rename_publish",
+                            "payload": {"items": [clean_it], "day": self.rep.get("day_iso") or ""},
+                        }
+                        b1.clicked.connect(
+                            lambda _c=False, a=act_rn1, btn=b1, p=vp:
+                                self._clicked_issue_action(btn, a, [p], "已发起 AI 改名并发布")
+                        )
+                        r3.addWidget(b1, 0)
+                        row_btns.append((b1, "soft_acc"))
+                        self._release_btns.append(b1)
+
+                        b2 = QPushButton("移到重复删除")
+                        b2.setFixedHeight(26)
+                        b2.setCursor(Qt.CursorShape.PointingHandCursor)
+                        act_tr1 = {
+                            "label": f"移到重复删除：{it['account']}《{it['title'][:14]}》",
+                            "kind": "trash_issues",
+                            "payload": {"items": [clean_it], "day": self.rep.get("day_iso") or ""},
+                        }
+                        b2.clicked.connect(
+                            lambda _c=False, a=act_tr1, btn=b2, p=vp:
+                                self._clicked_issue_action(btn, a, [p], "✓ 已移入旁边的「重复删除」文件夹")
+                        )
+                        r3.addWidget(b2, 0)
+                        row_btns.append((b2, "soft_bad"))
+                        self._release_btns.append(b2)
+
+                    elif kind_c == "retry":
+                        b1 = QPushButton(cls.get("action_label") or "↻ 重试补发")
+                        b1.setFixedHeight(26)
+                        b1.setCursor(Qt.CursorShape.PointingHandCursor)
+                        act_rt = {
+                            "label": f"重试补发：{it['account']}《{it['title'][:14]}》",
+                            "kind": "override_publish",
+                            "payload": {"items": [clean_it], "day": self.rep.get("day_iso") or ""},
+                        }
+                        b1.clicked.connect(
+                            lambda _c=False, a=act_rt, btn=b1, p=vp:
+                                self._clicked_issue_action(btn, a, [p], "已发起重试补发")
+                        )
+                        r3.addWidget(b1, 0)
+                        row_btns.append((b1, "soft_acc"))
+                        self._release_btns.append(b1)
+
+                        b2 = QPushButton("移走不发")
+                        b2.setFixedHeight(26)
+                        b2.setCursor(Qt.CursorShape.PointingHandCursor)
+                        act_tr = {
+                            "label": f"移到重复删除：{it['account']}《{it['title'][:14]}》",
+                            "kind": "trash_issues",
+                            "payload": {"items": [clean_it], "day": self.rep.get("day_iso") or ""},
+                        }
+                        b2.clicked.connect(
+                            lambda _c=False, a=act_tr, btn=b2, p=vp:
+                                self._clicked_issue_action(btn, a, [p], "✓ 已移入旁边的「重复删除」文件夹")
+                        )
+                        r3.addWidget(b2, 0)
+                        row_btns.append((b2, "neutral"))
+                        self._release_btns.append(b2)
+
+                    elif kind_c == "override":
+                        b1 = QPushButton("✓ 没问题，放行补发")
+                        b1.setFixedHeight(26)
+                        b1.setCursor(Qt.CursorShape.PointingHandCursor)
+                        act_ov = {
+                            "label": f"放行补发：{it['account']}《{it['title'][:14]}》",
+                            "kind": "override_publish",
+                            "payload": {"items": [clean_it], "day": self.rep.get("day_iso") or ""},
+                        }
+                        b1.clicked.connect(
+                            lambda _c=False, a=act_ov, btn=b1, p=vp:
+                                self._clicked_issue_action(btn, a, [p], "已发起放行补发")
+                        )
+                        r3.addWidget(b1, 0)
+                        row_btns.append((b1, "soft_ok"))
+                        self._release_btns.append(b1)
+
+                        b2 = QPushButton("移走不发")
+                        b2.setFixedHeight(26)
+                        b2.setCursor(Qt.CursorShape.PointingHandCursor)
+                        act_tr = {
+                            "label": f"移到重复删除：{it['account']}《{it['title'][:14]}》",
+                            "kind": "trash_issues",
+                            "payload": {"items": [clean_it], "day": self.rep.get("day_iso") or ""},
+                        }
+                        b2.clicked.connect(
+                            lambda _c=False, a=act_tr, btn=b2, p=vp:
+                                self._clicked_issue_action(btn, a, [p], "✓ 已移入旁边的「重复删除」文件夹")
+                        )
+                        r3.addWidget(b2, 0)
+                        row_btns.append((b2, "neutral"))
+                        self._release_btns.append(b2)
+
+                    elif kind_c == "corrupt":
+                        b1 = QPushButton("移到重复删除")
+                        b1.setFixedHeight(26)
+                        b1.setCursor(Qt.CursorShape.PointingHandCursor)
+                        act_tr = {
+                            "label": f"清理损坏片：{it['account']}《{it['title'][:14]}》",
+                            "kind": "trash_issues",
+                            "payload": {"items": [clean_it], "day": self.rep.get("day_iso") or ""},
+                        }
+                        b1.clicked.connect(
+                            lambda _c=False, a=act_tr, btn=b1, p=vp:
+                                self._clicked_issue_action(btn, a, [p], "✓ 已移入旁边的「重复删除」文件夹")
+                        )
+                        r3.addWidget(b1, 0)
+                        row_btns.append((b1, "soft_bad"))
+                        self._release_btns.append(b1)
+
+                r3.addStretch(1)
                 if vp:
-                    bv = QPushButton("看原片")
-                    bv.setObjectName("link")
-                    bv.setCursor(Qt.CursorShape.PointingHandCursor)
-                    bv.clicked.connect(lambda _c=False, p=vp: self._open_shot(p))
-                    rl.addWidget(bv, 0)
-                if AP.is_overridable_item(it) and self.on_action is not None:
-                    br = QPushButton("没问题，放行补发")
-                    br.setObjectName("pill")
-                    br.setCursor(Qt.CursorShape.PointingHandCursor)
-                    act_one = {
-                        "label": f"放行补发：{it['account']}《{it['title'][:14]}》",
-                        "kind": "override_publish",
-                        "payload": {"items": [it], "day": self.rep.get("day_iso") or ""},
-                    }
-                    br.clicked.connect(lambda _c=False, a=act_one, btn=br: self._clicked_release(btn, a, mark_all=False))
-                    rl.addWidget(br, 0)
-                    self._release_btns.append(br)
+                    if kind_c == "corrupt":
+                        bv = QPushButton("打开文件夹")
+                        bv.setFixedHeight(26)
+                        bv.setCursor(Qt.CursorShape.PointingHandCursor)
+                        bv.clicked.connect(lambda _c=False, p=vp: self._open_dir(p))
+                        r3.addWidget(bv, 0)
+                        row_btns.append((bv, "link"))
+                    else:
+                        bv = QPushButton("看原片")
+                        bv.setFixedHeight(26)
+                        bv.setCursor(Qt.CursorShape.PointingHandCursor)
+                        bv.clicked.connect(lambda _c=False, p=vp: self._open_shot(p))
+                        r3.addWidget(bv, 0)
+                        row_btns.append((bv, "link"))
+
+                cl.addWidget(action_bar)
                 self._issue_cards.append((ic, lt, ls))
+                self._issue_rows.append({
+                    "frame": ic,
+                    "badge": lb_badge,
+                    "title": lt,
+                    "desc": ls,
+                    "bar": action_bar,
+                    "btns": row_btns,
+                    "tone": cls["tone"],
+                    "kind": kind_c,
+                    "path": vp,
+                    "done": False,
+                })
                 return ic
 
             for it in issue_items[:4]:
@@ -1815,16 +2059,35 @@ class _AutopilotReportCard(QFrame):
         n = getattr(self, "_more_count", 0)
         self.b_more.setText("收起 ▴" if vis else f"展开其余 {n} 条 ▾")
 
-    def _clicked_release(self, btn: QPushButton, act: dict, mark_all: bool = False):
-        if mark_all:
-            for b in self._release_btns:
-                self._released_btns.add(id(b))
-                b.setEnabled(False)
+    def _clicked_issue_action(self, btn: QPushButton, act: dict, paths: list[str], done_note: str, mark_group: str = ""):
+        path_set = {p for p in (paths or []) if p}
+        self._released_btns.add(id(btn))
+        btn.setEnabled(False)
+        if mark_group == "dup":
+            for b in (self.b_rename_all, self.b_trash_dups):
+                if b is not None:
+                    self._released_btns.add(id(b))
+                    b.setEnabled(False)
+            btn.setText("已发起")
+        elif mark_group == "overridable":
+            if self.b_release_all is not None:
+                self._released_btns.add(id(self.b_release_all))
+                self.b_release_all.setEnabled(False)
             btn.setText("已发起放行补发")
         else:
-            self._released_btns.add(id(btn))
-            btn.setEnabled(False)
             btn.setText("已发起")
+
+        # 将涉及的小卡片原地更新为「已处理」浅灰态，视觉反馈立即可见
+        for r in self._issue_rows:
+            if r["path"] in path_set:
+                r["done"] = True
+                r["badge"].setText("已处理")
+                r["desc"].setText(done_note)
+                r["bar"].hide()
+                for rb, _st in r["btns"]:
+                    self._released_btns.add(id(rb))
+                    rb.setEnabled(False)
+        self.retheme()
         if self.on_action is not None:
             self.on_action(act)
 
@@ -1835,6 +2098,19 @@ class _AutopilotReportCard(QFrame):
                 os.startfile(path)
             except OSError:
                 pass
+
+    def _open_dir(self, path: str):
+        import os
+        import subprocess
+        if not path:
+            return
+        try:
+            if os.path.isfile(path):
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            elif os.path.isdir(os.path.dirname(path)):
+                os.startfile(os.path.dirname(path))
+        except OSError:
+            pass
 
     def set_busy(self, busy: bool):
         for b in self._outro_btns:
@@ -1850,7 +2126,7 @@ class _AutopilotReportCard(QFrame):
         self.setStyleSheet(
             f"QFrame#apReport {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:14px; }}"
         )
-        self.lab_title.setStyleSheet(f"font-size:14px; font-weight:bold; color:{t['tx']}; background:transparent;")
+        self.lab_title.setStyleSheet(f"font-size:14px; font-weight:bold; color:{t['tx']}; border:none; background:transparent;")
         if self.lab_clean is not None:
             self.lab_clean.setStyleSheet(
                 f"background:{t['ok_bg']}; color:{t['ok']}; border-radius:9px; padding:2px 9px; font-size:11px; font-weight:bold;"
@@ -1858,30 +2134,97 @@ class _AutopilotReportCard(QFrame):
         tone_map = {"acc": t["acc"], "ok": t["ok"], "warn": t["warn"], "bad": t["bad"], "normal": t["tx"]}
         for box, v_lbl, l_lbl, tone in self._tiles:
             box.setStyleSheet(f"QFrame#apMetric {{ background:{t['soft']}; border-radius:10px; border:none; }}")
-            v_lbl.setStyleSheet(f"font-size:17px; font-weight:bold; color:{tone_map.get(tone, t['tx'])}; background:transparent;")
-            l_lbl.setStyleSheet(f"font-size:11px; color:{t['mu']}; background:transparent;")
+            v_lbl.setStyleSheet(f"font-size:17px; font-weight:bold; color:{tone_map.get(tone, t['tx'])}; border:none; background:transparent;")
+            l_lbl.setStyleSheet(f"font-size:11px; color:{t['mu']}; border:none; background:transparent;")
         if self.lab_prep is not None:
-            self.lab_prep.setStyleSheet(f"color:{t['mu']}; font-size:12px; background:transparent;")
+            self.lab_prep.setStyleSheet(f"color:{t['mu']}; font-size:12px; border:none; background:transparent;")
         if self.outro_group is not None:
             self.outro_group.setStyleSheet(
                 f"QFrame#apOutroGroup {{ background:{t['acc_bg']}; border:1px solid {t['line']}; border-radius:10px; }}"
             )
-            self.lab_outro_head.setStyleSheet(f"color:{t['acc']}; font-weight:bold; font-size:12px; background:transparent;")
+            self.lab_outro_head.setStyleSheet(f"color:{t['acc']}; font-weight:bold; font-size:12px; border:none; background:transparent;")
             for ic, lt, ls in self._outro_cards:
                 ic.setStyleSheet(f"QFrame#apOutroItem {{ background:{t['card']}; border:1px solid {t['line2']}; border-radius:8px; }}")
-                lt.setStyleSheet(f"color:{t['tx']}; font-size:12px; font-weight:bold; background:transparent;")
-                ls.setStyleSheet(f"color:{t['mu']}; font-size:11px; background:transparent;")
+                lt.setStyleSheet(f"color:{t['tx']}; font-size:12px; font-weight:bold; border:none; background:transparent;")
+                ls.setStyleSheet(f"color:{t['mu']}; font-size:11px; border:none; background:transparent;")
         if self.issue_group is not None:
             self.issue_group.setStyleSheet(
-                f"QFrame#apIssueGroup {{ background:{t['warn_bg']}; border:1px solid {t['line']}; border-radius:10px; }}"
+                f"QFrame#apIssueGroup {{ background:{t['warn_bg']}; border:1px solid {t['warn']}; border-radius:12px; }}"
             )
-            self.lab_issue_head.setStyleSheet(f"color:{t['warn']}; font-weight:bold; font-size:12px; background:transparent;")
-            for ic, lt, ls in self._issue_cards:
-                ic.setStyleSheet(f"QFrame#apIssueItem {{ background:{t['card']}; border:1px solid {t['line2']}; border-radius:8px; }}")
-                lt.setStyleSheet(f"color:{t['tx']}; font-size:12px; font-weight:bold; background:transparent;")
-                ls.setStyleSheet(f"color:{t['mu']}; font-size:11px; background:transparent;")
+            self.lab_issue_head.setStyleSheet(f"color:{t['warn']}; font-weight:bold; font-size:13px; border:none; background:transparent;")
+            if self.lab_issue_stat is not None:
+                self.lab_issue_stat.setStyleSheet(f"color:{t['tx2']}; font-size:11px; border:none; background:transparent;")
+            btn_styles = {
+                "primary": (
+                    f"QPushButton {{ background:{t['acc']}; color:#ffffff; border:none; border-radius:7px; "
+                    f"padding:0 10px; font-size:11px; font-weight:bold; }}"
+                    f"QPushButton:hover {{ background:{t['acc_h']}; }}"
+                    f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; }}"
+                ),
+                "soft_acc": (
+                    f"QPushButton {{ background:{t['acc_bg']}; color:{t['acc']}; border:1px solid {t['acc']}; "
+                    f"border-radius:7px; padding:0 9px; font-size:11px; font-weight:bold; }}"
+                    f"QPushButton:hover {{ background:{t['acc']}; color:#ffffff; }}"
+                    f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
+                ),
+                "soft_ok": (
+                    f"QPushButton {{ background:{t['ok_bg']}; color:{t['ok']}; border:1px solid {t['ok']}; "
+                    f"border-radius:7px; padding:0 9px; font-size:11px; font-weight:bold; }}"
+                    f"QPushButton:hover {{ background:{t['ok']}; color:#ffffff; }}"
+                    f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
+                ),
+                "soft_bad": (
+                    f"QPushButton {{ background:{t['card']}; color:{t['bad']}; border:1px solid {t['line']}; "
+                    f"border-radius:7px; padding:0 9px; font-size:11px; }}"
+                    f"QPushButton:hover {{ background:{t['bad_bg']}; border-color:{t['bad']}; }}"
+                    f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
+                ),
+                "neutral": (
+                    f"QPushButton {{ background:{t['card']}; color:{t['tx2']}; border:1px solid {t['line']}; "
+                    f"border-radius:7px; padding:0 9px; font-size:11px; }}"
+                    f"QPushButton:hover {{ background:{t['soft']}; }}"
+                    f"QPushButton:disabled {{ background:{t['soft']}; color:{t['dim']}; border-color:{t['line']}; }}"
+                ),
+                "link": (
+                    f"QPushButton {{ background:transparent; color:{t['acc']}; border:none; "
+                    f"padding:0 6px; font-size:11px; font-weight:bold; }}"
+                    f"QPushButton:hover {{ text-decoration:underline; }}"
+                ),
+            }
+            if self._batch_bar is not None:
+                self._batch_bar.setStyleSheet(
+                    f"QFrame#apBatchBar {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:9px; }}"
+                )
+            if self._batch_cap is not None:
+                self._batch_cap.setStyleSheet(f"color:{t['mu']}; font-size:11px; font-weight:bold; border:none; background:transparent;")
+            for b, st_key in self._batch_btns:
+                b.setStyleSheet(btn_styles.get(st_key, btn_styles["neutral"]))
+
+            badge_tones = {
+                "warn": (t["warn_bg"], t["warn"]),
+                "bad": (t["bad_bg"], t["bad"]),
+                "acc": (t["acc_bg"], t["acc"]),
+                "ok": (t["ok_bg"], t["ok"]),
+            }
+            for r in self._issue_rows:
+                done = bool(r.get("done"))
+                bg_c = t["soft"] if done else t["card"]
+                r["frame"].setStyleSheet(
+                    f"QFrame#apIssueItem {{ background:{bg_c}; border:1px solid {t['line']}; border-radius:10px; }}"
+                )
+                b_bg, b_fg = (t["ok_bg"], t["ok"]) if done else badge_tones.get(r["tone"], (t["soft"], t["tx2"]))
+                r["badge"].setStyleSheet(
+                    f"background:{b_bg}; color:{b_fg}; border:none; border-radius:5px; "
+                    f"padding:1px 6px; font-size:11px; font-weight:bold;"
+                )
+                r["title"].setStyleSheet(
+                    f"color:{t['dim'] if done else t['tx']}; font-size:12px; font-weight:bold; border:none; background:transparent;"
+                )
+                r["desc"].setStyleSheet(f"color:{t['mu']}; font-size:11px; border:none; background:transparent;")
+                for rb, st_key in r["btns"]:
+                    rb.setStyleSheet(btn_styles.get(st_key, btn_styles["neutral"]))
         if self.lab_extra is not None:
-            self.lab_extra.setStyleSheet(f"color:{t['dim']}; font-size:12px; background:transparent;")
+            self.lab_extra.setStyleSheet(f"color:{t['dim']}; font-size:12px; border:none; background:transparent;")
 
 
 class _Bubble(QFrame):
