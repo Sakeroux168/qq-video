@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import html as _html
+import os
 import re as _re
 import time
 
@@ -371,6 +372,7 @@ class AssistantHub(QObject):
     accounts_changed = Signal(object)
     _live_log_sig = Signal(str, str, str)
     _acc_event_sig = Signal(object)
+    _task_event_sig = Signal(object)
     key_alert = Signal(str)
     status_changed = Signal(str)
     busy_changed = Signal(bool)
@@ -389,15 +391,24 @@ class AssistantHub(QObject):
         self._live_stage: int = 0
         self._live_headline: str = ""
         self._live_lines: list[str] = []
+        self._live_started_at: float = 0.0
+        self._live_phase: dict = {"stage_idx": 1, "label": "准备中", "done": 0, "total": 0, "unit": "条"}
+        self._active_tasks: dict[str, dict] = {}
+        self._last_done: dict | None = None
+        self._hb_tick: int = 0
         self._acc_map: dict[str, dict] = {}
         self._acc_order: list[str] = []
         self._all_logs: list[str] = []
         self._acc_logs: dict[str, list[str]] = {}
         self._live_log_sig.connect(self._on_live_log)
         self._acc_event_sig.connect(self._on_acc_event)
+        self._task_event_sig.connect(self._on_task_event)
         self._watch_timer = QTimer(self)
         self._watch_timer.setInterval(1000)
         self._watch_timer.timeout.connect(self._on_watch_second)
+        self._hb_timer = QTimer(self)
+        self._hb_timer.setInterval(1000)
+        self._hb_timer.timeout.connect(self._on_hb_second)
 
     def _aplog_listener(self, line: str, stage: str, _level: str, acc: str, _msg: str):
         if self._live_active:
@@ -405,6 +416,79 @@ class AssistantHub(QObject):
 
     def _acc_listener(self, ev: dict):
         self._acc_event_sig.emit(dict(ev))
+
+    def _task_listener(self, ev: dict):
+        if self._live_active:
+            self._task_event_sig.emit(dict(ev))
+
+    def _on_hb_second(self):
+        if not self._live_active:
+            self._hb_timer.stop()
+            return
+        self._hb_tick += 1
+        self.live_changed.emit(self.live_info())
+
+    def _on_task_event(self, ev: dict):
+        if not self._live_active or not isinstance(ev, dict):
+            return
+        now = time.monotonic()
+        op = str(ev.get("op") or "")
+        if op == "reset":
+            self._active_tasks.clear()
+            self._last_done = None
+        elif op == "phase":
+            s_idx = int(ev.get("stage_idx") or 0)
+            if s_idx:
+                self._live_stage = max(self._live_stage, s_idx)
+            self._live_phase = {
+                "stage_idx": s_idx or self._live_stage or 1,
+                "label": str(ev.get("label") or "处理中"),
+                "done": int(ev.get("done") or 0),
+                "total": int(ev.get("total") or 0),
+                "unit": str(ev.get("unit") or "条"),
+            }
+        elif op == "start":
+            tid = str(ev.get("id") or "")
+            if tid:
+                self._active_tasks[tid] = {
+                    "id": tid,
+                    "stage": str(ev.get("stage") or "处理中"),
+                    "tone": str(ev.get("tone") or "acc"),
+                    "account": str(ev.get("account") or ""),
+                    "title": str(ev.get("title") or ""),
+                    "metric": str(ev.get("metric") or ""),
+                    "pct": ev.get("pct"),
+                    "started_at": now,
+                    "stage_started_at": now,
+                    "wait_max": int(ev.get("wait_max") or 0),
+                }
+        elif op == "update":
+            tid = str(ev.get("id") or "")
+            cur = self._active_tasks.get(tid)
+            if cur is not None:
+                old_stg = cur.get("stage")
+                new_stg = str(ev.get("stage") or old_stg)
+                if new_stg != old_stg:
+                    cur["stage_started_at"] = now
+                cur["stage"] = new_stg
+                if ev.get("tone"):
+                    cur["tone"] = str(ev["tone"])
+                if "metric" in ev:
+                    cur["metric"] = str(ev.get("metric") or "")
+                if "pct" in ev:
+                    cur["pct"] = ev.get("pct")
+                if "wait_max" in ev:
+                    cur["wait_max"] = int(ev.get("wait_max") or 0)
+        elif op == "done":
+            tid = str(ev.get("id") or "")
+            self._active_tasks.pop(tid, None)
+            self._last_done = {
+                "account": str(ev.get("account") or ""),
+                "title": str(ev.get("title") or ""),
+                "summary": str(ev.get("summary") or "已完成"),
+                "at": now,
+            }
+        self.live_changed.emit(self.live_info())
 
     def _stage_from_text(self, text: str) -> int:
         for ch, idx in _STAGE_MAP.items():
@@ -434,6 +518,7 @@ class AssistantHub(QObject):
     def _on_acc_event(self, ev: dict):
         if not isinstance(ev, dict):
             return
+        now = time.monotonic()
         if "__batch__" in ev:
             items = list(ev.get("__batch__") or [])
             self._acc_map = {}
@@ -441,14 +526,29 @@ class AssistantHub(QObject):
             for it in items:
                 nk = str(it.get("account") or "")
                 if nk:
-                    self._acc_map[nk] = dict(it)
+                    d = dict(it)
+                    if d.get("status") == "running":
+                        d.setdefault("stage_started_at", now)
+                    self._acc_map[nk] = d
                     self._acc_order.append(nk)
         else:
             nk = str(ev.get("account") or "")
             if nk:
+                prev = self._acc_map.get(nk) or {}
+                d = dict(ev)
+                if d.get("status") == "running":
+                    # 只有从非 running 切进 running，或者切换了大阶段前缀时才重置该号秒表
+                    p_stg = str(prev.get("stage") or "").split("·")[0]
+                    c_stg = str(d.get("stage") or "").split("·")[0]
+                    if prev.get("status") == "running" and p_stg == c_stg and prev.get("stage_started_at"):
+                        d["stage_started_at"] = prev["stage_started_at"]
+                    else:
+                        d["stage_started_at"] = now
+                else:
+                    d.pop("stage_started_at", None)
                 if nk not in self._acc_map:
                     self._acc_order.append(nk)
-                self._acc_map[nk] = dict(ev)
+                self._acc_map[nk] = d
         self.accounts_changed.emit(self.account_cards_info())
 
     def _on_worker_progress(self, text: str):
@@ -502,6 +602,37 @@ class AssistantHub(QObject):
         return list(self._all_logs)
 
     def live_info(self) -> dict:
+        now = time.monotonic()
+        tasks_out = []
+        for t_it in self._active_tasks.values():
+            el = max(0, int(now - float(t_it.get("started_at") or now)))
+            stg_el = max(0, int(now - float(t_it.get("stage_started_at") or t_it.get("started_at") or now)))
+            wmax = int(t_it.get("wait_max") or 0)
+            metric = str(t_it.get("metric") or "")
+            pct = t_it.get("pct")
+            if wmax > 0:
+                metric = f"{stg_el}s / {wmax}s"
+                pct = max(0, min(100, int(round(stg_el * 100 / wmax))))
+            tasks_out.append({
+                "id": t_it["id"],
+                "stage": t_it["stage"],
+                "tone": t_it["tone"],
+                "account": t_it["account"],
+                "title": t_it["title"],
+                "metric": metric,
+                "pct": pct,
+                "elapsed_sec": el,
+            })
+        last_done_out = None
+        if self._last_done is not None:
+            ago = max(0, int(now - float(self._last_done.get("at") or now)))
+            last_done_out = {
+                "account": self._last_done.get("account") or "",
+                "title": self._last_done.get("title") or "",
+                "summary": self._last_done.get("summary") or "",
+                "ago_sec": ago,
+            }
+        total_elapsed = max(0, int(now - self._live_started_at)) if (self._live_active and self._live_started_at > 0) else 0
         return {
             "active": self._live_active,
             "stage": self._live_stage,
@@ -509,6 +640,11 @@ class AssistantHub(QObject):
             "lines": list(self._live_lines),
             "all_logs": list(self._all_logs),
             "acc_logs": {k: list(v) for k, v in self._acc_logs.items()},
+            "elapsed_sec": total_elapsed,
+            "phase": dict(self._live_phase),
+            "tasks": tasks_out,
+            "last_done": last_done_out,
+            "tick": self._hb_tick,
         }
 
     def is_busy(self) -> bool:
@@ -598,8 +734,15 @@ class AssistantHub(QObject):
             self._live_stage = 1
             self._live_headline = status
             self._live_lines = []
+            self._live_started_at = time.monotonic()
+            self._live_phase = {"stage_idx": 1, "label": "扫描素材", "done": 0, "total": 0, "unit": "条"}
+            self._active_tasks.clear()
+            self._last_done = None
+            self._hb_tick = 0
             aplog.add_listener(self._aplog_listener)
             AP.add_account_listener(self._acc_listener)
+            AP.add_task_listener(self._task_listener)
+            self._hb_timer.start()
             self.live_changed.emit(self.live_info())
         w = _TaskWorker(self.agent, mode, arg, self)
         w.progress.connect(self._on_worker_progress)
@@ -638,6 +781,9 @@ class AssistantHub(QObject):
         if self._live_active:
             aplog.remove_listener(self._aplog_listener)
             AP.remove_account_listener(self._acc_listener)
+            AP.remove_task_listener(self._task_listener)
+            self._hb_timer.stop()
+            self._active_tasks.clear()
             self._live_active = False
             self._live_stage = 0
             self._live_headline = ""
@@ -710,7 +856,10 @@ class AssistantHub(QObject):
     def shutdown(self):
         aplog.remove_listener(self._aplog_listener)
         AP.remove_account_listener(self._acc_listener)
+        AP.remove_task_listener(self._task_listener)
         self._live_active = False
+        if self._hb_timer.isActive():
+            self._hb_timer.stop()
         if self._watch_timer.isActive():
             self._watch_timer.stop()
         if self.agent.watch is not None:
@@ -1119,7 +1268,7 @@ class _AccountLiveCard(QFrame):
         issue_n = int(info.get("skipped") or 0) + int(info.get("failed") or 0)
 
         self.lab_nick.setText(nick)
-        self.lab_stage.setText(stage)
+        self._refresh_stage_label()
         if target > 0:
             pct = max(0, min(100, int(round(sent * 100 / target))))
             self.bar.setValue(pct)
@@ -1145,6 +1294,20 @@ class _AccountLiveCard(QFrame):
             self.lab_issue.hide()
 
         self.retheme()
+
+    def _refresh_stage_label(self):
+        stage = str(self.info.get("stage") or "空闲")
+        if self.info.get("status") == "running" and self.info.get("stage_started_at"):
+            el = max(0, int(time.monotonic() - float(self.info["stage_started_at"])))
+            mm, ss = el // 60, el % 60
+            self.lab_stage.setText(f"{stage} · {mm:02d}:{ss:02d}")
+        else:
+            self.lab_stage.setText(stage)
+
+    def tick_elapsed(self):
+        """每秒刷新运行中账号胶囊里的耗时秒表，确认任务仍在持续推进。"""
+        if self.info.get("status") == "running" and self.info.get("stage_started_at"):
+            self._refresh_stage_label()
 
     def retheme(self):
         t = TH.cur()
@@ -1182,18 +1345,28 @@ class _AccountLiveCard(QFrame):
         )
 
 
+def _fmt_mmss(sec: int) -> str:
+    s = max(0, int(sec or 0))
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
 class _BoardLiveBanner(QFrame):
-    """看板顶部内嵌的实时运行条（全自动启动时展开，高亮 6 步 + 当前动作；同时兼容 live_card 接口）。"""
+    """右栏顶部「B + C 融合双栏实时心跳驾驶舱」（仅在全自动执行时展开，空闲完全隐藏）：
+    顶部 6 步胶囊条；左栏为全局阶段进度与绿色呼吸心跳仪表盘；右栏展示正在并发处理的视频及其真实物理量度（MB/时长/秒数）。"""
     STEPS = ("①扫描", "②检查", "③预处理", "④发布", "⑤查漏", "⑥封面")
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._stage = 0
+        self._tick = 0
+        self._last_tasks: list[dict] = []
+        self._task_slots: list[dict] = []
         self.setObjectName("apBoardLive")
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 6, 0, 2)
-        v.setSpacing(6)
+        v.setSpacing(8)
 
+        # 顶部 6 步胶囊条
         sr = QHBoxLayout()
         sr.setSpacing(5)
         self._step_labs: list[QLabel] = []
@@ -1204,14 +1377,101 @@ class _BoardLiveBanner(QFrame):
             self._step_labs.append(lb)
         v.addLayout(sr)
 
-        self.lab_head = QLabel("⚡ 正在执行全自动任务…")
+        # 双栏驾驶舱主体
+        split = QHBoxLayout()
+        split.setSpacing(10)
+
+        # 左栏：全局阶段进度与心跳仪表盘
+        self.left_pane = QFrame()
+        self.left_pane.setObjectName("apHbLeft")
+        ll = QVBoxLayout(self.left_pane)
+        ll.setContentsMargins(11, 9, 11, 9)
+        ll.setSpacing(6)
+
+        lr1 = QHBoxLayout()
+        lr1.setSpacing(6)
+        self.lab_pulse = QLabel("● 正常运行中")
+        lr1.addWidget(self.lab_pulse, 0)
+        lr1.addStretch(1)
+        self.lab_total_time = QLabel("本轮 00:00")
+        lr1.addWidget(self.lab_total_time, 0)
+        ll.addLayout(lr1)
+
+        lr2 = QHBoxLayout()
+        lr2.setSpacing(6)
+        self.lab_head = QLabel("准备开始…")
         self.lab_head.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        v.addWidget(self.lab_head)
+        lr2.addWidget(self.lab_head, 1)
+        self.lab_phase_num = QLabel("")
+        lr2.addWidget(self.lab_phase_num, 0)
+        ll.addLayout(lr2)
 
-        self.lab_feed = QLabel("")
-        self.lab_feed.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        v.addWidget(self.lab_feed)
+        self.phase_bar = QProgressBar()
+        self.phase_bar.setRange(0, 100)
+        self.phase_bar.setValue(0)
+        self.phase_bar.setTextVisible(False)
+        self.phase_bar.setFixedHeight(6)
+        ll.addWidget(self.phase_bar)
 
+        self.lab_feed = QLabel("正在启动，马上输出实时步骤…")
+        self.lab_feed.setWordWrap(True)
+        ll.addWidget(self.lab_feed)
+        ll.addStretch(1)
+        split.addWidget(self.left_pane, 4)
+
+        # 右栏：并发活跃视频胶囊（最多 3 条 + 溢出提示）
+        self.right_pane = QFrame()
+        self.right_pane.setObjectName("apHbRight")
+        rl = QVBoxLayout(self.right_pane)
+        rl.setContentsMargins(10, 8, 10, 8)
+        rl.setSpacing(5)
+
+        rh = QHBoxLayout()
+        rh.setSpacing(6)
+        self.lab_right_title = QLabel("正在处理的视频（每秒刷新）")
+        rh.addWidget(self.lab_right_title, 1)
+        self.lab_parallel = QLabel("待命中")
+        rh.addWidget(self.lab_parallel, 0)
+        rl.addLayout(rh)
+
+        for _ in range(3):
+            pill = QFrame()
+            pill.setObjectName("apHbPill")
+            pv = QVBoxLayout(pill)
+            pv.setContentsMargins(8, 5, 8, 5)
+            pv.setSpacing(3)
+            pr1 = QHBoxLayout()
+            pr1.setSpacing(6)
+            lb_stg = QLabel("")
+            pr1.addWidget(lb_stg, 0)
+            lb_ttl = QLabel("")
+            lb_ttl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            pr1.addWidget(lb_ttl, 1)
+            lb_met = QLabel("")
+            pr1.addWidget(lb_met, 0)
+            pv.addLayout(pr1)
+            pb = QProgressBar()
+            pb.setRange(0, 100)
+            pb.setValue(0)
+            pb.setTextVisible(False)
+            pb.setFixedHeight(3)
+            pv.addWidget(pb)
+            pill.hide()
+            rl.addWidget(pill)
+            self._task_slots.append({
+                "frame": pill, "stage": lb_stg, "title": lb_ttl, "metric": lb_met,
+                "bar": pb, "tone": "acc",
+            })
+
+        self.lab_idle_task = QLabel("正在衔接下一阶段任务…")
+        rl.addWidget(self.lab_idle_task)
+        self.lab_more_tasks = QLabel("")
+        self.lab_more_tasks.hide()
+        rl.addWidget(self.lab_more_tasks)
+        rl.addStretch(1)
+        split.addWidget(self.right_pane, 7)
+
+        v.addLayout(split)
         self.hide()
         self.retheme()
 
@@ -1220,11 +1480,81 @@ class _BoardLiveBanner(QFrame):
         self.setVisible(active)
         if not active:
             self._stage = 0
+            self._last_tasks = []
             return
         self._stage = int(info.get("stage") or 1)
-        self.lab_head.setText("⚡ " + str(info.get("headline") or "正在执行全自动任务…"))
+        self._tick = int(info.get("tick") or 0)
+
+        # 左栏：呼吸灯 + 总耗时 + 阶段物理数量进度 + 最近完成
+        dot = "●" if (self._tick % 2 == 0) else "○"
+        self.lab_pulse.setText(f"{dot} 正常运行中")
+        self.lab_total_time.setText(f"本轮 {_fmt_mmss(int(info.get('elapsed_sec') or 0))}")
+
+        ph = dict(info.get("phase") or {})
+        ph_lbl = str(ph.get("label") or "").strip()
+        ph_done = int(ph.get("done") or 0)
+        ph_tot = int(ph.get("total") or 0)
+        ph_unit = str(ph.get("unit") or "条")
+        if ph_tot > 0:
+            self.lab_head.setText(ph_lbl or "执行中")
+            self.lab_phase_num.setText(f"{ph_done} / {ph_tot} {ph_unit}")
+            self.phase_bar.setRange(0, ph_tot)
+            self.phase_bar.setValue(min(ph_done, ph_tot))
+        else:
+            hl = str(info.get("headline") or ph_lbl or "正在执行全自动任务…")
+            self.lab_head.setText(hl[:26])
+            self.lab_phase_num.setText("")
+            self.phase_bar.setRange(0, 100)
+            self.phase_bar.setValue((self._tick * 15) % 100 or 15)
+
+        ld = info.get("last_done")
         lines = list(info.get("lines") or [])
-        self.lab_feed.setText(lines[-1] if lines else "正在启动，马上输出实时步骤…")
+        if isinstance(ld, dict) and ld.get("title"):
+            ago = int(ld.get("ago_sec") or 0)
+            ago_s = "刚刚" if ago <= 1 else f"{ago} 秒前"
+            acc_s = f"[{ld['account']}] " if ld.get("account") else ""
+            self.lab_feed.setText(f"最近完成（{ago_s}）：{acc_s}《{str(ld['title'])[:18]}》")
+        else:
+            self.lab_feed.setText(lines[-1] if lines else "正在启动，马上输出实时步骤…")
+
+        # 右栏：并发活跃视频胶囊（显示真实 MB / 时长 / 秒数物理量度）
+        tasks = list(info.get("tasks") or [])
+        self._last_tasks = tasks
+        n_tasks = len(tasks)
+        self.lab_parallel.setText(f"{n_tasks} 条并行" if n_tasks > 1 else ("1 条进行中" if n_tasks == 1 else "切换中"))
+        self.lab_idle_task.setVisible(n_tasks == 0)
+        for idx, slot in enumerate(self._task_slots):
+            if idx < n_tasks:
+                tk = tasks[idx]
+                el_s = _fmt_mmss(int(tk.get("elapsed_sec") or 0))
+                met = str(tk.get("metric") or "").strip()
+                acc_short = str(tk.get("account") or "")
+                if len(acc_short) > 6:
+                    acc_short = acc_short[:6]
+                ttl_s = str(tk.get("title") or "")
+                if len(ttl_s) > 18:
+                    ttl_s = ttl_s[:18] + "…"
+                slot["tone"] = str(tk.get("tone") or "acc")
+                slot["stage"].setText(f"● {tk.get('stage') or '处理中'}")
+                slot["title"].setText(f"[{acc_short}] 《{ttl_s}》" if acc_short else f"《{ttl_s}》")
+                slot["metric"].setText(f"{el_s} · {met}" if met else el_s)
+                pct = tk.get("pct")
+                if pct is not None:
+                    slot["bar"].setRange(0, 100)
+                    slot["bar"].setValue(max(0, min(100, int(pct))))
+                    slot["bar"].show()
+                else:
+                    slot["bar"].hide()
+                slot["frame"].show()
+            else:
+                slot["frame"].hide()
+
+        if n_tasks > 3:
+            self.lab_more_tasks.setText(f"+ 另有 {n_tasks - 3} 条视频并发处理中…")
+            self.lab_more_tasks.show()
+        else:
+            self.lab_more_tasks.hide()
+
         self.retheme()
 
     def retheme(self):
@@ -1232,13 +1562,52 @@ class _BoardLiveBanner(QFrame):
         self.setStyleSheet("QFrame#apBoardLive { background:transparent; border:none; }")
         for idx, lb in enumerate(self._step_labs, 1):
             if idx == self._stage:
-                lb.setStyleSheet(f"background:{t['acc']}; color:#ffffff; border-radius:8px; padding:4px 2px; font-size:11px; font-weight:bold;")
+                lb.setStyleSheet(f"background:{t['acc']}; color:#ffffff; border:none; border-radius:7px; padding:4px 2px; font-size:11px; font-weight:bold;")
             elif idx < self._stage:
-                lb.setStyleSheet(f"background:{t['ok_bg']}; color:{t['ok']}; border-radius:8px; padding:4px 2px; font-size:11px; font-weight:bold;")
+                lb.setStyleSheet(f"background:{t['ok_bg']}; color:{t['ok']}; border:none; border-radius:7px; padding:4px 2px; font-size:11px; font-weight:bold;")
             else:
-                lb.setStyleSheet(f"background:{t['soft']}; color:{t['dim']}; border-radius:8px; padding:4px 2px; font-size:11px;")
-        self.lab_head.setStyleSheet(f"color:{t['tx']}; font-size:12px; font-weight:bold; background:transparent;")
-        self.lab_feed.setStyleSheet(f"color:{t['mu']}; font-size:11px; background:transparent;")
+                lb.setStyleSheet(f"background:{t['soft']}; color:{t['dim']}; border:none; border-radius:7px; padding:4px 2px; font-size:11px;")
+
+        self.left_pane.setStyleSheet(f"QFrame#apHbLeft {{ background:{t['soft']}; border:none; border-radius:10px; }}")
+        self.right_pane.setStyleSheet(f"QFrame#apHbRight {{ background:{t['soft']}; border:none; border-radius:10px; }}")
+        self.lab_pulse.setStyleSheet(
+            f"background:{t['ok_bg']}; color:{t['ok']}; border:none; border-radius:6px; padding:1px 7px; font-size:11px; font-weight:bold;"
+        )
+        self.lab_total_time.setStyleSheet(f"color:{t['mu']}; font-size:11px; font-weight:bold; border:none; background:transparent;")
+        self.lab_head.setStyleSheet(f"color:{t['tx']}; font-size:14px; font-weight:bold; border:none; background:transparent;")
+        self.lab_phase_num.setStyleSheet(f"color:{t['acc']}; font-size:13px; font-weight:bold; border:none; background:transparent;")
+        self.phase_bar.setStyleSheet(
+            f"QProgressBar {{ background:{t['card']}; border:none; border-radius:3px; }}"
+            f"QProgressBar::chunk {{ background:{t['acc']}; border-radius:3px; }}"
+        )
+        self.lab_feed.setStyleSheet(f"color:{t['mu']}; font-size:11px; border:none; background:transparent;")
+        self.lab_right_title.setStyleSheet(f"color:{t['mu']}; font-size:11px; font-weight:bold; border:none; background:transparent;")
+        self.lab_parallel.setStyleSheet(
+            f"background:{t['acc_bg']}; color:{t['acc']}; border:none; border-radius:6px; padding:1px 7px; font-size:10px; font-weight:bold;"
+        )
+        self.lab_idle_task.setStyleSheet(f"color:{t['dim']}; font-size:11px; padding:6px 2px; border:none; background:transparent;")
+        self.lab_more_tasks.setStyleSheet(f"color:{t['mu']}; font-size:10px; border:none; background:transparent;")
+
+        tones = {
+            "acc": (t["acc"], t["acc_bg"]),
+            "ok": (t["ok"], t["ok_bg"]),
+            "warn": (t["warn"], t["warn_bg"]),
+            "bad": (t["bad"], t["bad_bg"]),
+        }
+        for slot in self._task_slots:
+            fg, bg = tones.get(slot["tone"], (t["acc"], t["acc_bg"]))
+            slot["frame"].setStyleSheet(
+                f"QFrame#apHbPill {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:8px; }}"
+            )
+            slot["stage"].setStyleSheet(
+                f"background:{bg}; color:{fg}; border:none; border-radius:5px; padding:1px 6px; font-size:10px; font-weight:bold;"
+            )
+            slot["title"].setStyleSheet(f"color:{t['tx']}; font-size:11px; font-weight:bold; border:none; background:transparent;")
+            slot["metric"].setStyleSheet(f"color:{fg}; font-size:11px; font-weight:bold; border:none; background:transparent;")
+            slot["bar"].setStyleSheet(
+                f"QProgressBar {{ background:{t['soft']}; border:none; border-radius:1px; }}"
+                f"QProgressBar::chunk {{ background:{fg}; border-radius:1px; }}"
+            )
 
 
 class _AutopilotBoardPanel(QFrame):
@@ -1487,6 +1856,9 @@ class _AutopilotBoardPanel(QFrame):
         self.b_stop_ap.setVisible(active)
         self.b_start_ap.setVisible(not active)
         self.b_refresh.setEnabled(not active)
+        if active:
+            for c in self._cards.values():
+                c.tick_elapsed()
         self.refresh_logs()
 
     def update_watch(self, info: dict):

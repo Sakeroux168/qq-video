@@ -20,7 +20,7 @@ import requests
 
 AUTH = "https://auth.om.qq.com/omoauth2/accesstoken"
 API = "https://api.om.qq.com"
-TRUNK = 10 * 1024 * 1024         # 一片 10MB(上限 500MB)。2026-10-16 从 100MB 改小:这台电脑上传只有 0.5MB/s 左右,
+TRUNK = 4 * 1024 * 1024          # 一片 4MB(上限 500MB):约每秒回报一次真实上传 MB 进度,断网重传代价也更小
                                  # 100MB 一片要传三分钟进度才跳一次,用户以为卡死了;小片进度勤、断网只重传这一片
 TRUNK_TRIES = 3                  # 一片因为网络没传上(没收到平台回话),原地重传几次
 
@@ -158,6 +158,8 @@ class Client:
         if not tid:
             raise ApiError("准备上传没拿到 transaction_id")
         off = 0
+        if on_progress:
+            on_progress(0, size)
         with open(path, "rb") as f:
             while off < size:
                 if stop and stop():

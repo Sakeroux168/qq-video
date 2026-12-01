@@ -72,15 +72,40 @@ def is_squarish(info: dict) -> bool:
     return w > 0 and h > 0 and w <= h and w / h > VERTICAL_MAX
 
 
-def _cmd(ff: str, src: str, dst: str, nvenc: bool) -> list[str]:
+def _cmd(ff: str, src: str, dst: str, nvenc: bool, progress: bool = False) -> list[str]:
     enc = (["-c:v", "h264_nvenc", "-preset", "fast", "-b:v", "6M"] if nvenc
            else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"])
+    prog = ["-progress", "pipe:1", "-nostats"] if progress else []
     return [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-filter_complex", FILTER,
-            *enc, "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", dst]
+            *enc, "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", *prog, dst]
 
 
-def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True) -> tuple[str, str]:
+def parse_ffmpeg_progress_line(line: str) -> float | None:
+    """解析 ffmpeg -progress pipe:1 输出的已编码秒数（支持 out_time_us / out_time_ms / out_time）。"""
+    s = (line or "").strip()
+    if s.startswith("out_time_us=") or s.startswith("out_time_ms="):
+        raw = s.split("=", 1)[1].strip()
+        try:
+            v = int(raw)
+            if v >= 0:
+                return v / 1_000_000.0
+        except ValueError:
+            return None
+    elif s.startswith("out_time="):
+        raw = s.split("=", 1)[1].strip()
+        parts = raw.split(":")
+        if len(parts) == 3:
+            try:
+                return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+            except ValueError:
+                return None
+    return None
+
+
+def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True,
+                on_progress=None, total_dur: float = 0.0) -> tuple[str, str]:
     """转成竖屏,原片挪进「横屏原片」(keep_orig=False:原片删掉)。返回 (竖屏的位置, 原片的新位置;删了就是 "")。
+    on_progress(done_sec, total_sec):可选实时编码时长回调。
     出错一律抛 RuntimeError,原片放回原处、临时文件删掉(2026-10-15 审查:OSError 时会留下 _处理中_ 文件)。"""
     ff = ffmpeg or ffmpeg_path()
     if not ff:
@@ -89,7 +114,7 @@ def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True) 
     # 临时文件名只带进程号和随机串(不拼原文件名:NAS Linux 单文件名上限 255 字节,长中文标题再加前缀会报 WinError 123)
     tmp = src.with_name(f"_处理中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")
     try:
-        return _convert(src, tmp, ff, stop, keep_orig)
+        return _convert(src, tmp, ff, stop, keep_orig, on_progress=on_progress, total_dur=total_dur)
     except RuntimeError:
         raise
     except OSError as e:
@@ -98,12 +123,51 @@ def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True) 
         tmp.unlink(missing_ok=True)
 
 
-def _convert(src: Path, tmp: Path, ff: str, stop, keep_orig: bool = True) -> tuple[str, str]:
+def _convert(src: Path, tmp: Path, ff: str, stop, keep_orig: bool = True,
+             on_progress=None, total_dur: float = 0.0) -> tuple[str, str]:
+    import threading
+    import time
     err = ""
-    for nvenc in (True, False):
+    use_prog = on_progress is not None
+    dur_val = float(total_dur or 0.0)
+    if use_prog and dur_val <= 0:
         try:
-            p = subprocess.Popen(_cmd(ff, str(src), str(tmp), nvenc), stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.PIPE, creationflags=_NOWIN)
+            dur_val = float(probe(str(src), ff).get("dur") or 0.0)
+        except Exception:
+            dur_val = 0.0
+    for nvenc in (True, False):
+        reader_th = None
+        try:
+            if use_prog:
+                try:
+                    on_progress(0.0, dur_val)
+                except Exception:
+                    pass
+            p = subprocess.Popen(
+                _cmd(ff, str(src), str(tmp), nvenc, progress=use_prog),
+                stdout=(subprocess.PIPE if use_prog else subprocess.DEVNULL),
+                stderr=subprocess.PIPE,
+                creationflags=_NOWIN,
+            )
+            if use_prog and p.stdout is not None:
+                def _drain_prog(stream):
+                    last_t = 0.0
+                    try:
+                        for raw in stream:
+                            sec = parse_ffmpeg_progress_line(raw.decode("utf-8", "replace"))
+                            if sec is None:
+                                continue
+                            now = time.monotonic()
+                            if now - last_t >= 0.35:
+                                last_t = now
+                                try:
+                                    on_progress(min(sec, dur_val) if dur_val > 0 else sec, dur_val)
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                reader_th = threading.Thread(target=_drain_prog, args=(p.stdout,), daemon=True)
+                reader_th.start()
             while p.poll() is None:
                 try:
                     p.wait(0.5)
@@ -114,8 +178,15 @@ def _convert(src: Path, tmp: Path, ff: str, stop, keep_orig: bool = True) -> tup
                     p.wait()
                     tmp.unlink(missing_ok=True)
                     raise RuntimeError("停下了")
+            if reader_th is not None:
+                reader_th.join(timeout=1.5)
             err = (p.stderr.read() or b"").decode("utf-8", "replace").strip()
             if p.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
+                if use_prog and dur_val > 0:
+                    try:
+                        on_progress(dur_val, dur_val)
+                    except Exception:
+                        pass
                 break
         except OSError as e:
             err = str(e)

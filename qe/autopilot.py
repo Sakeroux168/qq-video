@@ -47,6 +47,8 @@ class _Taken(Exception):
 
 _ACC_LOCK = threading.Lock()
 _ACC_LISTENERS: list[Callable[[dict], None]] = []
+_TASK_LOCK = threading.Lock()
+_TASK_LISTENERS: list[Callable[[dict], None]] = []
 
 
 def add_account_listener(fn: Callable[[dict], None]) -> None:
@@ -62,6 +64,91 @@ def remove_account_listener(fn: Callable[[dict], None]) -> None:
             _ACC_LISTENERS.remove(fn)
         except ValueError:
             pass
+
+
+def add_task_listener(fn: Callable[[dict], None]) -> None:
+    """注册全自动实时心跳任务监听器（用于双栏心跳驾驶舱展示每个活跃视频的真实物理进度）。"""
+    with _TASK_LOCK:
+        if fn not in _TASK_LISTENERS:
+            _TASK_LISTENERS.append(fn)
+
+
+def remove_task_listener(fn: Callable[[dict], None]) -> None:
+    with _TASK_LOCK:
+        try:
+            _TASK_LISTENERS.remove(fn)
+        except ValueError:
+            pass
+
+
+def _emit_task(ev: dict, deps: dict | None = None) -> None:
+    """向全局监听器与 deps['on_task_event'] 推送结构化活跃任务 / 全局阶段心跳事件。"""
+    cb = (deps or {}).get("on_task_event")
+    if cb is not None:
+        try:
+            cb(dict(ev))
+        except Exception:
+            pass
+    with _TASK_LOCK:
+        ls = list(_TASK_LISTENERS)
+    for fn in ls:
+        try:
+            fn(dict(ev))
+        except Exception:
+            pass
+
+
+def fmt_mb_progress(done_bytes: int, total_bytes: int) -> tuple[str, str, int]:
+    """格式化上传字节进度为真实物理量度：(完整文字 '14.5MB / 32.0MB', 卡片短文字 '14/32MB', 进度条百分比 0~100)。"""
+    tot = max(0, int(total_bytes or 0))
+    dn = max(0, min(int(done_bytes or 0), tot) if tot else int(done_bytes or 0))
+    if tot <= 0:
+        return "准备上传", "上传中", 0
+    mb_d = dn / (1024 * 1024)
+    mb_t = tot / (1024 * 1024)
+    pct = max(0, min(100, int(round(dn * 100 / tot))))
+    if mb_t >= 100:
+        full = f"{mb_d:.0f}MB / {mb_t:.0f}MB"
+        short = f"{mb_d:.0f}/{mb_t:.0f}MB"
+    elif mb_t >= 1:
+        full = f"{mb_d:.1f}MB / {mb_t:.1f}MB"
+        short = f"{mb_d:.0f}/{mb_t:.0f}MB"
+    else:
+        kb_d = dn / 1024
+        kb_t = max(1.0, tot / 1024)
+        full = f"{kb_d:.0f}KB / {kb_t:.0f}KB"
+        short = f"{kb_d:.0f}/{kb_t:.0f}KB"
+    return full, short, pct
+
+
+def fmt_dur_progress(done_sec: float, total_sec: float) -> tuple[str, str, int | None]:
+    """格式化转竖屏/剪片尾编码时长为真实物理量度：(完整文字 '01:28 / 02:15' 或 '38s / 54s', 卡片短文字, 进度条百分比)。"""
+    tot = max(0.0, float(total_sec or 0.0))
+    dn = max(0.0, min(float(done_sec or 0.0), tot) if tot > 0 else float(done_sec or 0.0))
+    if tot <= 0:
+        s = int(dn)
+        return (f"已编 {s}s" if s else "编码中"), (f"{s}s" if s else "转竖屏"), None
+    pct = max(0, min(100, int(round(dn * 100 / tot))))
+    if tot >= 60:
+        d_i, t_i = int(dn), int(round(tot))
+        full = f"{d_i // 60:02d}:{d_i % 60:02d} / {t_i // 60:02d}:{t_i % 60:02d}"
+        short = f"{d_i // 60}:{d_i % 60:02d}/{t_i // 60}:{t_i % 60:02d}"
+    else:
+        d_i, t_i = int(dn), max(1, int(round(tot)))
+        full = f"{d_i}s / {t_i}s"
+        short = f"{d_i}/{t_i}s"
+    return full, short, pct
+
+
+def _fn_accepts(fn, param: str) -> bool:
+    import inspect
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if param in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
 def _emit_acc(ev: dict, deps: dict | None = None) -> None:
@@ -791,6 +878,9 @@ def _publish_batch(
             snap = dict(cur)
         _emit_acc(snap, deps)
 
+    done_cnt = [0]
+    _emit_task({"op": "phase", "stage_idx": 4, "label": stage_short, "done": 0, "total": total, "unit": "条"}, deps)
+
     def _acc_job(nick: str, acc_vs: list[apisrc.ApiVideo]):
         if (stopped and stopped()) or lan_broken.is_set():
             return
@@ -891,26 +981,70 @@ def _publish_batch(
                 cimg = ""
 
             try:
-                def _sub_log(sub_msg: str, _nk=nick, _v=v):
+                fsize = os.path.getsize(v.path)
+            except OSError:
+                fsize = 0
+            tid_pub = f"pub:{id(v)}:{cur_idx}"
+            init_full, init_short, _ = fmt_mb_progress(0, fsize)
+            _emit_task({
+                "op": "start", "id": tid_pub, "stage": "上传中", "tone": "ok",
+                "account": nick, "title": v.title, "metric": init_full, "pct": 0,
+            }, deps)
+            _upd_acc(nick, status="running", stage=f"上传·{init_short}" if fsize else stage_short, detail=f"正在上传：《{v.title[:22]}》")
+
+            try:
+                def _sub_log(sub_msg: str, _nk=nick, _v=v, _tid=tid_pub):
                     s = str(sub_msg or "").strip()
                     if not s:
                         return
-                    _upd_acc(_nk, status="running", stage=s[:8], detail=f"{s}：《{_v.title[:20]}》")
+                    if "处理" in s or "vid" in s.lower():
+                        _emit_task({
+                            "op": "update", "id": _tid, "stage": "等平台", "tone": "warn",
+                            "metric": "0s / 90s", "pct": 0, "wait_max": 90,
+                        }, deps)
+                        _upd_acc(_nk, status="running", stage="等平台", detail=f"{s}：《{_v.title[:20]}》")
+                    elif "封面" in s:
+                        _emit_task({
+                            "op": "update", "id": _tid, "stage": "传封面", "tone": "acc",
+                            "metric": "上传封面中", "pct": None, "wait_max": 0,
+                        }, deps)
+                        _upd_acc(_nk, status="running", stage="传封面", detail=f"{s}：《{_v.title[:20]}》")
+                    elif "发布" in s:
+                        _emit_task({
+                            "op": "update", "id": _tid, "stage": "提交发布", "tone": "acc",
+                            "metric": "提交中", "pct": None, "wait_max": 0,
+                        }, deps)
+                        _upd_acc(_nk, status="running", stage="发布中", detail=f"{s}：《{_v.title[:20]}》")
+                    else:
+                        _upd_acc(_nk, status="running", stage=s[:8], detail=f"{s}：《{_v.title[:20]}》")
 
-                r = cl.send(
-                    v.path, v.title.strip(), cat,
-                    stop=stopped, before_publish=begin, log=_sub_log,
-                    cover=cimg, cover_upload=cover_upload_fn,
-                )
+                def _on_up_prog(done_b: int, tot_b: int, _nk=nick, _v=v, _tid=tid_pub):
+                    full_s, short_s, pct_v = fmt_mb_progress(done_b, tot_b)
+                    _emit_task({
+                        "op": "update", "id": _tid, "stage": "上传中", "tone": "ok",
+                        "metric": full_s, "pct": pct_v, "wait_max": 0,
+                    }, deps)
+                    _upd_acc(_nk, status="running", stage=f"上传·{short_s}", detail=f"正在上传 {full_s}：《{_v.title[:18]}》")
+
+                send_kw: dict[str, Any] = {
+                    "stop": stopped, "before_publish": begin, "log": _sub_log,
+                    "cover": cimg, "cover_upload": cover_upload_fn,
+                }
+                if _fn_accepts(cl.send, "on_progress"):
+                    send_kw["on_progress"] = _on_up_prog
+                r = cl.send(v.path, v.title.strip(), cat, **send_kw)
             except omapi.Stopped:
+                _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "已停止"}, deps)
                 apicover.cleanup(cimg, src)
                 return "stop"
             except _QuotaFull:
+                _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "已满额"}, deps)
                 apicover.cleanup(cimg, src)
                 with slock:
                     quota_skipped.append({"account": nick, "title": v.title})
                 return "quota"
             except LanError as e:
+                _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "网络异常"}, deps)
                 apicover.cleanup(cimg, src)
                 lan_broken.set()
                 with slock:
@@ -918,9 +1052,11 @@ def _publish_batch(
                 _upd_acc(nick, status="error", stage="网络异常", detail=f"连不上局域网主机({e})", fail_delta=1)
                 return "stop"
             except _Taken:
+                _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "已跳过"}, deps)
                 apicover.cleanup(cimg, src)
                 return "skip"
             except omapi.Unknown as e:
+                _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "结果不明"}, deps)
                 apicover.cleanup(cimg, src)
                 keep = f"vid={rid['vid']};" if rid.get("vid") else ""
                 if "id" in rid:
@@ -933,6 +1069,7 @@ def _publish_batch(
                 _upd_acc(nick, detail=f"结果不明：《{v.title[:20]}》")
                 return "unsure"
             except Exception as e:
+                _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "发布失败"}, deps)
                 apicover.cleanup(cimg, src)
                 raw = omapi.redact(str(e))
                 if "id" in rid:
@@ -968,6 +1105,7 @@ def _publish_batch(
                 else:
                     rec.api_result(v, "已发", note)
             except Exception as e:
+                _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "写库失败"}, deps)
                 with slock:
                     unsure.append({"account": nick, "title": v.title, "error": f"已发但写库失败:{type(e).__name__}"})
                 aplog.write("④发布", f"已发但写库失败：《{v.title}》—— {type(e).__name__}", level="ERROR", account=nick, day_iso=day_iso)
@@ -986,6 +1124,10 @@ def _publish_batch(
 
             with slock:
                 published.append({"account": nick, "title": v.title, "path": v.path})
+                done_cnt[0] += 1
+                dn_now = done_cnt[0]
+            _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "已发布"}, deps)
+            _emit_task({"op": "phase", "stage_idx": 4, "label": stage_short, "done": dn_now, "total": total, "unit": "条"}, deps)
             aplog.write(
                 stage_tag,
                 f"发布成功：《{v.title}》（article_id={r.get('article_id', '')}）",
@@ -1247,13 +1389,19 @@ def run(
         if blocked_accs:
             cand_vs = [v for v in cand_vs if v.account not in blocked_accs]
 
+    if cand_vs:
+        _emit_task({"op": "phase", "stage_idx": 2, "label": "发前检查", "done": 0, "total": len(cand_vs), "unit": "条"}, deps)
     for idx, v in enumerate(cand_vs, 1):
         if stopped and stopped():
             break
         if on_progress:
             on_progress(f"②/⑥ 发前检查（{idx}/{len(cand_vs)}）：[{v.account}] {v.title[:20]}…")
+        tid_chk = f"chk:{id(v)}"
+        _emit_task({"op": "start", "id": tid_chk, "stage": "检查中", "tone": "acc", "account": v.account, "title": v.title, "metric": f"第 {idx}/{len(cand_vs)} 条", "pct": None}, deps)
         _set_acc(v.account, status="running", stage="检查中", detail=f"检查：《{v.title[:20]}》")
         _c, reasons, needs_v, o_plan = _check_video_issues(v, st, flags, ff, words, deps, stopped)
+        _emit_task({"op": "done", "id": tid_chk, "account": v.account, "title": v.title, "summary": "检查完"}, deps)
+        _emit_task({"op": "phase", "stage_idx": 2, "label": "发前检查", "done": idx, "total": len(cand_vs), "unit": "条"}, deps)
         nt = folders.norm_name(v.title)
         if nt and nt in sent_title_keys.get(v.account, set()):
             reasons.append("这个号以前发过同名视频")
@@ -1301,24 +1449,50 @@ def run(
         v_lock = threading.Lock()
         v_done = [0]
         v_failed: set[int] = set()
+        _emit_task({"op": "phase", "stage_idx": 3, "label": "自动转竖屏", "done": 0, "total": len(vert_targets), "unit": "条"}, deps)
         if on_progress:
             on_progress(f"③/⑥ 正在把 {len(vert_targets)} 条横屏/偏方视频转成竖屏（最多同时 3 条）…")
 
         def _conv_one(v: apisrc.ApiVideo):
             if stopped and stopped():
                 return
-            _set_acc(v.account, status="running", stage="转竖屏", detail=f"正在转竖屏：《{v.title[:20]}》")
+            tid_v = f"vert:{id(v)}"
+            v_dur = float((v.checks or {}).get("dur") or 0.0)
+            init_full, init_short, _ = fmt_dur_progress(0.0, v_dur)
+            _emit_task({
+                "op": "start", "id": tid_v, "stage": "转竖屏", "tone": "acc",
+                "account": v.account, "title": v.title, "metric": init_full, "pct": 0 if v_dur > 0 else None,
+            }, deps)
+            _set_acc(v.account, status="running", stage=f"转竖屏·{init_short}" if v_dur > 0 else "转竖屏", detail=f"正在转竖屏：《{v.title[:20]}》")
             aplog.write("③转竖屏", f"开始转竖屏：《{v.title}》", level="INFO", account=v.account, day_iso=day_iso)
+
+            def _on_v_prog(done_s: float, tot_s: float, _v=v, _tid=tid_v):
+                full_s, short_s, pct_v = fmt_dur_progress(done_s, tot_s)
+                _emit_task({
+                    "op": "update", "id": _tid, "stage": "转竖屏", "tone": "acc",
+                    "metric": full_s, "pct": pct_v,
+                }, deps)
+                _set_acc(_v.account, status="running", stage=f"转竖屏·{short_s}", detail=f"正在转 {full_s}：《{_v.title[:18]}》")
+
             try:
-                new_p, _orig = to_vert_fn(v.path, ff, stop=stopped, keep_orig=False)
+                v_kw: dict[str, Any] = {"stop": stopped, "keep_orig": False}
+                if _fn_accepts(to_vert_fn, "on_progress"):
+                    v_kw["on_progress"] = _on_v_prog
+                if _fn_accepts(to_vert_fn, "total_dur"):
+                    v_kw["total_dur"] = v_dur
+                new_p, _orig = to_vert_fn(v.path, ff, **v_kw)
                 v.path = new_p
                 aplog.write("③转竖屏", f"转竖屏成功：《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
                 _set_acc(v.account, status="running", stage="转竖屏", detail=f"已转竖屏：《{v.title[:20]}》")
                 with v_lock:
                     v_done[0] += 1
+                    vd_n = v_done[0]
                     if on_progress:
-                        on_progress(f"③/⑥ 自动转竖屏（{v_done[0]}/{len(vert_targets)}）：{v.title[:20]}…")
+                        on_progress(f"③/⑥ 自动转竖屏（{vd_n}/{len(vert_targets)}）：{v.title[:20]}…")
+                _emit_task({"op": "done", "id": tid_v, "account": v.account, "title": v.title, "summary": "转竖屏完成"}, deps)
+                _emit_task({"op": "phase", "stage_idx": 3, "label": "自动转竖屏", "done": vd_n, "total": len(vert_targets), "unit": "条"}, deps)
             except Exception as e:
+                _emit_task({"op": "done", "id": tid_v, "account": v.account, "title": v.title, "summary": "转竖屏失败"}, deps)
                 aplog.write("③转竖屏", f"转竖屏失败：《{v.title}》—— {str(e)[:80]}", level="ERROR", account=v.account, day_iso=day_iso)
                 _set_acc(v.account, detail=f"转竖屏失败：《{v.title[:16]}》", skip_delta=1)
                 with v_lock:
@@ -1338,6 +1512,7 @@ def run(
         o_lock = threading.Lock()
         o_done = [0]
         o_failed: set[int] = set()
+        _emit_task({"op": "phase", "stage_idx": 3, "label": "自动剪片尾", "done": 0, "total": len(outro_targets), "unit": "条"}, deps)
         if on_progress:
             on_progress(f"③/⑥ 正在自动剪掉 {len(outro_targets)} 条视频的头像片尾卡片…")
 
@@ -1345,6 +1520,11 @@ def run(
             if stopped and stopped():
                 return
             pl = outro_plans[id(v)]
+            tid_o = f"outro:{id(v)}"
+            _emit_task({
+                "op": "start", "id": tid_o, "stage": "剪片尾", "tone": "acc",
+                "account": v.account, "title": v.title, "metric": f"从 {outrocheck.fmt_time(pl['start'])} 剪", "pct": None,
+            }, deps)
             _set_acc(v.account, status="running", stage="剪片尾", detail=f"正在剪片尾：《{v.title[:20]}》")
             aplog.write("③剪结尾", f"开始剪片尾（从 {outrocheck.fmt_time(pl['start'])} 剪）：《{v.title}》", level="INFO", account=v.account, day_iso=day_iso)
             try:
@@ -1364,11 +1544,15 @@ def run(
                 _set_acc(v.account, status="running", stage="剪片尾", detail=f"已剪片尾 {gone:.1f}s：《{v.title[:18]}》", outro_delta=1)
                 with o_lock:
                     o_done[0] += 1
+                    od_n = o_done[0]
                     outro_cut_items.append(rec_item)
                     outro_cut_by_vid[id(v)] = rec_item
                     if on_progress:
-                        on_progress(f"③/⑥ 自动剪片尾（{o_done[0]}/{len(outro_targets)}）：{v.title[:20]}…")
+                        on_progress(f"③/⑥ 自动剪片尾（{od_n}/{len(outro_targets)}）：{v.title[:20]}…")
+                _emit_task({"op": "done", "id": tid_o, "account": v.account, "title": v.title, "summary": f"已剪末尾 {gone:.1f}s"}, deps)
+                _emit_task({"op": "phase", "stage_idx": 3, "label": "自动剪片尾", "done": od_n, "total": len(outro_targets), "unit": "条"}, deps)
             except Exception as e:
+                _emit_task({"op": "done", "id": tid_o, "account": v.account, "title": v.title, "summary": "剪片尾失败"}, deps)
                 aplog.write("③剪结尾", f"剪片尾失败：《{v.title}》—— {str(e)[:80]}", level="ERROR", account=v.account, day_iso=day_iso)
                 _set_acc(v.account, detail=f"剪片尾失败：《{v.title[:16]}》", skip_delta=1)
                 with o_lock:
@@ -1438,11 +1622,15 @@ def run(
 
     key_errors = list(batch1.get("key_errors") or [])
     if touched_nicks and not (stopped and stopped()):
+        _emit_task({"op": "phase", "stage_idx": 5, "label": "后台查漏发", "done": 0, "total": len(touched_nicks), "unit": "个号"}, deps)
+        _emit_task({"op": "start", "id": "verify:all", "stage": "查漏发", "tone": "acc", "account": f"{len(touched_nicks)}个号", "title": "核对企鹅号后台已发作品", "metric": f"共 {len(touched_nicks)} 个号", "pct": None}, deps)
         for nk in touched_nicks:
             _set_acc(nk, status="running", stage="后台核对", detail="正在核对企鹅号后台有没有漏发…")
         if on_progress:
             on_progress(f"⑤/⑥ 正在去后台核对刚才发布的 {len(touched_nicks)} 个账号有没有漏发…")
         vres = agent.tool_verify_backend(day=day_iso, accounts=touched_nicks, on_progress=on_progress, stopped=stopped)
+        _emit_task({"op": "done", "id": "verify:all", "account": f"{len(touched_nicks)}个号", "title": "后台漏发核对", "summary": "核对完成"}, deps)
+        _emit_task({"op": "phase", "stage_idx": 5, "label": "后台查漏发", "done": len(touched_nicks), "total": len(touched_nicks), "unit": "个号"}, deps)
         uncertain_missing = list(vres.get("uncertain_missing") or [])
         conf_miss = [
             x for x in (vres.get("confirmed_missing") or [])
@@ -1486,6 +1674,8 @@ def run(
     black_items: list[dict] = []
     exported_covers = 0
     if touched_nicks and not (stopped and stopped()):
+        _emit_task({"op": "phase", "stage_idx": 6, "label": "扫描封面", "done": 0, "total": len(touched_nicks), "unit": "个号"}, deps)
+        _emit_task({"op": "start", "id": "cover:all", "stage": "查封面", "tone": "acc", "account": f"{len(touched_nicks)}个号", "title": "扫描黑封面与模糊封面", "metric": f"共 {len(touched_nicks)} 个号", "pct": None}, deps)
         for nk in touched_nicks:
             _set_acc(nk, status="running", stage="查封面", detail="正在扫描黑封面 / 模糊封面…")
         if on_progress:
@@ -1494,6 +1684,8 @@ def run(
             day=day_iso, accounts=touched_nicks, auto_export=True,
             on_progress=on_progress, stopped=stopped,
         )
+        _emit_task({"op": "done", "id": "cover:all", "account": f"{len(touched_nicks)}个号", "title": "封面扫描", "summary": "扫描完成"}, deps)
+        _emit_task({"op": "phase", "stage_idx": 6, "label": "扫描封面", "done": len(touched_nicks), "total": len(touched_nicks), "unit": "个号"}, deps)
         black_items = list(bres.get("items") or [])
         exported_covers = int(bres.get("exported_count") or 0)
         if black_items:

@@ -9304,7 +9304,7 @@ def test_multidash_override_and_waitdone(tmp: Path):
     agent = A.AssistantAgent(st, rec, deps=deps)
     res_ovr = agent.execute_action(acts_clicked[0])
     check(set(sent_titles) == {"超长误拦片", "无声误拦片"}, f"一键放行后超长/无声两条全部成功补发 -> {sent_titles}")
-    check("等平台处理中" in sub_stages, f"上传子阶段实时推送给账号卡片 -> {sub_stages}")
+    check(any("等平台" in str(s) for s in sub_stages), f"上传子阶段实时推送给账号卡片 -> {sub_stages}")
 
     # 验证硬防重发红线：即使强传历史重名片也坚决拒绝
     dup_item = next(x for x in rep1["skipped_items"] if x["title"] == "历史重名片")
@@ -9685,6 +9685,128 @@ def test_keyword_game_guard_and_batch_card(tmp: Path):
     apiacc.save([])
 
 
+def test_heartbeat_cockpit_and_physical_metrics(tmp: Path):
+    print("[B+C双栏实时心跳驾驶舱 + 真实物理量度(MB/时长/秒数) + ffmpeg/omapi进度回调]")
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from qe import apiacc, autopilot as AP, vertical as V
+    from qe.config import Settings
+    from qe.records import Records
+    from gui import assistant_panel as P
+
+    # 1. ffmpeg 进度解析与物理量度格式化
+    check(abs((V.parse_ffmpeg_progress_line("out_time_us=38500000") or 0) - 38.5) < 0.01, "解析 ffmpeg out_time_us")
+    check(abs((V.parse_ffmpeg_progress_line("out_time=00:01:28.50") or 0) - 88.5) < 0.01, "解析 ffmpeg out_time")
+    f_mb, s_mb, p_mb = AP.fmt_mb_progress(16 * 1024 * 1024, 32 * 1024 * 1024)
+    check(f_mb == "16.0MB / 32.0MB" and s_mb == "16/32MB" and p_mb == 50, f"上传 MB 量度 -> {(f_mb, s_mb, p_mb)}")
+    f_dur, s_dur, p_dur = AP.fmt_dur_progress(38.0, 54.0)
+    check(f_dur == "38s / 54s" and s_dur == "38/54s" and 69 <= p_dur <= 71, f"短片时长量度 -> {(f_dur, s_dur, p_dur)}")
+    f_dur2, _, _ = AP.fmt_dur_progress(88.0, 135.0)
+    check(f_dur2 == "01:28 / 02:15", f"长片分秒量度 -> {f_dur2}")
+
+    # 2. 端到端 autopilot 心跳事件流（转竖屏时长 + 上传 MB + 等平台秒数）
+    root = tmp / "hb_root" / "游戏视频"
+    d_cs = root / "CSGO--CSGO战神君" / "12.1未改比例"
+    d_cs.mkdir(parents=True)
+    (d_cs / "横屏大视频.mp4").write_bytes(b"v" * 2048)
+    accs = [{"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "cs", "secret": apiacc.seal("s"), "category": 1604, "enabled": True}]
+    apiacc.save(accs)
+    st = Settings(tmp / "st_hb.json")
+    st["api_roots"] = [str(root)]
+    st["api_archive"] = str(tmp / "hb_arch" / "{date}")
+    st["api_interval"] = 0
+    st["api_cover"] = "不传"
+    st["daily_plan"] = [{"cat": "游戏", "label": "游戏", "accounts": {"CSGO战神君": 20}}]
+    for k in ("sharp_check", "crop_check", "outro_check", "audio_check", "long_check"):
+        st[k] = False
+    rec = Records(tmp / "rec_hb.sqlite")
+
+    task_evs = []
+    acc_evs = []
+
+    def _fake_vert(path, ff, stop=None, keep_orig=False, on_progress=None, total_dur=0.0):
+        if on_progress:
+            on_progress(0.0, total_dur or 54.0)
+            on_progress(38.0, total_dur or 54.0)
+            on_progress(54.0, total_dur or 54.0)
+        return path, ""
+
+    class FakeClientHB:
+        def send(self, path, title, cat, on_progress=None, log=None, before_publish=None, **kw):
+            if on_progress:
+                on_progress(0, 32 * 1024 * 1024)
+                on_progress(16 * 1024 * 1024, 32 * 1024 * 1024)
+                on_progress(32 * 1024 * 1024, 32 * 1024 * 1024)
+            if log:
+                log("等平台处理中")
+            if before_publish:
+                before_publish("V1")
+            return {"vid": "V1", "article_id": "A1", "transaction_id": "T1", "status": "成功"}
+
+    deps = {
+        "today_fn": lambda: "2026-12-01",
+        "api_accounts_fn": lambda: accs,
+        "make_client": lambda _a: FakeClientHB(),
+        "to_vertical_fn": _fake_vert,
+        "check_one_fn": lambda v, words=None, ff="": {"bad_read": False, "landscape": True, "squarish": False, "w": 1920, "h": 1080, "dur": 54.0, "tags": [], "platform": []},
+        "check_account_fn": lambda cl, r_db, nick, d: {"nick": nick, "ours": 1, "live": 1, "ok": 1, "review": 0, "missing": [], "extra": []},
+        "scan_one_fn": lambda acc, s, e, **_k: ([], 0),
+        "on_task_event": lambda ev: task_evs.append(ev),
+        "on_account_event": lambda ev: acc_evs.append(ev),
+        "api_interval": 0,
+    }
+    rep = AP.run(st, rec, day="2026-12-01", deps=deps)
+    metrics_seen = [e.get("metric") for e in task_evs if e.get("op") == "update"]
+    stages_seen = [e.get("stage") for e in acc_evs]
+    check(rep["published_count"] == 1
+          and "38s / 54s" in metrics_seen
+          and "16.0MB / 32.0MB" in metrics_seen
+          and any(e.get("stage") == "等平台" and e.get("wait_max") == 90 for e in task_evs),
+          f"全自动推送真实转竖屏时长、上传MB、等平台秒数心跳 -> {metrics_seen}")
+    check(any("38/54s" in str(s) for s in stages_seen) and any("16/32MB" in str(s) for s in stages_seen),
+          f"账号卡片同步收到实数量度 -> {[s for s in stages_seen if '/' in str(s)]}")
+
+    # 3. B+C 融合双栏驾驶舱 UI 渲染与呼吸跳秒验证
+    banner = P._BoardLiveBanner()
+    banner.update_state({
+        "active": True, "stage": 4, "tick": 0, "elapsed_sec": 252,
+        "phase": {"stage_idx": 4, "label": "自动发布", "done": 34, "total": 55, "unit": "条"},
+        "tasks": [
+            {"id": "t1", "stage": "上传中", "tone": "ok", "account": "LOL玩家聚集地", "title": "KDA阿狸神之八秒", "metric": "16.0MB / 32.0MB", "pct": 50, "elapsed_sec": 11},
+            {"id": "t2", "stage": "转竖屏", "tone": "acc", "account": "FPS游戏射击馆", "title": "飓风之龙", "metric": "38s / 54s", "pct": 70, "elapsed_sec": 42},
+        ],
+        "last_done": {"account": "FPS游戏射击馆", "title": "龙炎弹", "summary": "已发布", "ago_sec": 3},
+        "lines": [],
+    })
+    check(banner.lab_head.text() == "自动发布" and banner.lab_phase_num.text() == "34 / 55 条"
+          and "04:12" in banner.lab_total_time.text() and "●" in banner.lab_pulse.text()
+          and "3 秒前" in banner.lab_feed.text(),
+          f"左栏全局仪表盘准确渲染 -> {banner.lab_head.text()} | {banner.lab_phase_num.text()} | {banner.lab_feed.text()}")
+    check("16.0MB / 32.0MB" in banner._task_slots[0]["metric"].text()
+          and "38s / 54s" in banner._task_slots[1]["metric"].text()
+          and banner.lab_parallel.text() == "2 条并行",
+          f"右栏活跃任务胶囊展示真实物理量度 -> {banner._task_slots[0]['metric'].text()} / {banner._task_slots[1]['metric'].text()}")
+    # 下一秒 tick=1 呼吸灯切换为 ○
+    banner.update_state({
+        "active": True, "stage": 4, "tick": 1, "elapsed_sec": 253,
+        "phase": {"stage_idx": 4, "label": "自动发布", "done": 34, "total": 55, "unit": "条"},
+        "tasks": [], "last_done": None, "lines": [],
+    })
+    check("○" in banner.lab_pulse.text() and "04:13" in banner.lab_total_time.text(),
+          f"呼吸灯与总耗时随每秒心跳正常跳动 -> {banner.lab_pulse.text()} | {banner.lab_total_time.text()}")
+    banner.deleteLater()
+
+    # 4. 账号卡片实时跳秒验证
+    import time as _t
+    acard = P._AccountLiveCard({
+        "account": "FPS游戏射击馆", "status": "running", "stage": "上传·16/32MB",
+        "sent": 34, "target": 70, "detail": "正在上传", "stage_started_at": _t.monotonic() - 12,
+    })
+    check("上传·16/32MB · 00:1" in acard.lab_stage.text(), f"账号卡片右上角带物理量度与跳秒 -> {acard.lab_stage.text()}")
+    acard.deleteLater()
+    apiacc.save([])
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -9800,6 +9922,7 @@ if __name__ == "__main__":
     test_multidash_override_and_waitdone(tmp)
     test_issue_actions_and_vert_retry(tmp)
     test_keyword_game_guard_and_batch_card(tmp)
+    test_heartbeat_cockpit_and_physical_metrics(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)
