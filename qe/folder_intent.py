@@ -40,12 +40,17 @@ WAIT_WORDS = (
 URGENT_WORDS = (
     "时效性", "有时效", "时效", "热点", "急发", "紧急", "先发", "优先", "当天发", "当天", "今天发", "马上发", "立刻发",
 )
+_NEEDS_VERT_WORDS = (
+    "未改比例", "为改比例", "没改比例", "未改比列", "为改比列", "没改比列",
+    "未转竖屏", "没转竖屏", "待转竖屏", "未改尺寸", "没改尺寸", "未调比例", "没调比例",
+)
 READY_WORDS = (
-    "未改比例", "未改", "已改比例", "已改", "已核对", "已检查", "可发", "能发", "好了", "改好了", "处理好了", "已处理",
+    "已改比例", "已转竖屏", "已改尺寸", "改比例", "转竖屏", "未改", "已改",
+    "已核对", "已检查", "可发", "能发", "好了", "改好了", "处理好了", "已处理",
     "补发", "重发", "加更", "存货", "竖屏", "横屏",
     "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日", "星期天",
     "周一", "周二", "周三", "周四", "周五", "周六", "周日", "周天", "周末",
-) + URGENT_WORDS
+) + _NEEDS_VERT_WORDS + URGENT_WORDS
 SUNDAY_PREFIXES = ("周末", "星期天", "星期日", "周日", "周天")
 _BATCH_RE = re.compile(r"第\s*[一二三四五六七八九十\d]+\s*[批波轮次]")
 # 数量标注：括号里的纯数字 (15) / （15条） 或 独立的「共15条 / 15条 / 15个」
@@ -168,7 +173,9 @@ def _ask_ai_remark(folder_name: str, remark: str, ai: aiconf.AI) -> dict[str, An
     prompt = (
         f"运营同事在视频素材文件夹上起名为：「{folder_name}」（其中备注部分为「{remark}」）。\n"
         "请判断自动发布助手现在应该怎么对待这个文件夹，只从下面 3 种动作里选一个：\n"
-        "- ready：说明素材已准备好可以处理发布（包括：未改比例/横屏[软件会自动转竖屏]、时效性/热点/急发[今天要赶紧发]、批次、补发、说明来源等）；\n"
+        "- ready：说明素材已准备好可以处理发布。特别注意：同事经常打错字（如「为改比例」「没改比例」「未改比列」就是「未改比例」），"
+        "凡是提到改比例/比例/尺寸/横屏/转竖屏的，都是提醒软件自动转竖屏，一律选 ready，绝不要选 wait；"
+        "其他如时效性/热点/急发（今天要赶紧发）、批次、补发、说明来源等也都是 ready；\n"
         "- wait：说明同事还在处理 / 等审核 / 缺封面 / 明确叫先别动，需要继续等待；\n"
         "- ignore：说明这是废片 / 已发 / 不能用 / 脏话等，永远不要发。\n"
         "如果拿不准，一律选 wait（宁可等也别误发）。\n"
@@ -203,7 +210,7 @@ def interpret_folder(
     md, remark = parse_date_and_remark(folder_name)
     compact_rem = re.sub(r"\s+", "", remark)
     exp = extract_expected_count(remark)
-    needs_vert = ("未改比例" in compact_rem) or ("横屏" in compact_rem and "原片" not in compact_rem)
+    needs_vert = any(w in compact_rem for w in _NEEDS_VERT_WORDS) or ("横屏" in compact_rem and "原片" not in compact_rem)
     is_urgent = any(w in compact_rem for w in URGENT_WORDS)
 
     # 0) 纯日期（无备注）

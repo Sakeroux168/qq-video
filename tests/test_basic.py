@@ -9121,6 +9121,10 @@ def test_urgent_sunday_and_log_ui(tmp: Path):
     r_sp = FI.interpret_folder("11.28未改 比例")
     check(r_sp["action"] == "ready" and r_sp["needs_vertical_hint"] and r_sp["source"] == "rule",
           f"11.28未改 比例（中间多空格） -> rule/ready/vert: {r_sp}")
+    for typo_name in ("12.1 (20) 为改比例", "12.1（15）没改比例", "12.1 未改比列"):
+        r_typo = FI.interpret_folder(typo_name)
+        check(r_typo["action"] == "ready" and r_typo["needs_vertical_hint"] and r_typo["source"] == "rule",
+              f"{typo_name} 错别字秒判 ready+待转竖屏: {r_typo}")
     check(FI.is_sunday_folder("周末")[0] and FI.is_sunday_folder("星期天")[0] and not FI.is_sunday_folder("周末存货")[0],
           "准确区分「周末/星期天」星期天专用夹与「周末存货」普通存货夹")
 
