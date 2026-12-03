@@ -31,7 +31,7 @@ SYSTEM_PROMPT = """你是「企鹅号发布助手」内置的 AI 助手，用简
 
 你可以调用的工具：
 1. check_today_plan：查软件记录里某天（默认今天）各号规定条数、已发条数、还差多少。
-2. verify_backend：去企鹅号真实后台核对某天（默认今天）实发条数、漏发（确定没发上 / 不确定）、后台多出来的视频。
+2. verify_backend：去企鹅号真实后台核对某天（默认今天）指定日期「已发布」的实发条数（不含加工中/审核中）、漏发（确定没发上 / 加工中或审核中未进已发布）、后台多出来的已发布视频。
 3. check_black_covers：扫描企鹅号后台某天或某日期段（day ~ end_day）有没有黑封面或模糊封面，必要时可把 auto_export 设为 true 顺手截清晰封面。
 4. find_archived_videos：按关键词、账号或日期搜索发布记录，查视频现在在归档还是待发目录。
 5. pull_back_for_republish：把没发上但挪到归档里的视频（连同封面）拎回今天待发目录，并把记录改回没发。
@@ -71,7 +71,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "verify_backend",
-            "description": "去企鹅号真实后台核对某天（默认今天）的实际发布条数、漏发（软件记已发但后台没发上）和后台多出的视频。",
+            "description": "去企鹅号真实后台核对某天（默认今天）指定日期「已发布」的实际发布条数（加工中、审核中不计入已发布）、漏发与卡在加工中/审核中的视频。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -508,6 +508,7 @@ class AssistantAgent:
                     "why": m.get("why") or "",
                     "sure": bool(m.get("sure")),
                     "redone": bool(m.get("redone")),
+                    "pending": bool(m.get("pending")),
                     "located": loc,
                     "in_archive": _in_archive(self.st, m, loc),
                     "can_pull_back": bool(loc and not why_no),
@@ -531,7 +532,7 @@ class AssistantAgent:
             per_acc.append({
                 "account": nick,
                 "ours": int(res.get("ours") or 0),
-                "live": int(res.get("live") or 0),
+                "live": int(res.get("ok", res.get("live") or 0)),
                 "ok": int(res.get("ok") or 0),
                 "review": int(res.get("review") or 0),
                 "missing_sure": m_sure,
@@ -1631,7 +1632,7 @@ class AssistantAgent:
                 return {"reply": r["error"], "actions": [], "mutated": False}
             conf = r["confirmed_missing"]
             unc = r["uncertain_missing"]
-            lines = [f"【{r['day']} 企鹅号后台核对】共核对 {r['checked_accounts']} 个账号："]
+            lines = [f"【{r['day']} 企鹅号后台核对（按「已发布」统计）】共核对 {r['checked_accounts']} 个账号："]
             if conf:
                 lines.append(f"\n确定没发上（共 {len(conf)} 条）：")
                 for x in conf[:20]:
@@ -1641,9 +1642,15 @@ class AssistantAgent:
                     lines.append(f"  - [{x['account']}] 《{x['title']}》—— {x['why']}（{loc_s}）")
             else:
                 lines.append("\n没有发现「确定没发上」的视频 ✓")
-            if unc:
-                lines.append(f"\n需人工看一眼（共 {len(unc)} 条，不会自动挪）：")
-                for x in unc[:15]:
+            pend_list = [x for x in unc if x.get("pending")]
+            other_unc = [x for x in unc if not x.get("pending")]
+            if pend_list:
+                lines.append(f"\n还在加工中 / 审核中（尚未进入「已发布」，共 {len(pend_list)} 条，不计入实发，不会自动重发）：")
+                for x in pend_list[:20]:
+                    lines.append(f"  - [{x['account']}] 《{x['title']}》—— {x['why']}")
+            if other_unc:
+                lines.append(f"\n其他需人工看一眼（共 {len(other_unc)} 条，不会自动挪）：")
+                for x in other_unc[:15]:
                     lines.append(f"  - [{x['account']}] 《{x['title']}》—— {x['why']}")
             errs = [a for a in r["per_account"] if a.get("error")]
             if errs:

@@ -10,14 +10,20 @@
 import os
 import re
 
-OK_FLAGS = ("发布成功", "已发布", "审核中")
-# 用户 2026-10-26 当天核对:定时还没到点的,企鹅号给的状态是个代号「10」,原来当成了「没发上」默认打勾(差点拎回来重发)。
-# 现在只有明确失败的(打回 / 删了 / 发布失败)才算没发上;别的(定时没到点、审核中、认不出的代号)都算在企鹅号上、等着发
+PUBLISHED_FLAGS = ("发布成功", "已发布")
+OK_FLAGS = PUBLISHED_FLAGS
+# 只有真正进入企鹅号「已发布」(发布成功 / 已发布)才计入实发条数。
+# 审核中 / 加工中(处理中 / 代号10) / 定时没到点 等单独记在 review，并列入明细提醒（默认不打勾，避免刚发不久误重发）。
 BAD_FLAGS = ("审核不通过", "审核未通过", "未通过", "未发布", "发布失败", "已下线", "已删除")
 
 
+def _published(p: dict) -> bool:
+    """这篇已真正进入企鹅号「已发布」（不含审核中 / 加工中 / 定时发布 / 审核未通过 / 已删除）。"""
+    return not p.get("deleted") and p.get("flag") in PUBLISHED_FLAGS
+
+
 def _on(p: dict) -> bool:
-    """这篇在企鹅号上(发了 / 审核中 / 定时没到点…),不算没发上。状态是空的不算(认不出,让人看一眼;审查 2026-10-26)。"""
+    """这篇在企鹅号上且未失败未删(含已发布、审核中、加工中、定时没到点等)。"""
     return not p.get("deleted") and bool(p.get("flag")) and p.get("flag") not in BAD_FLAGS
 
 
@@ -31,8 +37,22 @@ def _bad_kind(p: dict) -> str:
 
 
 def _wait(p: dict) -> bool:
-    """在企鹅号上,但还没真正发出去(审核中 / 定时没到点 / 认不出的状态)。"""
-    return _on(p) and p.get("flag") not in ("发布成功", "已发布")
+    """在企鹅号上,但还没真正进入「已发布」(加工中 / 处理中 / 审核中 / 定时没到点等)。"""
+    return _on(p) and not _published(p)
+
+
+def _wait_label(flag: str) -> str:
+    """把平台状态文案统一成大白话（加工中 / 审核中 / 原状态）。"""
+    s = str(flag or "").strip()
+    if s in ("10", "处理中", "加工中"):
+        return "加工中"
+    if "审核" in s:
+        return "审核中"
+    return s or "未进已发布"
+
+
+def _pending_why(flag: str) -> str:
+    return f"企鹅号上还在「{_wait_label(flag)}」（未进入「已发布」），若卡很久没动可勾选拎回来重发"
 
 
 def _aid_of(note: str) -> str:
@@ -102,23 +122,23 @@ def _later_rows(rec, nick: str, r: dict) -> list[tuple[str, str, str]]:
 
 def _settle(rec, nick: str, missing: list[dict], live: list[dict], near: list[dict]) -> list[dict]:
     """没对上的最后过一遍(审查 2026-10-26:只有确定没发上的才打勾,别让人把发上去的视频再发一遍):
-    ① 这天 / 前后一天企鹅号上有同标题在线的 → 不算没发上(跨半夜 / 编号对不上 / 删掉的是重复的那条)
+    ① 这天 / 前后一天企鹅号「已发布」里有同标题的 → 不算没发上(跨半夜 / 编号对不上 / 删掉的是重复的那条)
     ② 后来又发过同样 / 很像标题的 → 已经补发过了,不打勾
-    ③ 打回 / 删了的 → 列出来,不打勾(打回的再发多半还会被打回;删的多半是人自己删的)
+    ③ 加工中 / 审核中 / 打回 / 删了的 → 列出来,不打勾
     sure=None(还没定的)→ 按调用方传进来的定。"""
-    on_titles = {_tkey(p["title"]): p for p in live + [p for p in near if _on(p)]}
+    on_titles = {_tkey(p["title"]): p for p in live + [p for p in near if _published(p)]}
     out = []
     for m in missing:
         k = _tkey(m["title"])
         same = on_titles.get(k)
         if same is not None and same in near:
-            continue                                         # 前后一天有(跨半夜):就是发上了
+            continue                                         # 前后一天已发布(跨半夜):就是发上了
         if same is not None:
-            m["why"], m["sure"] = f"企鹅号这天已经有同标题的一条在线了({same['time'][5:16]}),不用补", False
+            m["why"], m["sure"] = f"企鹅号这天「已发布」里已经有同标题的一条({same['time'][5:16]}),不用补", False
         else:
             when, title = _redone(k, _later_rows(rec, nick, m))
             if when:
-                m["why"], m["sure"], m["redone"] = f"这天没发上,但 {when} 已经补发过了(「{title[:24]}」),不用再拎回来", False, True
+                m["why"], m["sure"], m["redone"] = f"这天没进「已发布」,但 {when} 已经补发过了(「{title[:24]}」),不用再拎回来", False, True
             elif m.get("bad") == "删了":
                 m["why"], m["sure"] = "在企鹅号上被删了(多半是人自己删的:重复的 / 横屏的…);真要补就自己勾上", False
             elif m.get("bad") == "认不出":
@@ -133,7 +153,7 @@ def _settle(rec, nick: str, missing: list[dict], live: list[dict], near: list[di
 def check_edu(cl, rec, nick: str, day: str, plat: list[dict] | None = None, near: list[dict] | None = None,
               from_web: bool | None = None) -> dict:
     """教育号(用户 2026-10-26:钥匙只用来查,发布照旧走罐头):罐头发的记录没有文章编号,按标题对。
-    先对完全一样的(去掉空格标点),再对一个是另一个开头的(企鹅号可能把长标题截短)。
+    严格以企鹅号指定日期「已发布」为准（审核中 / 加工中不计入实发，单独列明提醒）。
     plat = 这天的后台列表,near = 前后一天的(跨半夜用);不给就先看创作罐头里是不是正登着这个号(实时),没开再读接口。"""
     if plat is None:
         plat, near, is_web = _day_and_near(cl, day, nick=nick)
@@ -142,10 +162,12 @@ def check_edu(cl, rec, nick: str, day: str, plat: list[dict] | None = None, near
     from_web = is_web if from_web is None else bool(from_web)
     near = near or []
     ours = ours_on(rec, nick, day, edu=True)
-    live = [p for p in plat if _on(p)]
-    left = list(live)
+    pub = [p for p in plat if _published(p)]
+    pending_day = [p for p in plat if _wait(p)]
+    pending_all = pending_day + [p for p in near if _wait(p)]
+    left = list(pub)
     todo = []
-    for r in ours:                                            # 第一遍:标题完全一样
+    for r in ours:                                            # 第一遍:标题完全一样(仅匹配已发布)
         k = _tkey(r["title"])
         hit = next((p for p in left if _tkey(p["title"]) == k), None)
         if hit is not None:
@@ -160,6 +182,12 @@ def check_edu(cl, rec, nick: str, day: str, plat: list[dict] | None = None, near
         if hit is not None:
             left.remove(hit)
             continue
+        pend = next((p for p in pending_all if _tkey(p["title"]) == k or (
+            min(len(k), len(_tkey(p["title"]))) >= 8
+            and (k.startswith(_tkey(p["title"])) or _tkey(p["title"]).startswith(k)))), None)
+        if pend is not None:
+            missing.append(dict(r, why=_pending_why(pend["flag"]), sure=False, pending=True, flag=pend["flag"]))
+            continue
         bad = next((p for p in plat + near if _tkey(p["title"]) == k and not _on(p)), None)
         if bad is not None:
             kind = _bad_kind(bad)
@@ -169,12 +197,8 @@ def check_edu(cl, rec, nick: str, day: str, plat: list[dict] | None = None, near
                 missing.append(dict(r, why="", sure=None, bad=kind, flag=bad["flag"]))
         else:
             missing.append(dict(r, why="", sure=None))
-    missing = _settle(rec, nick, missing, live, near)
+    missing = _settle(rec, nick, missing, pub, near)
     lag_miss = set() if from_web else _lag_suspects(cl, ours, missing, plat, near)
-    # 用户 2026-10-26:标题找不到,而这天后台也没有多出来、软件没记的 → 不可能是改了标题发的,就是没发上(打勾);
-    # 这天后台有多出来的 → 可能是改了标题发的,不打勾,提示看一眼
-    # 2026-11-17:OpenAPI /article/clientlist 对刚发 1~2 小时内的文章有同步延迟(网页后台立刻能看到);
-    # 没拿到网页实时列表且整批新发一条都没同步到时,绝不自动打勾(免得把刚发好的全部误拎回来重发)
     for m in missing:
         if m["sure"] is None:
             if m.get("id") in lag_miss or (lag_miss and m.get("title") in lag_miss):
@@ -182,12 +206,12 @@ def check_edu(cl, rec, nick: str, day: str, plat: list[dict] | None = None, near
                     "企鹅号接口列表对刚发 1~2 小时内的有延迟,先不自动打勾;开着创作罐头登着这个号再点「查」可看实时结果,或过 2 小时再核对",
                     False, True)
             elif left:
-                m["why"], m["sure"] = (f"企鹅号这天没找到这个标题;这天后台有 {len(left)} 条软件没记的,"
+                m["why"], m["sure"] = (f"企鹅号这天「已发布」里没找到这个标题;后台有 {len(left)} 条软件没记的已发布作品,"
                                        "可能是在罐头里改了标题发的,看一眼再决定"), False
             else:
-                m["why"], m["sure"] = "企鹅号这天和前后一天都没有这个标题,这天后台也没有别的多出来 —— 没发上", True
-    return {"nick": nick, "ours": len(ours), "live": len(live), "ok": sum(1 for p in live if not _wait(p)),
-            "review": sum(1 for p in live if _wait(p)), "missing": missing, "extra": left, "edu": True,
+                m["why"], m["sure"] = "企鹅号这天和前后一天「已发布」里都没有这个标题,也没有别的多出来 —— 没发上", True
+    return {"nick": nick, "ours": len(ours), "live": len(pub), "ok": len(pub),
+            "review": len(pending_day), "missing": missing, "extra": left, "edu": True,
             "source": "web" if from_web else "api", "lag": any(m.get("lag") for m in missing)}
 
 
@@ -229,6 +253,10 @@ def _web_flag(a: dict, cl) -> str:
         return "审核不通过"
     if fail:
         return "发布失败"
+    if st == "10":
+        return "加工中"
+    if st in ("2", "7"):
+        return "审核中"
     if st and st != "1":
         return "未发布" if st == "0" else st
     dur = str(((a.get("video") or {}).get("duration")) or "")
@@ -237,8 +265,11 @@ def _web_flag(a: dict, cl) -> str:
     return "发布成功"
 
 
-def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_pages: int = 200) -> list[dict] | None:
-    """若创作罐头里正登着 nick 的企鹅号页面,直接只读 /marticle/article/list 拿实时列表(没有接口 1~2 小时延迟);找不到返回 None。"""
+def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_pages: int = 200,
+                include_pending: bool = True) -> list[dict] | None:
+    """若创作罐头里正登着 nick 的企鹅号页面,直接只读 /marticle/article/list 拿实时列表(没有接口 1~2 小时延迟);找不到返回 None。
+    2026-12-03: 严格按「已发布」(category=published) 查指定日期实发；
+    include_pending=True 时再补读少量 category=processing(加工中) 与 category=auditing(审核中)，用于把卡住的条目明明白白标出来（不计入已发布实发）。"""
     if not nick:
         return None
     try:
@@ -284,35 +315,51 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
         return None
     try:
         out, seen = [], set()
-        for page in range(1, max_pages + 1):
-            if stopped and stopped():
-                break
-            url = (f"/marticle/article/list?category=&ftype=&search=&startDate={start}&endDate={end}"
-                   f"&num=10&index={page}&readChannel=all&source=&dstChannel=&isPartDst=0&ignoreTotal=0&relogin=1")
-            js = f"(async () => {{ const r = await fetch({json.dumps(url)}, {{credentials: 'include'}}); return await r.json(); }})()"
-            j = pg.ev(js, timeout=20)
-            code = (j.get("response") or {}).get("code", j.get("code")) if isinstance(j, dict) else None
-            if str(code) != "0":
-                return None if page == 1 else out
-            items = ((j.get("data") or {}).get("articles") or []) if isinstance(j, dict) else []
-            if not items:
-                break
-            for a in items:
-                pub_t = str(a.get("pub_time") or a.get("date") or "")
-                aid = str(a.get("article_id") or "")
-                vid = str(a.get("vid") or (a.get("video") or {}).get("vid") or (a.get("article_video_info") or {}).get("vid") or "")
-                key = aid or (("v:" + vid) if vid else "")
-                if key and key in seen:
-                    continue
-                if key:
-                    seen.add(key)
-                out.append({
-                    "aid": aid, "vid": vid, "title": str(a.get("title") or ""),
-                    "flag": _web_flag(a, cl), "deleted": bool(int(a.get("del_flag") or 0)),
-                    "time": pub_t, "img": str(a.get("imgurl") or ""), "url": str(a.get("url") or ""),
-                })
-            if len(items) < 10:
-                break
+
+        def _fetch_cat(category: str, fixed_flag: str | None, page_cap: int, required: bool) -> bool:
+            for page in range(1, page_cap + 1):
+                if stopped and stopped():
+                    break
+                url = (f"/marticle/article/list?category={category}&ftype=&search=&startDate={start}&endDate={end}"
+                       f"&num=10&index={page}&readChannel=all&source=&dstChannel=&isPartDst=0&ignoreTotal=0&relogin=1")
+                js = f"(async () => {{ const r = await fetch({json.dumps(url)}, {{credentials: 'include'}}); return await r.json(); }})()"
+                try:
+                    j = pg.ev(js, timeout=20)
+                except Exception:
+                    return False if (required and page == 1) else True
+                code = (j.get("response") or {}).get("code", j.get("code")) if isinstance(j, dict) else None
+                if str(code) != "0":
+                    return False if (required and page == 1) else True
+                items = ((j.get("data") or {}).get("articles") or []) if isinstance(j, dict) else []
+                if not items:
+                    break
+                for a in items:
+                    pub_t = str(a.get("pub_time") or a.get("date") or "")
+                    aid = str(a.get("article_id") or "")
+                    vid = str(a.get("vid") or (a.get("video") or {}).get("vid") or (a.get("article_video_info") or {}).get("vid") or "")
+                    key = aid or (("v:" + vid) if vid else "")
+                    if key and key in seen:
+                        continue
+                    if key:
+                        seen.add(key)
+                    deleted = bool(int(a.get("del_flag") or 0))
+                    flag = "已删除" if deleted else (fixed_flag or _web_flag(a, cl))
+                    out.append({
+                        "aid": aid, "vid": vid, "title": str(a.get("title") or ""),
+                        "flag": flag, "deleted": deleted,
+                        "time": pub_t, "img": str(a.get("imgurl") or ""), "url": str(a.get("url") or ""),
+                    })
+                if len(items) < 10:
+                    break
+            return True
+
+        if not _fetch_cat("published", "发布成功", max_pages, required=True):
+            return None
+        if include_pending and not (stopped and stopped()):
+            pend_cap = min(max_pages, 20)
+            _fetch_cat("processing", "加工中", pend_cap, required=False)
+            if not (stopped and stopped()):
+                _fetch_cat("auditing", "审核中", pend_cap, required=False)
         return out
     except Exception:
         return None
@@ -450,23 +497,31 @@ def check_range(cl, rec, nick: str, days: list[str], edu: bool = False, stopped=
 
 
 def check_account(cl, rec, nick: str, day: str, plat: list[dict] | None = None, near: list[dict] | None = None) -> dict:
-    """一个号:{nick, ours, ok, review, missing:[记录+why], extra:[企鹅号上的]}。
+    """一个号:{nick, ours, live(=ok,严格已发布), ok, review(加工中/审核中), missing:[记录+why], extra:[企鹅号已发布里软件没记的]}。
     plat = 已经读好的这天的后台列表、near = 前后一天的(批量查询用);不给就自己去读。"""
     if plat is None:
         plat, near, _ = _day_and_near(cl, day, nick=nick)
     near = near or []
     ours = ours_on(rec, nick, day)
-    live = [p for p in plat if _on(p)]
-    aids = {p["aid"] for p in live if p["aid"]}
-    vids = {p["vid"] for p in live if p["vid"]}
-    near_ids = {p["aid"] for p in near if _on(p) and p["aid"]} | {p["vid"] for p in near if _on(p) and p["vid"]}
+    pub = [p for p in plat if _published(p)]
+    pending_day = [p for p in plat if _wait(p)]
+    wait_all = pending_day + [p for p in near if _wait(p)]
+    aids = {p["aid"] for p in pub if p["aid"]}
+    vids = {p["vid"] for p in pub if p["vid"]}
+    near_pub = [p for p in near if _published(p)]
+    near_ids = {p["aid"] for p in near_pub if p["aid"]} | {p["vid"] for p in near_pub if p["vid"]}
     missing = []
-    found = []                                             # 列表里没读到、单查是这天发布成功的:算对上(也算进实发)
+    found_pub = []                                         # 列表里没读到、单查是这天真正已发布的:算对上(也算进实发)
+    found_wait = []                                        # 列表里没读到、单查是这天加工中/审核中的:记入 review 并列入提醒
     for r in ours:
         if (r["aid"] and r["aid"] in aids) or (r["vid"] and r["vid"] in vids):
             continue
         if (r["aid"] and r["aid"] in near_ids) or (r["vid"] and r["vid"] in near_ids):
-            continue                                       # 前后一天在线(跨半夜):发上了
+            continue                                       # 前后一天已发布(跨半夜):发上了
+        w0 = next((p for p in wait_all if (r["aid"] and p["aid"] == r["aid"]) or (r["vid"] and p["vid"] == r["vid"])), None)
+        if w0 is not None:                                 # 还在加工中 / 审核中:未进已发布,列出来但不默认打勾
+            missing.append(dict(r, why=_pending_why(w0["flag"]), sure=False, pending=True, flag=w0["flag"]))
+            continue
         p0 = next((p for p in plat + near if r["aid"] and p["aid"] == r["aid"]), None)
         if p0 is not None:                                 # 列表里有这篇,但不在线
             kind = _bad_kind(p0)
@@ -475,16 +530,13 @@ def check_account(cl, rec, nick: str, day: str, plat: list[dict] | None = None, 
             else:
                 missing.append(dict(r, why="", sure=None, bad=kind, flag=p0["flag"]))
             continue
-        # 用户 2026-10-24:软件记 50、企鹅号上 49,原来单查说「发布成功」就放过了,看不出是哪条 →
-        # 这天的列表里没有的都列出来;只有单查明确说「未发布 / 发布失败」的才打勾,
-        # 单查出错 / 回空 / 认不出的都让人看一眼(审查 2026-10-26:原来网一抖就默认打勾)
         if r["aid"]:
             try:
                 info = (cl.article_info(r["aid"]) or {}).get("article_info") or {}
                 flag, dele = str(info.get("article_pub_flag") or ""), str(info.get("article_del_flag") or "") == "已删除"
                 t = str(info.get("article_pub_time") or "")
-                if flag and flag not in BAD_FLAGS and not dele and t[:10] == day:
-                    found.append({"aid": r["aid"], "flag": flag})   # 用户 2026-10-24:后台一搜就在,这天发的 → 就是发上了
+                if flag in PUBLISHED_FLAGS and not dele and t[:10] == day:
+                    found_pub.append({"aid": r["aid"], "flag": flag})
                     continue
                 if dele:
                     missing.append(dict(r, why="", sure=None, bad="删了", flag=flag))
@@ -492,31 +544,35 @@ def check_account(cl, rec, nick: str, day: str, plat: list[dict] | None = None, 
                     missing.append(dict(r, why=f"企鹅号上是「{flag}」—— 没发上", sure=True))
                 elif flag in BAD_FLAGS:
                     missing.append(dict(r, why="", sure=None, bad="打回", flag=flag))
+                elif flag and t[:10] == day:
+                    found_wait.append({"aid": r["aid"], "flag": flag})
+                    missing.append(dict(r, why=_pending_why(flag), sure=False, pending=True, flag=flag))
                 elif flag:
                     missing.append(dict(r, why=f"单查是「{flag}」,但发布时间是 {t[5:16] or '?'}(不是这天),看一眼再决定", sure=False))
                 else:
-                    missing.append(dict(r, why="企鹅号这天的列表里没有这条,单查也没查出状态,看一眼再决定", sure=False))
+                    missing.append(dict(r, why="企鹅号这天的「已发布」列表里没有这条,单查也没查出状态,看一眼再决定", sure=False))
             except Exception as e:
-                missing.append(dict(r, why=f"企鹅号这天的列表里没有这条,单查又没查成({str(e)[:40]}),看一眼再决定", sure=False))
+                missing.append(dict(r, why=f"企鹅号这天的「已发布」列表里没有这条,单查又没查成({str(e)[:40]}),看一眼再决定", sure=False))
         else:
-            missing.append(dict(r, why="软件没记下文章编号,企鹅号这天的列表里也没有,看一眼再决定", sure=False))
+            missing.append(dict(r, why="软件没记下文章编号,企鹅号这天的「已发布」列表里也没有,看一眼再决定", sure=False))
     our_aids = {r["aid"] for r in ours if r["aid"]}
     our_vids = {r["vid"] for r in ours if r["vid"]}
-    extra = [p for p in live if not ((p["aid"] and p["aid"] in our_aids) or (p["vid"] and p["vid"] in our_vids))]
-    # 编号对不上的,按标题再认一遍(用户 2026-10-26 批量查询:10.17 那批记录没存下文章编号 / 编号变了,后台其实有同标题的)
+    extra = [p for p in pub if not ((p["aid"] and p["aid"] in our_aids) or (p["vid"] and p["vid"] in our_vids))]
+    # 编号对不上的,按标题再认一遍(只对真正已发布的)
     for m in list(missing):
         k = _tkey(m["title"])
         hit = next((p for p in extra if _tkey(p["title"]) == k), None)
         if hit is not None:
             extra.remove(hit)
-            missing.remove(m)                                 # 就是这条(已经算在实发里了)
-    missing = _settle(rec, nick, missing, live, near)
+            missing.remove(m)
+    missing = _settle(rec, nick, missing, pub, near)
     for m in missing:
         if m["sure"] is None:
-            m["why"], m["sure"] = "企鹅号这天的列表里没有这条,看一眼再决定", False
-    every = live + found
-    return {"nick": nick, "ours": len(ours), "live": len(every), "ok": sum(1 for p in every if not _wait(p)),
-            "review": sum(1 for p in every if _wait(p)), "missing": missing, "extra": extra}
+            m["why"], m["sure"] = "企鹅号这天的「已发布」列表里没有这条,看一眼再决定", False
+    every_pub = pub + found_pub
+    every_wait = pending_day + found_wait
+    return {"nick": nick, "ours": len(ours), "live": len(every_pub), "ok": len(every_pub),
+            "review": len(every_wait), "missing": missing, "extra": extra}
 
 
 # 导出表格的「品类」(照用户企业微信表「企鹅号每日发文情况」那页,2026-10-25 截图)
@@ -537,7 +593,7 @@ def table_rows(st, rec, day: str, results: dict) -> list[tuple]:
         for nick, q in (g.get("accounts") or {}).items():
             q = plan.quota_of(st, nick) if q else 0             # 规定写原本的(补发 / 临时多发加的不算;用户 2026-10-26「规定的 80」)
             r = results.get(nick) or {}
-            a = r["live"] if ("live" in r and not r.get("error")) else sent.get(nick, 0)
+            a = r.get("ok", r.get("live", 0)) if (("ok" in r or "live" in r) and not r.get("error")) else sent.get(nick, 0)
             cat = ACC_CAT.get(nick) or CAT_NAME.get(g.get("cat"), g.get("cat") or "")
             out.append((cat, nick, q, a, False))
             cq, ca = cq + q, ca + a
@@ -588,7 +644,7 @@ def export_xlsx(path: str, st, rec, day: str, results: dict) -> str:
         if j > k:
             ws.merge_cells(start_row=k, start_column=1, end_row=j, end_column=1)
         k = j + 1
-    ws.cell(r + 1, 1, "说明:去企鹅号核对出来的实发条数(按真正发出去的时间,审核不通过、删掉的不算)" +
+    ws.cell(r + 1, 1, "说明:去企鹅号核对出来的指定日期「已发布」实发条数(审核中、加工中、审核不通过、删掉的不算)" +
             (f";标灰的 {len(unchecked)} 个号没查成 / 没查({'、'.join(unchecked[:6])}{'…' if len(unchecked) > 6 else ''}),"
              "用的软件记录,要核实再查一次。" if unchecked else "。")).font = Font(color="6B7280")
     for col, w in (("A", 16), ("B", 18), ("C", 14), ("D", 12)):
@@ -634,8 +690,8 @@ def export_range_xlsx(path: str, st, rec, days: list[str], by_day: dict) -> str:
                 x.font = Font(color="1F3A8A", bold=True) if c <= 2 else Font()
             for k, d in enumerate(days):
                 res = (by_day.get(nick) or {}).get(d) or {}
-                ok = "live" in res and not res.get("error")
-                a = res["live"] if ok else sent[d].get(nick, 0)
+                ok = ("ok" in res or "live" in res) and not res.get("error")
+                a = res.get("ok", res.get("live", 0)) if ok else sent[d].get(nick, 0)
                 x = ws.cell(r, 4 + k, a)
                 x.alignment, x.border = mid, box
                 qd = plan.quota_on(st, nick, d) if q and not plan.is_free(st, nick) else 0   # 有多少发多少的不标颜色
@@ -666,7 +722,7 @@ def export_range_xlsx(path: str, st, rec, days: list[str], by_day: dict) -> str:
         x = ws.cell(r, c, v)
         x.font, x.alignment, x.border = Font(bold=True), mid, box
     ws.cell(r, 1).fill = PatternFill("solid", fgColor="8DD8F8")
-    ws.cell(r + 2, 1, "说明:企鹅号上核实的实发条数(按真正发出去的时间,审核不通过、删掉的不算);红 = 比规定少,黄 = 比规定多,"
+    ws.cell(r + 2, 1, "说明:企鹅号上核实的指定日期「已发布」实发条数(审核中、加工中、审核不通过、删掉的不算);红 = 比规定少,黄 = 比规定多,"
                       "灰 = 这个号没查(没钥匙 / 查不了),用的软件记录。规定条数按现在设置里的算。").font = Font(color="6B7280")
     for col, w in (("A", 16), ("B", 18), ("C", 14)):
         ws.column_dimensions[col].width = w
@@ -732,7 +788,7 @@ def check_videos(cl, items: list[dict], today: str, stopped=None, nick: str = ""
             when = pick["time"][5:16]
             if _wait(pick):
                 r["kind"] = "wait"
-                r["text"] = f"企鹅号上有,还没真发出去:{'定时没到点' if pick['flag'] == '10' else pick['flag']}({when})"
+                r["text"] = f"企鹅号上有,还没进入「已发布」:{_wait_label(pick['flag'])}({when})"
             else:
                 r["kind"] = "on"
                 r["text"] = f"企鹅号上有:{pick['flag']} {when}"

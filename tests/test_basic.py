@@ -4546,9 +4546,10 @@ def test_verify(tmp: Path):
     r = verify.check_account(Fake(), rec, "CSGO战神君", day)
     miss = {m["title"]: m["why"] for m in r["missing"]}
     sure = {m["title"]: m["sure"] for m in r["missing"]}
-    check(r["ours"] == 6 and r["live"] == 4 and r["ok"] == 3 and r["review"] == 1 and set(miss) == {"被删的", "没上去的", "G镇大写"}
+    check(r["ours"] == 6 and r["live"] == 3 and r["ok"] == 3 and r["review"] == 1 and set(miss) == {"审核中的", "被删的", "没上去的", "G镇大写"}
+          and "审核中" in miss["审核中的"] and not sure["审核中的"]
           and "删了" in miss["被删的"] and "未发布" in miss["没上去的"] and not sure["被删的"] and sure["没上去的"],
-          f"核对:在的 / 审核中的 算对上;没上去的默认打勾,被删的列出来不打勾(多半是人自己删的)-> {r['ours']} {r['live']} {miss}")
+          f"核对:严格只算「已发布」进实发;审核中的记在 review 并列出提醒(不默认打勾);没上去的默认打勾 -> {r['ours']} {r['live']} {miss}")
     check(not sure["G镇大写"] and "单查是「发布成功」" in miss["G镇大写"] and "不是这天" in miss["G镇大写"],
           f"单查说发布成功、但发布时间不是这天的:列出来让人看(不默认打勾)-> {miss['G镇大写']}")
     check("后台搜得到" not in miss, "列表里没读到、单查是这天发布成功的:算对上(用户 2026-10-24:后台一搜就在,不是假发成功)")
@@ -4591,9 +4592,9 @@ def test_verify(tmp: Path):
         dlg = VerifyDialog(rec, day)
         _wait(app, lambda: not dlg.w.isRunning(), 20)
         app.processEvents()
-        check(dlg.t.rowCount() == 1 and dlg.miss.count() == 1 and "G镇大写" in dlg.miss.item(0).text() and dlg.b_back.isEnabled()
-              and dlg.t.horizontalHeaderItem(1).text() == "应发" and dlg.t.horizontalHeaderItem(3).text() == "还差",
-              f"核对窗口:每个号一行(应发 / 实发 / 还差 …),假发成功的列出来打勾 -> {[dlg.miss.item(k).text() for k in range(dlg.miss.count())]}")
+        check(dlg.t.rowCount() == 1 and dlg.miss.count() == 2 and any("G镇大写" in dlg.miss.item(k).text() for k in range(dlg.miss.count())) and dlg.b_back.isEnabled()
+              and dlg.t.horizontalHeaderItem(1).text() == "应发" and dlg.t.horizontalHeaderItem(2).text() == "实发(已发布)" and dlg.t.horizontalHeaderItem(3).text() == "还差",
+              f"核对窗口:每个号一行(应发 / 实发(已发布) / 还差 …),假发成功的打勾、审核中的列出不打勾 -> {[dlg.miss.item(k).text() for k in range(dlg.miss.count())]}")
         dlg.pull_back()
         check((src / "G镇大写.mp4").is_file() and "拎回来 1 条" in dlg.lab_done.text(),
               f"点「拎回来重发」:挪回原文件夹,文件名大小写不变 -> {sorted(os.listdir(src))}")
@@ -4615,7 +4616,7 @@ def test_verify(tmp: Path):
         _wait(app, lambda: not dlg4.w.isRunning(), 20)
         app.processEvents()
         row4 = [dlg4.t.item(0, c).text() for c in range(4)]
-        check(row4 == ["PUBG突围君", "5", "3", "2"], f"应发 5、企鹅号上实发 3、还差 2 -> {row4}")
+        check(row4 == ["PUBG突围君", "5", "2", "3"], f"应发 5、企鹅号上已发布 2(不含审核中)、还差 3 -> {row4}")
     finally:
         omapi.Client = real
 
@@ -5890,7 +5891,7 @@ def test_verify_range(tmp: Path):
 
         def article_info(self, aid):
             return {"article_info": {"article_pub_flag": "未发布", "article_del_flag": "未删除"}}
-    # 用户 2026-10-26 当天核对:定时还没到点的,企鹅号状态是代号「10」—— 不能当成没发上(原来默认打勾,差点拎回来重发)
+    # 2026-12-03: 状态「10」/「处理中」是加工中（未进入已发布）—— 不计入实发，列出提醒且默认不打勾（避免刚发不久误重发）
     v = F.Video(path=str(tmp / "vr" / "定时的.mp4"), title="定时的", account="CSGO战神君", employee="", date=days[-1][5:])
     rid = rec.api_begin(v)
     rec.api_finish(rid, "已发", "article_id=T1 vid=VT1")
@@ -5899,8 +5900,9 @@ def test_verify_range(tmp: Path):
     arts["c"].append({"article_id": "T1", "article_title": "定时的", "article_pub_time": f"{days[-1]} 23:00:00",
                       "article_pub_flag": "10", "article_video_info": {"vid": "VT1"}})
     one = verify.check_account(C("c", "s"), rec, "CSGO战神君", days[-1])
-    check(not one["missing"] and one["live"] == 3 and one["review"] == 1,
-          f"定时没到点(状态「10」):算在企鹅号上、等着发,不算没发上 -> missing={[m['why'] for m in one['missing']]} live={one['live']}")
+    check(len(one["missing"]) == 1 and one["missing"][0]["sure"] is False and one["missing"][0].get("pending")
+          and "加工中" in one["missing"][0]["why"] and one["live"] == 2 and one["ok"] == 2 and one["review"] == 1,
+          f"加工中(状态「10」):不计入已发布实发,记入 review 并列出提醒(不默认打勾) -> missing={one['missing']} live={one['live']} review={one['review']}")
     arts["c"].pop()
     rec.conn.execute("DELETE FROM posts WHERE id=?", (rid,))
     rec.conn.commit()
@@ -6798,8 +6800,8 @@ def test_vcheck(tmp: Path):
     check(r[1]["kind"] == "on", f"企鹅号把长标题截短了:也认得 -> {r[1]['text']}")
     check(r[2]["kind"] == "bad" and r[2]["fix"] == "unsend" and "打回" in r[2]["text"], f"被打回:能改回还没发 -> {r[2]['text']}")
     check(r[3]["kind"] == "none" and r[3]["fix"] == "unsend" and "没找到" in r[3]["text"], f"按错了标成已发的:企鹅号上没有 -> {r[3]['text']}")
-    check(r[4]["kind"] == "wait" and r[4]["fix"] == "mark" and "定时没到点" in r[4]["text"] and r[4]["at"].startswith("2026-11-10"),
-          f"定时没到点:算在企鹅号上,能标成已发 -> {r[4]['text']}")
+    check(r[4]["kind"] == "wait" and r[4]["fix"] == "mark" and "加工中" in r[4]["text"] and r[4]["at"].startswith("2026-11-10"),
+          f"加工中(代号10):算在企鹅号上但未进已发布,可人工标成已发 -> {r[4]['text']}")
     check(r[5]["kind"] == "on" and r[5]["fix"] == "mark" and r[5]["at"] == "2026-11-08 20:00:00", "软件记没发、企鹅号上其实有:能标成已发(时间用企鹅号上的)")
     check(r[6]["kind"] == "none" and not r[6]["fix"], "没发、企鹅号上也没有:对上了,不用改")
     check(r[7]["kind"] == "none" and not r[7]["fix"], f"很早以前发过同标题的:不算这次的 -> {r[7]['text']}")
@@ -7563,6 +7565,53 @@ def test_verify_web_and_lag(tmp: Path):
     check(r_web.get("source") == "web" and r_web["live"] == 2 and len(r_web["missing"]) == 1
           and r_web["missing"][0]["title"] == "其实漏了" and r_web["missing"][0]["sure"] is True,
           f"开着罐头直读实时网页列表:2 条已发对上,只勾真漏掉的 1 条 -> {r_web}")
+
+    # 2026-12-03: 网页按 category=published 查指定日期「已发布」; 加工中(processing)与审核中(auditing)绝不计入实发，单列提醒
+    rec_p = Records(tmp / "r_pubonly.sqlite")
+    for title in ("真已发1", "卡加工中1", "卡审核中1"):
+        rec_p.manual_published(F.Video(path=str(tmp / f"{title}.mp4"), title=title, account="家长小天地", employee="小王", date=day[5:]),
+                               at=f"{day} 18:10:00")
+    seen_cats = []
+
+    class CatPg:
+        def __init__(self, target, timeout=20):
+            self.n = target["nick"]
+
+        def ev(self, js, timeout=20):
+            if "querySelector" in js:
+                return self.n
+            if "category=published" in js and "index=1" in js:
+                seen_cats.append("published")
+                return {"response": {"code": "0"}, "data": {"articles": [
+                    {"article_id": "P1", "title": "真已发1", "status": "1", "v_status": "2", "del_flag": 0, "pub_time": f"{day} 18:10:00"},
+                ]}}
+            if "category=processing" in js and "index=1" in js:
+                seen_cats.append("processing")
+                return {"response": {"code": "0"}, "data": {"articles": [
+                    {"article_id": "P2", "title": "卡加工中1", "status": "10", "del_flag": 0, "pub_time": f"{day} 18:10:01"},
+                ]}}
+            if "category=auditing" in js and "index=1" in js:
+                seen_cats.append("auditing")
+                return {"response": {"code": "0"}, "data": {"articles": [
+                    {"article_id": "P3", "title": "卡审核中1", "status": "2", "v_status": "2", "v_pubunfinished": 1, "del_flag": 0, "pub_time": f"{day} 18:10:02"},
+                ]}}
+            return {"response": {"code": "0"}, "data": {"articles": []}}
+
+        def close(self):
+            pass
+
+    with mock.patch.object(verify, "_can_web", return_value=True), \
+         mock.patch.object(cdp, "find_ports", return_value=[62176]), \
+         mock.patch.object(cdp, "targets", return_value=[{"type": "webview", "url": "https://om.qq.com/main", "nick": "家长小天地"}]), \
+         mock.patch.object(cdp, "Page", CatPg):
+        r_pub = verify.check_edu(LagCl(), rec_p, "家长小天地", day)
+    pmiss = {m["title"]: m for m in r_pub["missing"]}
+    check(seen_cats == ["published", "processing", "auditing"]
+          and r_pub["live"] == 1 and r_pub["ok"] == 1 and r_pub["review"] == 2
+          and set(pmiss) == {"卡加工中1", "卡审核中1"}
+          and pmiss["卡加工中1"]["sure"] is False and pmiss["卡加工中1"].get("pending") and "加工中" in pmiss["卡加工中1"]["why"]
+          and pmiss["卡审核中1"]["sure"] is False and pmiss["卡审核中1"].get("pending") and "审核中" in pmiss["卡审核中1"]["why"],
+          f"网页严格按「已发布」算实发(1条)，加工中/审核中单记 review=2 并列出提醒不默认打勾 -> {seen_cats} {r_pub}")
 
 
 def test_black_cover_v2(tmp: Path):

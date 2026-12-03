@@ -36,7 +36,7 @@ class VerifyWorker(QThread):
                "lag": any(r.get("lag") for r in per.values())}
         for d, r in per.items():
             for k in ("live", "ours", "ok", "review"):
-                out[k] += r.get(k, r["ok"] + r["review"] if k == "live" else 0)
+                out[k] += r.get("ok", r.get("live", 0)) if k == "live" else r.get(k, 0)
             out["missing"] += [dict(m, day=d) for m in r.get("missing") or []]
             out["extra"] += r.get("extra") or []
         return out
@@ -106,13 +106,13 @@ class VerifyDialog(QDialog):
         self.lab.setObjectName("muted")
         self.lab.setWordWrap(True)
         v.addWidget(self.lab)
-        self.t = QTableWidget(0, 8)                       # 用户 2026-10-24:改成 应发 / 实发 / 还差,再说哪些是假发成功
-        self.t.setHorizontalHeaderLabels(["号", "应发", "实发(企鹅号上)", "还差", "软件记的已发", "假发成功", "审核中 / 定时没到点", "软件没记的"])
+        self.t = QTableWidget(0, 8)                       # 严格按指定日期「已发布」算实发与还差；加工中/审核中单列不计入实发
+        self.t.setHorizontalHeaderLabels(["号", "应发", "实发(已发布)", "还差", "软件记的已发", "假发成功 / 未进已发布", "加工中 / 审核中", "软件没记的"])
         self.t.verticalHeader().setVisible(False)
         self.t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.t.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         v.addWidget(self.t, 2)
-        v.addWidget(QLabel("假发成功:软件里记成已发、企鹅号这天的列表里没有的(打勾的拎回来重发;「看一眼再决定」的没打勾):"))
+        v.addWidget(QLabel("未进入「已发布」/ 假发成功（打勾的确定没发上可拎回重发；加工中 / 审核中 / 需看一眼的默认没打勾，卡住可手动勾上拎回）:"))
         self.miss = QListWidget()
         v.addWidget(self.miss, 2)
         self.lab_extra = QLabel("")
@@ -226,14 +226,15 @@ class VerifyDialog(QDialog):
         if r.get("error"):
             vals = [r["nick"], str(qb or ""), "", "", "", f"查不了:{r['error']}", "", ""]
         else:
-            live = r.get("live", r["ok"] + r["review"])
+            live = r.get("ok", r.get("live", 0))
             if self.st is not None and r.get("by_day"):     # 一段日子:一天一天算少发 / 多发再加起来(审查:一天多 5 一天少 5 不能显示 ✓)
                 from qe import plan
                 for d, x in r["by_day"].items():
                     qd = plan.quota_on(self.st, r["nick"], d)
                     if qd:
-                        short += max(0, qd - x.get("live", 0))
-                        over += max(0, x.get("live", 0) - qd)
+                        x_pub = x.get("ok", x.get("live", 0))
+                        short += max(0, qd - x_pub)
+                        over += max(0, x_pub - qd)
             elif q:
                 short, over = max(0, q - live), max(0, live - q)
             diff = ((str(short) if short else "") + (("、" if short else "") + f"多发 {over}" if over else "")) or ("✓" if q else "")
@@ -273,8 +274,8 @@ class VerifyDialog(QDialog):
         n = len(self.rows)
         sure = sum(1 for m in self.rows if m.get("sure", True))
         lag = any(r.get("lag") for r in self.results.values())
-        self.lab_done.setText(((f"查完了:{sure} 条要补(打了勾)" + (f",{n - sure} 条要你看一眼(没打勾)" if n > sure else ""))
-                               if n else "查完了:软件记的已发,企鹅号上都有 ✓")
+        self.lab_done.setText(((f"查完了:{sure} 条要补(打了勾)" + (f",{n - sure} 条未进「已发布」/需看一眼(没打勾)" if n > sure else ""))
+                               if n else "查完了:软件记的已发,企鹅号「已发布」里都有 ✓")
                               + (" · 刚发 1~2 小时内接口列表有延迟(开着创作罐头登着号再点「查」看实时)" if lag else ""))
         self.b_back.setText("拎回来重发(打勾的)" if n else "拎回来重发")
         self.b_back.setEnabled(bool(n))
