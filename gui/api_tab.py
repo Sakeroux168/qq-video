@@ -4027,6 +4027,23 @@ class ApiTab(QWidget):
                  (f" · 结果不明 {stats['unsure']}" if stats["unsure"] else "") + "(点「停」:手上这条做完就停)")
 
         def acc_job(nick, idx_vs, emit, stopped):
+            from qe import sharedsync
+            lock_grp = sharedsync.AccountLockGroup(self.st, [nick], task="手动接口发布")
+            acq, blk = lock_grp.acquire()
+            if not acq:
+                peer = blk.get(nick) or {}
+                who = peer.get("host") or "另一台电脑"
+                for v in idx_vs:
+                    emit(v, f"已跳过({who}正在发)")
+                emit(-1, f"「{nick}」正在被另一台电脑({who})处理，为防重复发布已自动跳过")
+                return
+            try:
+                sharedsync.sync_from_shared(self.st, self.rec)
+                _acc_job_locked(nick, idx_vs, emit, stopped)
+            finally:
+                lock_grp.release_all()
+
+        def _acc_job_locked(nick, idx_vs, emit, stopped):
             from qe.omapi import ApiError, Client, Stopped, Unknown, redact
             a = accs[nick]
             try:

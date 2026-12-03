@@ -1192,7 +1192,7 @@ class _AutopilotLiveCard(QFrame):
         )
 
 
-_STATUS_ORDER = {"running": 0, "error": 1, "waiting": 2, "done": 3, "idle": 4}
+_STATUS_ORDER = {"running": 0, "peer": 1, "error": 2, "waiting": 3, "done": 4, "idle": 5}
 
 
 class _AccountLiveCard(QFrame):
@@ -1312,8 +1312,11 @@ class _AccountLiveCard(QFrame):
     def retheme(self):
         t = TH.cur()
         st = str(self.info.get("status") or "idle")
+        is_dark = (t.get("bg", "").lower().startswith("#1") or t.get("bg", "").lower().startswith("#0"))
+        peer_pair = ("#C084FC", "#2E1065") if is_dark else ("#7C3AED", "#F3E8FF")
         tone_map = {
             "running": (t["acc"], t["acc_bg"]),
+            "peer": peer_pair,
             "done": (t["ok"], t["ok_bg"]),
             "waiting": (t["warn"], t["warn_bg"]),
             "error": (t["bad"], t["bad_bg"]),
@@ -1802,6 +1805,8 @@ class _AutopilotBoardPanel(QFrame):
             st = str(it.get("status") or "idle")
             if st in counts:
                 counts[st] += 1
+            elif st == "peer":
+                counts["running"] += 1
             elif st == "idle":
                 counts["waiting"] += 1
         for fk, flab in self.FILTERS:
@@ -1823,6 +1828,8 @@ class _AutopilotBoardPanel(QFrame):
                 ok = True
             elif self._filter == "waiting":
                 ok = st in ("waiting", "idle")
+            elif self._filter == "running":
+                ok = st in ("running", "peer")
             else:
                 ok = (st == self._filter)
             if ok:
@@ -1893,7 +1900,9 @@ class _AutopilotBoardPanel(QFrame):
 
     def retheme(self):
         t = TH.cur()
-        self.lab_conc.setText(self.hub.concurrency_label())
+        from qe import sharedsync
+        scope_txt = sharedsync.scope_summary(self.hub.st)
+        self.lab_conc.setText(f"{self.hub.concurrency_label()} · {scope_txt}")
         self.setStyleSheet("QFrame#apBoard { background:transparent; border:none; }")
         self.top_card.setStyleSheet(
             f"QFrame#apBoardTop {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:16px; }}"

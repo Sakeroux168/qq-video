@@ -89,6 +89,10 @@ DEFAULTS = {
     "lan_host": "",             # 从机连哪台主机(如 DESKTOP-KQ0R6HN:18620)
     "lan_token": "",            # 6 位局域网配对码
     "lan_merged_at": "",
+    "machine_scope_mode": "auto",  # 多机分工模式:auto(自动抢单分工)/ custom(固定划片分工)
+    "machine_scope_accounts": [],  # custom 模式下本机负责的账号列表
+    "machine_name": "",            # 本机自定义显示名(留空用 Windows 电脑名)
+    "shared_sync_dir": "",         # 共享盘防撞车与汇总同步目录(留空自动取素材盘公共父目录/.qe_sync)
 }
 
 

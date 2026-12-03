@@ -185,8 +185,10 @@ class DailyTab(QWidget):
         self.refresh()
 
     def refresh(self):
+        from qe import sharedsync
         from qe.lansync import LanError
         try:
+            sharedsync.sync_from_shared(self.st, self.rec)
             s = plan.summary(self.rec, self.st, self.day())
         except LanError as e:
             self.hint.setText(f"⚠ {e}")

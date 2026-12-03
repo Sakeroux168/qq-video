@@ -9860,6 +9860,133 @@ def test_heartbeat_cockpit_and_physical_metrics(tmp: Path):
     apiacc.save([])
 
 
+def test_sharedsync_multi_pc(tmp: Path):
+    print("\n[多机防撞车(施工牌占坑锁) + 自动抢单/固定划片两种分工 + 共享盘汇总双向实时同步]")
+    from qe import autopilot as AP, folders as F, sharedsync as SS
+    from qe.config import Settings, bj_now
+    from qe.records import Records
+
+    share_root = tmp / "shared_nas"
+    g_root = share_root / "游戏视频"
+    a_root = share_root / "动漫视频"
+    arch_root = share_root / "归档"
+    for p in (g_root, a_root, arch_root):
+        p.mkdir(parents=True, exist_ok=True)
+
+    today_iso = bj_now().strftime("%Y-%m-%d")
+    md = f"{bj_now().month}.{bj_now().day}"
+
+    st = Settings(tmp / "st_ss.json")
+    st["api_roots"] = [str(g_root), str(a_root)]
+    st["api_archive"] = str(arch_root)
+    st["daily_plan"] = [
+        {"cat": "游戏", "label": "游戏总发布量", "accounts": {"CSGO战神君": 20}},
+        {"cat": "动漫", "label": "动漫总发布量", "accounts": {"国漫趣谈": 50}},
+        {"cat": "教育", "label": "教育总发布量", "accounts": {"家长研习空间": 70}},
+    ]
+    st["sharp_check"] = st["crop_check"] = st["outro_check"] = st["audio_check"] = st["long_check"] = False
+    st.save()
+
+    sd = SS.sync_dir(st)
+    check(sd is not None and sd.name == ".qe_sync" and sd.parent == share_root,
+          f"自动推导公共素材父目录/.qe_sync -> {sd}")
+
+    # 1) 原子占坑锁：PC-A 占住国漫趣谈，PC-B 抢不到
+    ok_a, peer_a = SS.acquire_account(st, "国漫趣谈", task="全自动发布", my_owner="PCA:101", my_host="老电脑")
+    ok_b, peer_b = SS.acquire_account(st, "国漫趣谈", task="全自动发布", my_owner="PCB:202", my_host="新电脑")
+    check(ok_a and peer_a is None and (not ok_b) and peer_b and peer_b["host"] == "老电脑",
+          f"PC-A 贴施工牌后 PC-B 被精准拦住 -> ok_a={ok_a} ok_b={ok_b} peer={peer_b}")
+
+    # 2) 双机自动抢单分工：PC-A 占着「国漫趣谈」，PC-B 跑全自动 -> 自动跳过国漫趣谈，只发空闲的 CSGO战神君
+    d_gm = a_root / "国漫--国漫趣谈" / md
+    d_cs = g_root / "CSGO--CSGO战神君" / md
+    d_gm.mkdir(parents=True, exist_ok=True)
+    d_cs.mkdir(parents=True, exist_ok=True)
+    (d_gm / "国漫测试1.mp4").write_bytes(b"v" * 2048)
+    (d_cs / "CSGO测试1.mp4").write_bytes(b"v" * 2048)
+
+    rec_b = Records(tmp / "rec_pc_b.sqlite")
+    SS.bind_records(st, rec_b)
+
+    from qe import apiacc
+    apiacc.save([
+        {"nick": "国漫趣谈", "source_name": "国漫", "client_id": "c1", "secret": apiacc.seal("s1"), "category": 1604, "enabled": True},
+        {"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "c2", "secret": apiacc.seal("s2"), "category": 1604, "enabled": True},
+    ])
+    published_calls = []
+
+    class FakeClient:
+        def __init__(self, nick):
+            self.nick = nick
+
+        def send(self, path, title, cat, **kw):
+            if kw.get("before_publish"):
+                kw["before_publish"](f"VID_{self.nick}_{len(published_calls)}")
+            published_calls.append((self.nick, title))
+            return {"vid": f"V{len(published_calls)}", "article_id": f"AID{len(published_calls)}", "status": "成功"}
+
+    deps = {
+        "make_client": lambda acc: FakeClient(acc["nick"]),
+        "check_one_fn": lambda v, w, ff: {"ok": True, "w": 1080, "h": 1920, "dur": 30.0, "bad": [], "warn": []},
+        "autocover_fn": lambda p: "",
+        "cover_upload_fn": lambda p: "",
+        "sleep_fn": lambda s: None,
+        "check_account_fn": lambda cl, r, nk, d: {"nick": nk, "ours": 0, "live": 0, "ok": 0, "review": 0, "missing": [], "extra": []},
+        "check_black_fn": lambda a, s, e, **k: ([], 0),
+    }
+
+    snaps = {x["account"]: x for x in AP.snapshot_accounts(st, rec_b, day=today_iso, deps=deps)}
+    check(snaps["国漫趣谈"]["status"] == "peer" and snaps["国漫趣谈"]["stage"] == "他机运行中" and "老电脑" in snaps["国漫趣谈"]["detail"],
+          f"看板实时显示他机施工牌 -> {snaps['国漫趣谈']}")
+
+    rep_b = AP.run(st, rec_b, day=today_iso, deps=deps)
+    check(rep_b["published_count"] == 1 and published_calls == [("CSGO战神君", "CSGO测试1")],
+          f"PC-B 自动跳过被 PC-A 占坑的国漫趣谈，只发空闲的 CSGO -> {published_calls}")
+
+    # 释放 PC-A 锁，再测「固定划片分工」
+    SS.release_account(st, "国漫趣谈", my_owner="PCA:101")
+    st["machine_scope_mode"] = "custom"
+    st["machine_scope_accounts"] = ["CSGO战神君"]
+    snaps2 = {x["account"]: x for x in AP.snapshot_accounts(st, rec_b, day=today_iso, deps=deps)}
+    check(snaps2["国漫趣谈"]["stage"] == "他机负责", f"固定划片未勾账号显示「他机负责」-> {snaps2['国漫趣谈']}")
+    prep_custom = AP.prepare(st, rec_b, day=today_iso, deps=deps)
+    check(not any(x["account"] == "国漫趣谈" for x in prep_custom["ready_accounts"]),
+          f"固定划片模式下本机不扫未勾账号 -> {prep_custom['ready_accounts']}")
+    st["machine_scope_mode"] = "auto"
+    st["machine_scope_accounts"] = []
+
+    # 3) 共享盘汇总双向同步（发、撤回、补录、强去重）
+    rec_a = Records(tmp / "rec_pc_a.sqlite")
+    v_gm1 = F.Video(path=str(d_gm / "国漫测试1.mp4"), title="国漫测试1", account="国漫趣谈", employee="", date=md)
+    v_gm2 = F.Video(path=str(d_gm / "国漫测试2.mp4"), title="国漫测试2", account="国漫趣谈", employee="", date=md)
+    v_edu = F.Video(path=str(share_root / "edu1.mp4"), title="教育测试1", account="家长研习空间", employee="小王", date=md)
+    rid1 = rec_a.api_begin(v_gm1)
+    rec_a.api_finish(rid1, "已发", "article_id=A_GM1 vid=V_GM1")
+    rid2 = rec_a.api_begin(v_gm2)
+    rec_a.api_finish(rid2, "已发", "article_id=A_GM2 vid=V_GM2")
+    rec_a.manual_published(v_edu)
+    bf_n = SS.backfill_recent_to_ledger(st, rec_a, days=1, mid="PCA_MACHINE")
+    check(bf_n == 3, f"PC-A 启动补录 3 条今日已发进共享账本 -> {bf_n}")
+
+    syn_b = SS.sync_from_shared(st, rec_b, my_mid="PCB_MACHINE", force_full=True)
+    sent_b = rec_b.sent_on(today_iso)
+    check(syn_b["merged"] == 3 and sent_b.get("国漫趣谈") == 2 and sent_b.get("CSGO战神君") == 1 and sent_b.get("家长研习空间") == 1,
+          f"PC-B 自动同步汇总（两台合计，不分开看）-> syn={syn_b} sent={sent_b}")
+
+    syn_b2 = SS.sync_from_shared(st, rec_b, my_mid="PCB_MACHINE", force_full=True)
+    check(syn_b2["merged"] == 0 and rec_b.sent_on(today_iso) == sent_b,
+          f"重复读取公共账本强去重不双算 -> syn2={syn_b2} sent={rec_b.sent_on(today_iso)}")
+
+    row_gm2 = rec_a._row_by_id(rid2)
+    SS.emit_row_unsent(st, row_gm2, status="没发成", note="(PC-A改回没发)", mid="PCA_MACHINE")
+    syn_b3 = SS.sync_from_shared(st, rec_b, my_mid="PCB_MACHINE")
+    check(syn_b3["unsent"] == 1 and rec_b.sent_on(today_iso).get("国漫趣谈") == 1,
+          f"他机撤回/改回没发时本机汇总同步减 1 -> syn3={syn_b3} sent={rec_b.sent_on(today_iso)}")
+
+    rec_a.close()
+    rec_b.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -9976,6 +10103,7 @@ if __name__ == "__main__":
     test_issue_actions_and_vert_retry(tmp)
     test_keyword_game_guard_and_batch_card(tmp)
     test_heartbeat_cockpit_and_physical_metrics(tmp)
+    test_sharedsync_multi_pc(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

@@ -460,8 +460,16 @@ class MainWindow(QMainWindow):
         self._lan_timer.setInterval(3000)
         self._lan_timer.timeout.connect(self._lan_poll_tick)
         self._update_lan_ui()
+        # 共享盘防撞车与汇总同步（每 8 秒增量把另一台电脑的已发/撤回同步进本机，零配置生效）
+        from qe import sharedsync
+        sharedsync.bind_records(self.st, self.rec)
+        self._shared_sync_timer = QTimer(self)
+        self._shared_sync_timer.setInterval(8000)
+        self._shared_sync_timer.timeout.connect(self._shared_sync_tick)
+        self._shared_sync_timer.start()
         if not self._has_custom_rec:
             QTimer.singleShot(350, self._lan_after_start)
+            QTimer.singleShot(500, self._shared_sync_startup)
 
     # ---------------- 界面 ----------------
     def _build(self):
@@ -1025,9 +1033,44 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _shared_sync_startup(self):
+        from qe import sharedsync
+        try:
+            sharedsync.backfill_recent_to_ledger(self.st, self.rec, days=3)
+            res = sharedsync.sync_from_shared(self.st, self.rec)
+            if res.get("merged") or res.get("unsent"):
+                self._refresh_after_shared_sync()
+        except Exception:
+            pass
+
+    def _shared_sync_tick(self):
+        from qe import sharedsync
+        try:
+            res = sharedsync.sync_from_shared(self.st, self.rec)
+            if res.get("merged") or res.get("unsent"):
+                self._refresh_after_shared_sync()
+        except Exception:
+            pass
+
+    def _refresh_after_shared_sync(self):
+        try:
+            cur = self.stack.currentWidget()
+            if cur is self.today:
+                self.today.refresh(animate_=False)
+            elif cur is self.daily:
+                self.daily.refresh()
+            elif cur is self.pages.get("records"):
+                self.refresh_records()
+            if hasattr(self, "ai_hub"):
+                self.ai_hub.refresh_board()
+        except Exception:
+            pass
+
     def _swap_rec(self, new_rec):
         old_rec = getattr(self, "rec", None)
         self.rec = new_rec
+        from qe import sharedsync
+        sharedsync.bind_records(self.st, new_rec)
         self.today.rec = new_rec
         self.daily.rec = new_rec
         self.api_tab.rec = new_rec
@@ -3794,6 +3837,75 @@ class MainWindow(QMainWindow):
         f3.addRow("", lab_try)
         outer.addWidget(g3)
 
+        from qe import apiacc as _AA, plan as _PL, sharedsync as _SS
+        g_sync = QGroupBox("多台电脑防撞车与分工（共享盘自动同步）")
+        fs = QFormLayout(g_sync)
+        sinfo = _SS.status_info(self.st)
+        e_mname = QLineEdit(str(self.st.get("machine_name") or ""))
+        e_mname.setPlaceholderText(f"留空默认用电脑名：{sinfo['host']}")
+        fs.addRow("本机显示名", e_mname)
+
+        lab_sstat = QLabel(
+            (f"✓ 共享同步已生效：{sinfo['sync_dir']}（自动贴施工牌防撞车 + 每日汇总实时同步）"
+             if sinfo["enabled"] else "⚠ 未检测到共享素材目录（配好上方素材路径后自动开启防撞车与汇总同步）")
+        )
+        lab_sstat.setWordWrap(True)
+        lab_sstat.setObjectName("muted")
+        fs.addRow("共享防撞车", lab_sstat)
+
+        c_scope = QComboBox()
+        c_scope.addItem("自动抢单分工（推荐：哪台空就自动接空闲号，施工牌绝不撞车）", "auto")
+        c_scope.addItem("本机固定划片（只自动处理下面勾选的号，汇总数据仍全同步）", "custom")
+        c_scope.setCurrentIndex(1 if sinfo["scope_mode"] == "custom" else 0)
+        fs.addRow("本机分工", c_scope)
+
+        w_scope_box = QWidget()
+        vsc = QVBoxLayout(w_scope_box)
+        vsc.setContentsMargins(0, 0, 0, 0)
+        vsc.setSpacing(6)
+        h_qbtn = QHBoxLayout()
+        h_qbtn.setContentsMargins(0, 0, 0, 0)
+        h_qbtn.setSpacing(6)
+        b_sc_game = QPushButton("全选游戏")
+        b_sc_anime = QPushButton("全选动漫")
+        b_sc_all = QPushButton("全选全部")
+        b_sc_none = QPushButton("清空")
+        for _b in (b_sc_game, b_sc_anime, b_sc_all, b_sc_none):
+            h_qbtn.addWidget(_b)
+        h_qbtn.addStretch(1)
+        vsc.addLayout(h_qbtn)
+
+        from PySide6.QtWidgets import QGridLayout
+        grid_sc = QGridLayout()
+        grid_sc.setContentsMargins(0, 0, 0, 0)
+        grid_sc.setHorizontalSpacing(12)
+        grid_sc.setVerticalSpacing(4)
+        cat_by_nick: dict[str, str] = {}
+        for g_p in _PL.plan(self.st):
+            cat_p = str(g_p.get("cat") or "")
+            for nk_p in (g_p.get("accounts") or {}):
+                cat_by_nick[nk_p] = cat_p
+        all_api_nicks = [str(a.get("nick") or "").strip() for a in _AA.load() if a.get("enabled", True) and str(a.get("nick") or "").strip()]
+        saved_scope = set(sinfo["scope_accounts"])
+        scope_cbs: list[tuple[str, QCheckBox]] = []
+        for idx_s, nk_s in enumerate(all_api_nicks):
+            cb = QCheckBox(nk_s)
+            cb.setChecked(nk_s in saved_scope)
+            grid_sc.addWidget(cb, idx_s // 3, idx_s % 3)
+            scope_cbs.append((nk_s, cb))
+        vsc.addLayout(grid_sc)
+        b_sc_game.clicked.connect(lambda: [cb.setChecked(cat_by_nick.get(nk) == "游戏") for nk, cb in scope_cbs])
+        b_sc_anime.clicked.connect(lambda: [cb.setChecked(cat_by_nick.get(nk) == "动漫") for nk, cb in scope_cbs])
+        b_sc_all.clicked.connect(lambda: [cb.setChecked(True) for _nk, cb in scope_cbs])
+        b_sc_none.clicked.connect(lambda: [cb.setChecked(False) for _nk, cb in scope_cbs])
+        fs.addRow("", w_scope_box)
+
+        def _sync_scope_vis():
+            w_scope_box.setVisible(c_scope.currentData() == "custom")
+        c_scope.currentIndexChanged.connect(lambda _i: _sync_scope_vis())
+        _sync_scope_vis()
+        outer.addWidget(g_sync)
+
         g5 = QGroupBox("多台电脑互通(局域网)")
         f5 = QFormLayout(g5)
         c_lan_role = QComboBox()
@@ -3899,7 +4011,7 @@ class MainWindow(QMainWindow):
         _sync_lan_vis()
         outer.addWidget(g5)
 
-        labs = [fl.itemAt(r, QFormLayout.ItemRole.LabelRole).widget() for fl in (f, f2, f4, f3, f5, fh, fc) for r in range(fl.rowCount())
+        labs = [fl.itemAt(r, QFormLayout.ItemRole.LabelRole).widget() for fl in (f, f2, f4, f3, fs, f5, fh, fc) for r in range(fl.rowCount())
                 if fl.itemAt(r, QFormLayout.ItemRole.LabelRole) and fl.itemAt(r, QFormLayout.ItemRole.LabelRole).widget()]
         lw = max((x.sizeHint().width() for x in labs), default=0)
         for x in labs:                                   # 四组的左边标签一样宽:输入框左边对齐(设计师试用)
@@ -3943,6 +4055,9 @@ class MainWindow(QMainWindow):
             api_archive_by_game=k_game.isChecked(), theme=c_theme.currentData() or TH.DEFAULT,
             splash=k_splash.isChecked(), own_ai_url=e_ourl.text().strip(), own_ai_model=e_omodel.text().strip(),
             own_ai_key=e_okey.text().strip(), own_ai_vision=vis[0],
+            machine_name=e_mname.text().strip(),
+            machine_scope_mode=str(c_scope.currentData() or "auto"),
+            machine_scope_accounts=[nk for nk, cb in scope_cbs if cb.isChecked()],
             lan_role=new_role, lan_port=new_port, lan_host=new_host, lan_token=new_token)
         changed_vals = {k: v for k, v in new_vals.items() if self.st.get(k) != v}
         if changed_vals:
@@ -3964,6 +4079,8 @@ class MainWindow(QMainWindow):
             self.today.retheme()
         if hasattr(self, "ai_page"):
             self.ai_page.retheme()
+        if hasattr(self, "ai_hub"):
+            self.ai_hub.refresh_board()
         if hasattr(self, "ai_drawer"):
             self.ai_drawer.retheme()
         from qe import gamecheck as GC2, longcheck as LC2
@@ -4032,7 +4149,11 @@ class MainWindow(QMainWindow):
             else:
                 for j in rs:
                     j.wait(5000)
+        if hasattr(self, "_shared_sync_timer"):
+            self._shared_sync_timer.stop()
         if hasattr(self, "ai_hub"):
             self.ai_hub.shutdown()
+        from qe import sharedsync
+        sharedsync.release_all_held()
         lansync.stop()
         super().closeEvent(e)

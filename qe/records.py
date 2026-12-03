@@ -31,6 +31,7 @@ CREATE INDEX IF NOT EXISTS i_posts_date ON posts(date, account);
 class Records:
     def __init__(self, path=None):
         self.path = str(path or (data_dir() / "发布记录.sqlite"))
+        self._shared_hook = None
         self.conn = self._open()
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("nk", 1, pkey, deterministic=True)
@@ -100,32 +101,64 @@ class Records:
                 (v.date, v.account, v.employee, v.title, v.path, v.cover_kind, batch, "没摆成", bj_str(), why, pkey(v.path), self._next_rev()))
             self.conn.commit()
 
+    def set_shared_hook(self, fn) -> None:
+        """挂接共享盘同步钩子：本机每次发布 / 挪归档 / 改回没发时自动写入公共账本。"""
+        self._shared_hook = fn
+
+    def _emit_shared(self, op: str, payload: dict) -> None:
+        fn = getattr(self, "_shared_hook", None)
+        if fn is None:
+            return
+        try:
+            fn(op, payload)
+        except Exception:
+            pass
+
+    def _row_by_id(self, rid: int) -> dict | None:
+        with _LOCK:
+            r = self.conn.execute("SELECT * FROM posts WHERE id=?", (int(rid),)).fetchone()
+            return dict(r) if r else None
+
     def mark_batch_published(self, batch: str, at: str = "") -> int:
         """at = 罐头里定时发布定的时间(北京时间「YYYY-MM-DD HH:MM」):发布时间记成那个点(每日汇总算到那天),备注写上定时。"""
         with _LOCK:
+            ids = [int(r[0]) for r in self.conn.execute("SELECT id FROM posts WHERE batch=? AND status='摆好'", (batch,))]
             cur = self.conn.execute("UPDATE posts SET status='已发', published_at=?, note=note || ?, sync_rev=? WHERE batch=? AND status='摆好'",
                                     (f"{at}:00" if at else bj_str(), f"(罐头定时发布 {at})" if at else "", self._next_rev(), batch))
             self.conn.commit()
-            return cur.rowcount
+            rows = [dict(r) for r in self.conn.execute(
+                f"SELECT * FROM posts WHERE id IN ({','.join('?' * len(ids))})", ids)] if ids else []
+        for row in rows:
+            self._emit_shared("sent", row)
+        return cur.rowcount
 
     def manual_published(self, v, note: str = "人手动发的", at: str = "") -> None:
         """人在罐头里自己发了(软件没摆成 / 没摆):记成已发,发布时间 = 现在(补记);
         at = 去企鹅号查到的发布时间(「2026-11-09 14:32:10」,每日汇总算到那天)。"""
         with _LOCK:
-            self.conn.execute(
+            cur = self.conn.execute(
                 "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,sync_rev) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (v.date, v.account, v.employee, v.title, v.path, v.cover_kind, "手动", "已发", "", at or bj_str(), note, pkey(v.path), self._next_rev()))
             self.conn.commit()
+            rid = int(cur.lastrowid)
+        row = self._row_by_id(rid)
+        if row:
+            self._emit_shared("sent", row)
 
     # ---------------- 接口发的 16 个号(员工一栏记「接口」,和教育的放一起数) ----------------
     def api_result(self, v, status: str, note: str = "") -> None:
         """status:已发 / 没发成。v.path 记原来的位置(发完挪走了也能查到是哪条)。"""
         with _LOCK:
-            self.conn.execute(
+            cur = self.conn.execute(
                 "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,sync_rev) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (v.date, v.account, "接口", v.title, v.path, "", "接口", status, "",
                  bj_str() if status == "已发" else "", note, pkey(v.path), self._next_rev()))
             self.conn.commit()
+            rid = int(cur.lastrowid)
+        if status == "已发":
+            row = self._row_by_id(rid)
+            if row:
+                self._emit_shared("sent", row)
 
     def api_begin(self, v, note: str = "") -> int:
         """真正调发布接口之前先记一笔「发布中」:程序这时候被关 / 崩了,下次也不会自动再发(要人去后台看)。返回记录 id。"""
@@ -154,9 +187,13 @@ class Records:
 
     def mark_moved(self, rid: int, new_path: str) -> None:
         """发完挪走了:记下新位置(之后在归档里再看到它也认得出发过)。"""
+        nk = pkey(new_path)
         with _LOCK:
-            self.conn.execute("UPDATE posts SET moved_pkey=?, sync_rev=? WHERE id=?", (pkey(new_path), self._next_rev(), rid))
+            self.conn.execute("UPDATE posts SET moved_pkey=?, sync_rev=? WHERE id=?", (nk, self._next_rev(), rid))
             self.conn.commit()
+        row = self._row_by_id(rid)
+        if row:
+            self._emit_shared("moved", {"row": row, "moved_pkey": nk})
 
     def relink(self, rid: int, new_path: str) -> bool:
         """发过的那条被人挪了 / 文件夹改了名:记下现在的位置,之后按路径也认得出发过。
@@ -178,6 +215,10 @@ class Records:
             self.conn.execute("UPDATE posts SET status=?, published_at=?, note=?, sync_rev=? WHERE id=?",
                               (status, bj_str() if status == "已发" else "", note, self._next_rev(), rid))
             self.conn.commit()
+        if status == "已发":
+            row = self._row_by_id(rid)
+            if row:
+                self._emit_shared("sent", row)
 
     def unsure_paths(self) -> list[dict]:
         """「发布中」(程序中途被关)/「结果不明」的接口记录,要人去后台确认。"""
@@ -204,6 +245,9 @@ class Records:
                               "WHERE id=? AND status IN ('结果不明','发布中')",
                               (pub_time or bj_str(), f"article_id={aid} vid={vid};" if aid else "", self._next_rev(), rid))
             self.conn.commit()
+        row = self._row_by_id(rid)
+        if row and row.get("status") == "已发":
+            self._emit_shared("sent", row)
 
     def note_once(self, rid: int, text: str) -> None:
         """备注里加一句(已经有了就不再加)。"""
@@ -230,6 +274,9 @@ class Records:
             self.conn.execute("UPDATE posts SET status='已发', published_at=COALESCE(NULLIF(published_at, ''), NULLIF(prepared_at, ''), ?), "
                               "note=note || '(人去后台看过,标成已发)', sync_rev=? WHERE id=?", (bj_str(), self._next_rev(), rid))
             self.conn.commit()
+        row = self._row_by_id(rid)
+        if row:
+            self._emit_shared("sent", row)
 
     def failed_in_batch(self, batch: str) -> list[dict]:
         """这批里没摆成、后来也没记已发的(人可能在罐头里手动补好一起发了)。"""
@@ -314,10 +361,13 @@ class Records:
 
     def mark_unsent(self, rid: int, note: str = "") -> None:
         """去企鹅号核对:记成已发、平台上其实没有的 → 改成「没发成」(能再发),挪走的位置清掉(视频挪回原处了)。"""
+        before = self._row_by_id(rid)
         with _LOCK:
             self.conn.execute("UPDATE posts SET status='没发成', moved_pkey=NULL, note=note || ?, sync_rev=? WHERE id=?",
                               (note, self._next_rev(), rid))
             self.conn.commit()
+        if before:
+            self._emit_shared("unsent", {"row": before, "status": "没发成", "note": note})
 
     def undo_sent(self, path: str, note: str = "(人改回没发:按错了,其实没发)") -> int:
         """罐头页右键「不算已发」(用户 2026-11-09:按错了标成已发,其实没发):这条的「已发」记录作废,
@@ -325,10 +375,13 @@ class Records:
         with _LOCK:
             self._fill()
             k = pkey(path)
+            hit_rows = [dict(r) for r in self.conn.execute("SELECT * FROM posts WHERE status='已发' AND (pkey=? OR moved_pkey=?)", (k, k))]
             cur = self.conn.execute("UPDATE posts SET status='作废', note=note || ?, sync_rev=? WHERE status='已发' AND (pkey=? OR moved_pkey=?)",
                                     (note, self._next_rev(), k, k))
             self.conn.commit()
-            return cur.rowcount
+        for row in hit_rows:
+            self._emit_shared("unsent", {"row": row, "status": "作废", "note": note})
+        return cur.rowcount
 
     def problems_on(self, day: str) -> dict:
         """「今天出问题」那张卡(老板试用 2026-10-21):这天没发成的(后来发成了的不算)、
@@ -478,6 +531,122 @@ class Records:
             if merged:
                 self.conn.commit()
         return merged, skipped
+
+    def apply_shared_events(self, events: list[dict]) -> dict:
+        """把共享盘公共账本里其他电脑的事件增量应用到本机 SQLite（按 article_id / pkey / (账号+日期+标题) 强去重）。"""
+        import re
+        from .folders import norm_name
+        if not events:
+            return {"merged": 0, "unsent": 0, "moved": 0}
+        self._fill()
+        merged = unsent = moved = 0
+        aid_re = re.compile(r"article_id=(\w+)")
+        with _LOCK:
+            sent_pkeys: set[str] = set()
+            sent_aids: set[str] = set()
+            sent_titles: set[tuple[str, str, str]] = set()
+            for r in self.conn.execute("SELECT account, title, pkey, moved_pkey, published_at, note FROM posts WHERE status='已发'"):
+                if r["pkey"]:
+                    sent_pkeys.add(str(r["pkey"]))
+                if r["moved_pkey"]:
+                    sent_pkeys.add(str(r["moved_pkey"]))
+                m = aid_re.search(str(r["note"] or ""))
+                if m:
+                    sent_aids.add(m.group(1))
+                nt = norm_name(str(r["title"] or ""))
+                d10 = str(r["published_at"] or "")[:10]
+                if nt and d10:
+                    sent_titles.add((str(r["account"] or ""), d10, nt))
+
+            for ev in events:
+                op = str(ev.get("op") or "")
+                host = str(ev.get("host") or "另一台电脑").strip()
+                acc = str(ev.get("account") or "").strip()
+                ttl = str(ev.get("title") or "").strip()
+                path = str(ev.get("path") or "").strip()
+                pk = str(ev.get("pkey") or (pkey(path) if path else "")).strip()
+                mpk = str(ev.get("moved_pkey") or "").strip()
+                aid = str(ev.get("aid") or "").strip()
+                if op == "sent":
+                    pub = str(ev.get("published_at") or "").strip() or bj_str()
+                    d10 = pub[:10]
+                    nt = norm_name(ttl)
+                    if not pk:
+                        pk = f"shared:{acc}:{d10}:{aid or nt or ttl}".lower()
+                    dup = (
+                        (aid and aid in sent_aids)
+                        or (pk in sent_pkeys)
+                        or (mpk and mpk in sent_pkeys)
+                        or (bool(nt and d10) and (acc, d10, nt) in sent_titles)
+                    )
+                    if dup:
+                        if mpk and pk in sent_pkeys:
+                            self.conn.execute(
+                                "UPDATE posts SET moved_pkey=?, sync_rev=? WHERE status='已发' AND pkey=? AND (moved_pkey IS NULL OR moved_pkey='')",
+                                (mpk, self._next_rev(), pk),
+                            )
+                        continue
+                    note = str(ev.get("note") or "")
+                    tag = f"[同步自 {host}]"
+                    if tag not in note:
+                        note = f"{note};{tag}" if note else tag
+                    self.conn.execute(
+                        "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,moved_pkey,sync_rev) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            str(ev.get("date") or ""), acc, str(ev.get("employee") or "接口"), ttl, path or pk,
+                            str(ev.get("cover_kind") or ""), str(ev.get("batch") or "同步"), "已发",
+                            str(ev.get("prepared_at") or ""), pub, note, pk, mpk or None, self._next_rev(),
+                        ),
+                    )
+                    sent_pkeys.add(pk)
+                    if mpk:
+                        sent_pkeys.add(mpk)
+                    if aid:
+                        sent_aids.add(aid)
+                    if nt and d10:
+                        sent_titles.add((acc, d10, nt))
+                    merged += 1
+                elif op == "moved":
+                    if pk and mpk:
+                        cur = self.conn.execute(
+                            "UPDATE posts SET moved_pkey=?, sync_rev=? WHERE status='已发' AND pkey=? AND COALESCE(moved_pkey,'') != ?",
+                            (mpk, self._next_rev(), pk, mpk),
+                        )
+                        if cur.rowcount:
+                            sent_pkeys.add(mpk)
+                            moved += cur.rowcount
+                elif op == "unsent":
+                    new_st = str(ev.get("new_status") or "没发成")
+                    if new_st not in ("没发成", "作废"):
+                        new_st = "没发成"
+                    extra_note = str(ev.get("note") or "") or f"(同步自 {host}:改回没发)"
+                    changed = 0
+                    if aid:
+                        cur = self.conn.execute(
+                            "UPDATE posts SET status=?, moved_pkey=NULL, note=note || ?, sync_rev=? "
+                            "WHERE status='已发' AND note LIKE ?",
+                            (new_st, extra_note, self._next_rev(), f"%article_id={aid}%"),
+                        )
+                        changed += cur.rowcount
+                    if not changed and pk:
+                        cur = self.conn.execute(
+                            "UPDATE posts SET status=?, moved_pkey=NULL, note=note || ?, sync_rev=? "
+                            "WHERE status='已发' AND (pkey=? OR moved_pkey=?)",
+                            (new_st, extra_note, self._next_rev(), pk, pk),
+                        )
+                        changed += cur.rowcount
+                    if changed:
+                        unsent += changed
+                        if pk:
+                            sent_pkeys.discard(pk)
+                        if mpk:
+                            sent_pkeys.discard(mpk)
+                        if aid:
+                            sent_aids.discard(aid)
+            if merged or unsent or moved:
+                self.conn.commit()
+        return {"merged": merged, "unsent": unsent, "moved": moved}
 
     def sync_now(self, strict: bool = False) -> None:
         return None

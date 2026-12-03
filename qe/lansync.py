@@ -30,6 +30,7 @@ DEFAULT_PORT = 18620
 
 LOCAL_ONLY_KEYS = frozenset({
     "lan_role", "lan_port", "lan_host", "lan_token", "lan_merged_at",
+    "machine_scope_mode", "machine_scope_accounts", "machine_name", "shared_sync_dir",
     "theme", "splash", "schedules", "sched_notice",
     "last_date", "api_last_date", "api_detail_open",
     "bad_cover_dir", "material_root", "archive_root", "api_roots", "api_archive",

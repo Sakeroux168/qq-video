@@ -22,7 +22,7 @@ from typing import Any, Callable
 from . import (
     aiconf, apiacc, apicover, apisrc, aplog, audiocheck, autocover, blackcover,
     checks, cropcheck, dupname, folder_intent as FI, folders, gamecheck, longcheck, omapi, omcover,
-    outrocheck, plan, sharp, titleclean, titledate, topic, vertical, wmstore,
+    outrocheck, plan, sharedsync, sharp, titleclean, titledate, topic, vertical, wmstore,
 )
 from .config import BJ, bj_now, bj_str, data_dir
 from .lansync import LanError
@@ -178,6 +178,8 @@ def snapshot_accounts(
 ) -> list[dict[str, Any]]:
     """快速只读快照：返回所有已启用 16 个号今天的看板状态（平时空闲也能直接铺满 16 张卡）。"""
     deps = deps or {}
+    sharedsync.sync_from_shared(st, rec)
+    plocks = sharedsync.peer_locks(st)
     prep = prepare(st, rec, day=day, accounts=accounts, deps=deps)
     day_iso = prep["day_iso"]
     sent_now = rec.sent_on(day_iso)
@@ -201,7 +203,17 @@ def snapshot_accounts(
         blk = batch_blocks.get(nick)
         if blk and gamecheck.store().batch_ok(nick, md_s):
             blk = None
-        if nick in skip_set:
+        peer = plocks.get(nick)
+        if peer is not None:
+            age_s = int(peer.get("age_sec") or 0)
+            age_txt = "刚刚" if age_s <= 2 else f"{age_s}秒前"
+            out.append({
+                "account": nick, "status": "peer", "stage": "他机运行中",
+                "sent": sent, "target": (0 if is_free else q), "ready_count": 0,
+                "detail": f"另一台电脑({peer.get('host') or '他机'})正在跑：{peer.get('task') or '发布'}（{age_txt}有心跳）",
+                "skipped": 0, "outro_cut": 0, "failed": 0,
+            })
+        elif nick in skip_set:
             out.append({
                 "account": nick, "status": "idle", "stage": "已跳过",
                 "sent": sent, "target": (0 if is_free else q), "ready_count": 0,
@@ -213,6 +225,12 @@ def snapshot_accounts(
                 "account": nick, "status": "done", "stage": "已发满",
                 "sent": sent, "target": t_val, "ready_count": 0,
                 "detail": f"今日已完成 {sent}/{t_val} 条", "skipped": 0, "outro_cut": 0, "failed": 0,
+            })
+        elif not sharedsync.is_in_scope(st, nick):
+            out.append({
+                "account": nick, "status": "idle", "stage": "他机负责",
+                "sent": sent, "target": (0 if is_free else q), "ready_count": 0,
+                "detail": "本机划片未勾此号（由另一台电脑负责，汇总实时同步）", "skipped": 0, "outro_cut": 0, "failed": 0,
             })
         elif blk is not None:
             hn = len(blk.get("hits") or [])
@@ -378,9 +396,12 @@ def _scan_smart_folders(
     watch: WatchState | None = None,
     check_stability: bool = False,
     deps: dict | None = None,
+    respect_scope: bool = False,
 ) -> dict[str, Any]:
-    """结合文件夹备注理解引擎（规则+AI缓存）、落稳检测与数量标注，扫描今日所有待发/等待/无日期变动文件夹。"""
+    """结合文件夹备注理解引擎（规则+AI缓存）、落稳检测、共享盘防撞车施工牌与数量标注，扫描今日所有待发/等待/无日期变动文件夹。"""
     deps = deps or {}
+    sharedsync.sync_from_shared(st, rec)
+    plocks = sharedsync.peer_locks(st)
     roots = list(st.get("api_roots") or apisrc.DEFAULT_ROOTS)
     picked = dict((st.get("api_picked") or {}).get(md) or {})
     nicks = [str(a.get("nick") or "") for a in accs]
@@ -398,6 +419,7 @@ def _scan_smart_folders(
     count_notes: list[str] = []
     done_accounts: list[dict[str, Any]] = []
     missing_accounts: list[str] = []
+    peer_locked_accounts: list[dict[str, Any]] = []
 
     for a in accs:
         nick = str(a.get("nick") or "")
@@ -406,6 +428,11 @@ def _scan_smart_folders(
         left = plan.left_today(rec, st, nick, day=day_iso, sent=sent_today)
         if left == 0:
             done_accounts.append({"account": nick, "sent": sent_today.get(nick, 0), "quota": plan.quota_on(st, nick, day_iso)})
+            continue
+        if respect_scope and not sharedsync.is_in_scope(st, nick):
+            continue
+        if nick in plocks:
+            peer_locked_accounts.append({"account": nick, "host": plocks[nick].get("host") or "另一台电脑", "task": plocks[nick].get("task") or "运行中"})
             continue
 
         # 收集这个号今天的候选文件夹：(path, is_explicit, intent_dict)
@@ -569,6 +596,7 @@ def _scan_smart_folders(
         "count_notes": count_notes,
         "done_accounts": done_accounts,
         "missing_accounts": missing_accounts,
+        "peer_locked_accounts": peer_locked_accounts,
         "sent_today": sent_today,
     }
 
@@ -587,7 +615,7 @@ def prepare(
     md = _day_to_md(day_iso)
 
     accs = [a for a in _load_enabled_api_accounts(deps) if _match_nick_filter(str(a.get("nick") or ""), accounts)]
-    scan = _scan_smart_folders(st, rec, accs, md, day_iso, watch=None, check_stability=False, deps=deps)
+    scan = _scan_smart_folders(st, rec, accs, md, day_iso, watch=None, check_stability=False, deps=deps, respect_scope=not bool(accounts))
     sent_today = scan["sent_today"]
 
     ready_accounts = []
@@ -1193,8 +1221,40 @@ def run(
     ignore_platform_words: bool = False,
     skip_batch_game_guard: bool = False,
 ) -> dict[str, Any]:
-    """执行 16 个号全链路自动驾驶（6 阶段），返回结构化战报 dict。"""
+    """执行 16 个号全链路自动驾驶（6 阶段），返回结构化战报 dict。全程持有共享盘账号施工牌防多机撞车。"""
+    held_groups: list[sharedsync.AccountLockGroup] = []
+    try:
+        return _run_impl(
+            st, rec, day=day, accounts=accounts, on_progress=on_progress, stopped=stopped,
+            deps=deps, explicit_videos=explicit_videos, watch=watch,
+            ignore_platform_words=ignore_platform_words, skip_batch_game_guard=skip_batch_game_guard,
+            _held_groups=held_groups,
+        )
+    finally:
+        for grp in held_groups:
+            try:
+                grp.release_all()
+            except Exception:
+                pass
+
+
+def _run_impl(
+    st,
+    rec,
+    day: str = "",
+    accounts: list[str] | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    stopped: Callable[[], bool] | None = None,
+    deps: dict | None = None,
+    explicit_videos: list[apisrc.ApiVideo] | None = None,
+    watch: WatchState | None = None,
+    ignore_platform_words: bool = False,
+    skip_batch_game_guard: bool = False,
+    _held_groups: list | None = None,
+) -> dict[str, Any]:
+    """执行 16 个号全链路自动驾驶（6 阶段）内部实现。"""
     deps = deps or {}
+    sharedsync.sync_from_shared(st, rec)
     gamecheck.configure(st)
     longcheck.configure(st)
     chk = check_summary(st)
@@ -1219,8 +1279,31 @@ def run(
         ready_nicks = {v.account for v in cand_vs}
     else:
         ready_nicks = {x["account"] for x in prep["ready_accounts"]}
-        scan = _scan_smart_folders(st, rec, accs_list, md, day_iso, watch=watch, check_stability=False, deps=deps)
+        scan = _scan_smart_folders(st, rec, accs_list, md, day_iso, watch=watch, check_stability=False, deps=deps, respect_scope=not bool(accounts))
         cand_vs = list(scan["ready_videos"])
+
+    # 共享盘原子占坑锁：给本轮涉及的每个账号贴施工牌，被另一台电脑占走的自动跳过防撞车
+    peer_blocked_locks: dict[str, dict[str, Any]] = {}
+    if cand_vs:
+        req_nicks = sorted({v.account for v in cand_vs if v.account})
+        lock_group = sharedsync.AccountLockGroup(st, req_nicks, task="全自动发布")
+        acquired_nicks, peer_blocked_locks = lock_group.acquire()
+        if _held_groups is not None:
+            _held_groups.append(lock_group)
+        if peer_blocked_locks:
+            for bnk, binfo in peer_blocked_locks.items():
+                aplog.write(
+                    "①防撞车",
+                    f"跳过「{bnk}」：另一台电脑（{binfo.get('host') or '他机'}）正在处理（{binfo.get('task') or '运行中'}）",
+                    level="INFO", account=bnk, day_iso=day_iso,
+                )
+            acq_set = set(acquired_nicks)
+            cand_vs = [v for v in cand_vs if v.account in acq_set]
+            ready_nicks = {v.account for v in cand_vs}
+            # 抢到锁后再同步一次账本，确保另一台刚发完撤牌的那批视频立刻落库防重发
+            sharedsync.sync_from_shared(st, rec)
+            cand_vs = [v for v in cand_vs if not rec.blocked(v.path)]
+            ready_nicks = {v.account for v in cand_vs}
 
     # 初始化各账号实时状态表（供右栏每号一张卡片实时跳动）
     state_lock = threading.Lock()
@@ -2372,11 +2455,17 @@ def run_watch_tick(
         }
 
     accs = [a for a in _load_enabled_api_accounts(deps) if _match_nick_filter(str(a.get("nick") or ""), watch.accounts_filter)]
-    active_accs = [a for a in accs if str(a.get("nick") or "") not in watch.skip_accounts]
+    active_accs = [
+        a for a in accs
+        if str(a.get("nick") or "") not in watch.skip_accounts
+        and (bool(watch.accounts_filter) or sharedsync.is_in_scope(st, str(a.get("nick") or "")))
+    ]
     watch.rounds += 1
     watch.last_tick_at = hm
 
-    # 检查是否所有有规定条数的账号都已发满
+    # 巡检前先同步另一台电脑的已发账本，保证配额与去重实时一致
+    sharedsync.sync_from_shared(st, rec)
+    # 检查是否所有本机负责且有规定条数的账号都已发满
     sent_now = rec.sent_on(watch.day_iso)
     quota_accs = [a for a in active_accs if plan.quota_on(st, str(a.get("nick") or ""), watch.day_iso) > 0 and not plan.is_free(st, str(a.get("nick") or ""))]
     if quota_accs and all(plan.left_today(rec, st, str(a.get("nick") or ""), day=watch.day_iso, sent=sent_now) == 0 for a in quota_accs):
@@ -2393,7 +2482,7 @@ def run_watch_tick(
             "snapshot": watch.snapshot(st, rec),
         }
 
-    scan = _scan_smart_folders(st, rec, active_accs, watch.md, watch.day_iso, watch=watch, check_stability=True, deps=deps)
+    scan = _scan_smart_folders(st, rec, active_accs, watch.md, watch.day_iso, watch=watch, check_stability=True, deps=deps, respect_scope=not bool(watch.accounts_filter))
     watch.waiting_summary = list(scan["waiting_folders"])
     if scan["undated_discovered"]:
         seen_u = {os.path.normcase(os.path.abspath(x["path"])) for x in watch.undated_summary if x.get("path")}
