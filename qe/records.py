@@ -356,6 +356,58 @@ class Records:
         with _LOCK:
             return int(self.conn.execute("SELECT COUNT(*) FROM posts WHERE batch=? AND status='摆好'", (batch,)).fetchone()[0])
 
+    def staged_rows_in_batch(self, batch: str) -> list[dict]:
+        """这批里当前处于「摆好」状态的完整记录列表（供「去后台核对这批」用）。"""
+        with _LOCK:
+            return [dict(r) for r in self.conn.execute(
+                "SELECT * FROM posts WHERE batch=? AND status='摆好' ORDER BY id", (batch,))]
+
+    def reconcile_staged(self, batch: str, mark_items: list[dict], drop_paths: list[str]) -> tuple[int, int]:
+        """按企鹅号后台核对结果一次性结算卡住的「摆好」批次：
+        - mark_items: [{'path': str, 'at': 'YYYY-MM-DD HH:MM:SS', 'note': str}] -> 改成已发（用企鹅号上的发布/定时时间）并同步共享账本；
+        - drop_paths: [path] -> 改成作废（解开摆好锁，回到待发状态，下次可继续摆）。
+        返回 (标成已发条数, 解开待发条数)。"""
+        marked_ids: list[int] = []
+        dropped = 0
+        with _LOCK:
+            self._fill()
+            for it in (mark_items or []):
+                pk = pkey(it.get("path") or "")
+                if not pk:
+                    continue
+                pub_at = str(it.get("at") or "").strip() or bj_str()
+                extra_n = str(it.get("note") or "(去企鹅号核对已发)").strip()
+                rows_hit = [
+                    int(r[0]) for r in self.conn.execute(
+                        "SELECT id FROM posts WHERE batch=? AND status='摆好' AND pkey=?", (batch, pk))
+                ]
+                if rows_hit:
+                    ph = ",".join("?" * len(rows_hit))
+                    self.conn.execute(
+                        f"UPDATE posts SET status='已发', published_at=?, "
+                        f"note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note || ';' || ? END, sync_rev=? "
+                        f"WHERE id IN ({ph})",
+                        (pub_at, extra_n, extra_n, self._next_rev(), *rows_hit),
+                    )
+                    marked_ids.extend(rows_hit)
+            for p in (drop_paths or []):
+                pk = pkey(p)
+                if not pk:
+                    continue
+                cur = self.conn.execute(
+                    "UPDATE posts SET status='作废', note=note || '(核对企鹅号未发上,解开待发)', sync_rev=? "
+                    "WHERE batch=? AND status='摆好' AND pkey=?",
+                    (self._next_rev(), batch, pk),
+                )
+                dropped += int(cur.rowcount or 0)
+            if marked_ids or dropped:
+                self.conn.commit()
+        for rid in marked_ids:
+            row = self._row_by_id(rid)
+            if row and row.get("status") == "已发":
+                self._emit_shared("sent", row)
+        return len(marked_ids), dropped
+
     def drop_batch(self, batch: str) -> int:
         """这批没发(人在罐头里删了 / 不要了):摆好的记录作废,下次还能再摆。"""
         with _LOCK:
@@ -884,7 +936,7 @@ for _m in (
     "api_result", "api_begin", "try_begin", "mark_moved", "relink",
     "api_finish", "resolve_unsure", "resolve_found", "note_once", "repath",
     "mark_sent", "mark_failed_published", "drop_batch", "mark_unsent", "undo_sent",
-    "unsure_paths", "failed_in_batch", "ready_in_batch",
+    "unsure_paths", "failed_in_batch", "ready_in_batch", "staged_rows_in_batch", "reconcile_staged",
     "rows", "sent_on", "published_on", "problems_on", "summary",
     "open_batches", "find_for_cover", "search_title", "status_by_id", "movable_ids_for_keys",
 ):

@@ -610,6 +610,9 @@ class MainWindow(QMainWindow):
         self.b_drop = QPushButton("这批不要了")
         self.b_drop.setToolTip("这批没发(在罐头里删了):记录作废,下次还会再摆这些视频。")
         self.b_drop.clicked.connect(self.batch_dropped)
+        self.b_check_batch = QPushButton("去后台核对这批")
+        self.b_check_batch.setToolTip("罐头中途弹窗/断了、不确定这批哪几条发出去了：去企鹅号后台（含定时发布）查一遍，已发/已定时的标成已发，没发上的解开回到待发。")
+        self.b_check_batch.clicked.connect(self.check_batch_on_qq)
         self.b_manual = QPushButton("标成已发")
         self.b_manual.setToolTip("你在罐头里自己手动发了的(软件没摆成 / 没摆):选中点这个,记成已发,下次就不会再摆它")
         self.b_manual.clicked.connect(self.mark_manual)
@@ -676,7 +679,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.lab_sched)
         bar.addSpacing(28)
         from gui.widgets import help_dot
-        for b in (self.b_drop, self.b_sent, self.b_pubgo, self.b_go, self.b_stop):
+        for b in (self.b_drop, self.b_check_batch, self.b_sent, self.b_pubgo, self.b_go, self.b_stop):
             bar.addWidget(b)
             if b is self.b_go:
                 bar.addWidget(help_dot("摆"))
@@ -2508,11 +2511,12 @@ class MainWindow(QMainWindow):
                 n = len(self.batch_videos)
             acc = self.batch_videos[0].account if self.batch_videos else ""
             self.hint.setText(f"「{acc}」这批 {n} 条摆好了 → 去罐头里检查,点「发布 → 全部发布」→ 回来点「这批发好了」"
-                              "(不要了就在罐头里删掉,点「这批不要了」)")
+                              "(不确定哪几条发上了点「去后台核对这批」；不要了就删掉点「这批不要了」)")
         else:
             self.hint.setText("")
-        # 大按钮那排只露现在该点的:平时「摆下一批」;摆好了「这批发好了 / 这批不要了」;摆的时候「停」
+        # 大按钮那排只露现在该点的:平时「摆下一批」;摆好了「这批发好了 / 去后台核对这批 / 这批不要了」;摆的时候「停」
         self.b_go.setVisible(not waiting)
+        self.b_check_batch.setVisible(bool(self.batch_id))
         self.b_sent.setVisible(bool(self.batch_id))
         self.b_drop.setVisible(bool(self.batch_id))
         self.b_pubgo.setVisible(yellow)
@@ -2523,6 +2527,7 @@ class MainWindow(QMainWindow):
         self.b_recheck.setEnabled(not running and not self.batch_id)
         self.b_go.setEnabled(not running and not self.batch_id)
         self.b_stop.setEnabled(running)
+        self.b_check_batch.setEnabled(not running and bool(self.batch_id))
         self.b_sent.setEnabled(not running and bool(self.batch_id))
         self.b_drop.setEnabled(not running and bool(self.batch_id))
         self.b_move.setEnabled(not running and bool(self.c_date.currentData()))
@@ -2552,7 +2557,7 @@ class MainWindow(QMainWindow):
                 nb = len(self.batch_videos)
             acc = self.batch_account()
             big, tone = (f"「{acc}」这批 {nb} 条摆好了" if acc else f"这批 {nb} 条摆好了"), "good"
-            sub = "去罐头里检查,点「发布 → 全部发布」→ 回来点「这批发好了」(不要了就在罐头里删掉,点「这批不要了」)"
+            sub = "去罐头里检查,点「发布 → 全部发布」→ 回来点「这批发好了」(罐头中途断了不确定发没发上,点「去后台核对这批」)"
             if getattr(self, "_yellow_stop", False):
                 ny = sum(1 for v in self.batch_videos if v.warn)
                 big, tone = f"「{acc}」这批摆好了,{ny} 条封面标黄" if ny else big, "warn"
@@ -3215,6 +3220,67 @@ class MainWindow(QMainWindow):
         self.say(f"这批 {n} 条作废了")
         self.batch_id = ""
         self._after_batch()
+
+    def check_batch_on_qq(self):
+        """罐头中途卡住/不确定这批哪几条发上去了：一键去企鹅号后台（含定时发布）核对并更新本批状态。"""
+        if not self.batch_id:
+            return
+        try:
+            staged = self.rec.staged_rows_in_batch(self.batch_id)
+        except LanError as e:
+            QMessageBox.warning(self, "连不上主机", str(e))
+            return
+        if not staged:
+            self._yellow_stop = False
+            self.batch_id = ""
+            self._after_batch()
+            self.say("这批里已经没有摆好待确认的视频了")
+            return
+        from qe import titleclean
+        from qe.records import pkey
+        from gui.vcheck_dialog import VCheckDialog
+        vmap = {pkey(v.path): v for v in self.videos}
+        for v in self.batch_videos:
+            vmap.setdefault(pkey(v.path), v)
+        vids, items = [], []
+        today = bj_now().strftime("%Y-%m-%d")
+        for k, r in enumerate(staged):
+            pk = pkey(r.get("path") or "")
+            v = vmap.get(pk)
+            if v is None:
+                v = F.Video(
+                    path=r.get("path") or "",
+                    title=r.get("title") or "",
+                    account=r.get("account") or "",
+                    employee=r.get("employee") or "",
+                    date=r.get("date") or "",
+                )
+            vids.append(v)
+            alt = titleclean.clean(v.title)
+            items.append({
+                "i": k,
+                "title": v.title,
+                "alts": [alt] if alt else [],
+                "account": v.account,
+                "sent_day": "",
+                "staged": True,
+            })
+        d = VCheckDialog(self.rec, vids, items, today, self, batch_id=self.batch_id)
+        d.exec()
+        if d.changed:
+            try:
+                left = self.rec.ready_in_batch(self.batch_id)
+            except LanError:
+                left = 1
+            if left == 0:
+                self._yellow_stop = False
+                self.batch_id = ""
+                self._after_batch()
+                self.say("去后台核对完已更新本批状态（已发/已定时的标成已发，没发上的已放回待发）")
+            else:
+                back = self._after_status_change({v.account for v in vids})
+                self._refresh_buttons()
+                self.say(f"已按核对结果更新，本批还剩 {left} 条摆好未处理" + (f"；留到明天的 {back} 条放回来了" if back else ""))
 
     def _after_batch(self):
         for v in self.batch_videos:                   # 这批确认完了:临时状态清掉(没摆成的原因在记录里)

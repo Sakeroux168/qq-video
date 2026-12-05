@@ -10071,6 +10071,136 @@ def test_housekeep_and_perf_opts(tmp: Path):
     check((w_low, w_mid, w_hi) == (1, 2, 3), f"内存自适应转竖屏并发 1/2/3 -> {(w_low, w_mid, w_hi)}")
 
 
+def test_batch_reconcile_schedule(tmp: Path):
+    """罐头中途卡住「去后台核对这批」+ 识别定时发布(status=4 / category=schedule)回归测试。"""
+    print("\n[去后台核对这批 + 定时发布识别]")
+    import time
+    from unittest import mock
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from qe import apiacc, omapi, verify
+    from qe import folders as F
+    from qe.records import Records
+    import gui.vcheck_dialog as VD
+    import gui.api_tab as AT
+
+    today = "2026-12-05"
+
+    # 1) web_between 支持 category=schedule (status=4 -> 定时发布)，且不混入严格已发布
+    from qe import cdp
+    seen_cats = []
+
+    class FakePg:
+        def __init__(self, target, timeout=20):
+            self.n = target["nick"]
+
+        def ev(self, js, timeout=20):
+            if "querySelector" in js:
+                return self.n
+            if "category=published" in js and "index=1" in js:
+                seen_cats.append("published")
+                return {"response": {"code": "0"}, "data": {"articles": [
+                    {"article_id": "A1", "title": "已发视频甲", "pub_time": "2026-12-05 10:00:00", "status": "1", "v_status": "2", "del_flag": 0},
+                ]}}
+            if "category=schedule" in js and "index=1" in js:
+                seen_cats.append("schedule")
+                return {"response": {"code": "0"}, "data": {"articles": [
+                    {"article_id": "A2", "title": "定时视频乙", "pub_time": "2026-12-06 09:00:00", "status": "4", "del_flag": 0},
+                ]}}
+            return {"response": {"code": "0"}, "data": {"articles": []}}
+
+        def close(self):
+            pass
+
+    with mock.patch.object(verify, "_can_web", return_value=True), \
+         mock.patch.object(cdp, "find_ports", return_value=[62176]), \
+         mock.patch.object(cdp, "targets", return_value=[{"type": "webview", "url": "https://om.qq.com/main", "nick": "家长小天地"}]), \
+         mock.patch.object(cdp, "Page", FakePg):
+        only_pub = verify.web_between("家长小天地", today, today, include_pending=False)
+        all_rows = verify.web_between("家长小天地", today, today, include_pending=True)
+    check(only_pub is not None and len(only_pub) == 1 and only_pub[0]["title"] == "已发视频甲",
+          f"include_pending=False 只拿已发布 -> {only_pub}")
+    check(all_rows is not None and "schedule" in seen_cats and len(all_rows) == 2,
+          f"include_pending=True 拉取 category=schedule -> cats={seen_cats}, rows={all_rows}")
+    sched_row = [a for a in all_rows if a["title"] == "定时视频乙"][0]
+    check(sched_row["flag"] == "定时发布" and sched_row["time"] == "2026-12-06 09:00:00",
+          f"定时发布标记与时间准确 -> {sched_row}")
+
+    # 2) check_videos: status=4 / 定时发布 记为 wait + fix='mark'；摆好但后台未找到的记为 fix='unstage'
+    class FakeCl:
+        def __init__(self, arts):
+            self.arts = arts
+
+        def list_articles(self, page=1, limit=10):
+            return {"articles": self.arts[(page - 1) * limit: page * limit], "total": len(self.arts)}
+
+    arts = [
+        {"article_id": "A1", "article_title": "已发视频甲", "article_pub_time": "2026-12-05 10:00:00", "article_pub_flag": "发布成功", "article_del_flag": ""},
+        {"article_id": "A2", "article_title": "定时视频乙", "article_pub_time": "2026-12-06 09:00:00", "article_pub_flag": "4", "article_del_flag": ""},
+    ]
+    items = [
+        {"i": 0, "title": "已发视频甲", "sent_day": "", "staged": True},
+        {"i": 1, "title": "定时视频乙", "sent_day": "", "staged": True},
+        {"i": 2, "title": "没发上的视频丙", "sent_day": "", "staged": True},
+    ]
+    res = {x["i"]: x for x in verify.check_videos(FakeCl(arts), items, today)}
+    check(res[0]["kind"] == "on" and res[0]["fix"] == "mark", f"摆好已发 -> {res[0]}")
+    check(res[1]["kind"] == "wait" and res[1]["fix"] == "mark" and "定时发布" in res[1]["text"] and res[1]["at"] == "2026-12-06 09:00:00",
+          f"摆好定时发布 -> {res[1]}")
+    check(res[2]["kind"] == "none" and res[2]["fix"] == "unstage", f"摆好未发上 -> {res[2]}")
+
+    # 3) VCheckDialog batch_id 模式：自动勾选 mark + unstage，一键更新后数据库准确落地、ready_in_batch 清零
+    rec = Records(tmp / "batch_reconcile.sqlite")
+    d0 = tmp / "br_vids"
+    d0.mkdir()
+    bid = "家长小天地-2026-12-05_210000"
+    vids = []
+    for title in ("已发视频甲", "定时视频乙", "没发上的视频丙"):
+        p = d0 / f"{title}.mp4"
+        p.write_bytes(b"v")
+        v = F.Video(path=str(p), title=title, account="家长小天地", employee="没分人", date="12.5")
+        vids.append(v)
+        rec.prepared(v, bid)
+    check(len(rec.staged_rows_in_batch(bid)) == 3 and rec.ready_in_batch(bid) == 3, "初始 3 条摆好")
+
+    dlg_items = [{"i": k, "title": v.title, "alts": [], "account": v.account, "sent_day": "", "staged": True}
+                 for k, v in enumerate(vids)]
+    real_ask = AT.ask
+    real_acc = (apiacc.check_accounts, apiacc.unseal, omapi.Client)
+    AT.ask = lambda *a, **k: True
+    apiacc.check_accounts = lambda: [{"nick": "家长小天地", "client_id": "c", "secret": "s", "query_only": True}]
+    apiacc.unseal = lambda s: s
+    omapi.Client = lambda *a, **k: FakeCl(arts)
+    try:
+        dlg = VD.VCheckDialog(rec, vids, dlg_items, today, batch_id=bid)
+        t0 = time.time()
+        while dlg.w.isRunning() and time.time() - t0 < 10:
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+        check(not dlg.b_unsend.isVisible() and not dlg.b_mark.isVisible() and dlg.b_reconcile.isEnabled(),
+              "批核对模式显示一键更新按钮、隐藏单独改按钮")
+        check(all(dlg.t.item(k, 0).checkState() == Qt.CheckState.Checked for k in range(3)),
+              "批核对模式自动勾选已发/定时/未发上项")
+        check("2 条标已发" in dlg.b_reconcile.text() and "1 条解开待发" in dlg.b_reconcile.text(),
+              f"按钮写明条数 -> {dlg.b_reconcile.text()}")
+        dlg.apply_reconcile()
+        check(dlg.changed and dlg.reconciled, "一键更新执行成功")
+        check(rec.status_of(vids[0].path) == "已发" and rec.sent_row(vids[0].path)["published_at"] == "2026-12-05 10:00:00",
+              "已发视频改已发并带企鹅号时间")
+        check(rec.status_of(vids[1].path) == "已发" and rec.sent_row(vids[1].path)["published_at"] == "2026-12-06 09:00:00",
+              "定时发布视频改已发并保留定时时间")
+        check(rec.status_of(vids[2].path) == "", f"未发上视频解开摆好回到待发 -> {rec.status_of(vids[2].path)!r}")
+        check(rec.ready_in_batch(bid) == 0 and rec.open_batches() == [],
+              f"批次彻底清零 -> ready={rec.ready_in_batch(bid)}, open={rec.open_batches()}")
+        dlg.close()
+    finally:
+        AT.ask = real_ask
+        apiacc.check_accounts, apiacc.unseal, omapi.Client = real_acc
+        rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -10189,6 +10319,7 @@ if __name__ == "__main__":
     test_heartbeat_cockpit_and_physical_metrics(tmp)
     test_sharedsync_multi_pc(tmp)
     test_housekeep_and_perf_opts(tmp)
+    test_batch_reconcile_schedule(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

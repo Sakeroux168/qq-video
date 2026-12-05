@@ -395,7 +395,8 @@ _REC_ALLOW = frozenset({
     "api_result", "api_begin", "try_begin", "mark_moved", "relink",
     "api_finish", "resolve_unsure", "resolve_found", "note_once", "repath",
     "mark_sent", "mark_failed_published", "drop_batch", "mark_unsent", "undo_sent",
-    "unsure_paths", "failed_in_batch", "ready_in_batch", "status_of", "blocked",
+    "unsure_paths", "failed_in_batch", "ready_in_batch", "staged_rows_in_batch", "reconcile_staged",
+    "status_of", "blocked",
     "rows", "sent_on", "published_on", "sent_row", "problems_on", "summary",
     "open_batches", "find_for_cover", "search_title", "status_by_id", "movable_ids_for_keys",
 })

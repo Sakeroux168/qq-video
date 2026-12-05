@@ -42,8 +42,10 @@ def _wait(p: dict) -> bool:
 
 
 def _wait_label(flag: str) -> str:
-    """把平台状态文案统一成大白话（加工中 / 审核中 / 原状态）。"""
+    """把平台状态文案统一成大白话（加工中 / 审核中 / 定时发布 / 原状态）。"""
     s = str(flag or "").strip()
+    if s in ("4", "定时发布", "定时"):
+        return "定时发布"
     if s in ("10", "处理中", "加工中"):
         return "加工中"
     if "审核" in s:
@@ -253,6 +255,8 @@ def _web_flag(a: dict, cl) -> str:
         return "审核不通过"
     if fail:
         return "发布失败"
+    if st == "4":
+        return "定时发布"
     if st == "10":
         return "加工中"
     if st in ("2", "7"):
@@ -360,6 +364,8 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
             _fetch_cat("processing", "加工中", pend_cap, required=False)
             if not (stopped and stopped()):
                 _fetch_cat("auditing", "审核中", pend_cap, required=False)
+            if not (stopped and stopped()):
+                _fetch_cat("schedule", "定时发布", pend_cap, required=False)
         return out
     except Exception:
         return None
@@ -804,6 +810,8 @@ def check_videos(cl, items: list[dict], today: str, stopped=None, nick: str = ""
             r["fix"] = "unsend"
         elif not sent and r["kind"] in ("on", "wait"):
             r["fix"] = "mark"
+        elif it.get("staged") and r["kind"] in ("bad", "none"):
+            r["fix"] = "unstage"
         out.append(r)
     return out
 
