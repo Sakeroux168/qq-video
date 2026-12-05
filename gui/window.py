@@ -470,6 +470,7 @@ class MainWindow(QMainWindow):
         if not self._has_custom_rec:
             QTimer.singleShot(350, self._lan_after_start)
             QTimer.singleShot(500, self._shared_sync_startup)
+            QTimer.singleShot(2500, self._housekeep_startup)
 
     # ---------------- 界面 ----------------
     def _build(self):
@@ -1032,6 +1033,16 @@ class MainWindow(QMainWindow):
                 self.st.save()
             except Exception:
                 pass
+
+    def _housekeep_startup(self):
+        import threading
+        from qe import housekeep
+        def _bg():
+            try:
+                housekeep.auto_prune()
+            except Exception:
+                pass
+        threading.Thread(target=_bg, daemon=True, name="qe-housekeep").start()
 
     def _shared_sync_startup(self):
         from qe import sharedsync
@@ -2195,7 +2206,12 @@ class MainWindow(QMainWindow):
         if not key.key and self.DUP_ASKER is None:
             QMessageBox.warning(self, "处理重名", "要 AI 改标题,先在「设置」里填阿里百炼 Key(或者「自己的模型」)。")
             return
-        used = {(r["account"], F.norm_name(r["title"]) or r["title"]) for r in self.rec.rows() if r["status"] == "已发"}
+        if hasattr(self.rec, "sent_titles_by_account"):
+            accs_v = {v.account for v in self.videos if v.account}
+            by_a = self.rec.sent_titles_by_account(accs_v or None)
+            used = {(a, t) for a, ts in by_a.items() for t in ts}
+        else:
+            used = {(r["account"], F.norm_name(r["title"]) or r["title"]) for r in self.rec.rows() if r["status"] == "已发"}
         used |= {F.dup_key(v) for v in self.videos}
         got = []
         from PySide6.QtWidgets import QApplication
@@ -3331,12 +3347,12 @@ class MainWindow(QMainWindow):
             except ValueError:
                 return (99, 99)
         try:
-            all_rows = self.rec.rows()
+            raw_dates = self.rec.distinct_dates() if hasattr(self.rec, "distinct_dates") else list({r["date"] for r in self.rec.rows() if r.get("date")})
         except LanError as e:
             self.rec_empty.setText(f"⚠ {e}")
             self.rec_empty.setVisible(True)
             return
-        dates = sorted({r["date"] for r in all_rows}, key=_dk, reverse=True)    # 和另外两页一样:最新的在上面
+        dates = sorted(set(raw_dates), key=_dk, reverse=True)    # 和另外两页一样:最新的在上面
         self.c_rec_date.blockSignals(True)
         self.c_rec_date.clear()
         self.c_rec_date.addItem("全部", "")
@@ -3906,6 +3922,48 @@ class MainWindow(QMainWindow):
         _sync_scope_vis()
         outer.addWidget(g_sync)
 
+        from qe import housekeep as _HK
+        g_cache = QGroupBox("本地缓存瘦身（不动发布记录、账号钥匙和水印库）")
+        f_cache = QFormLayout(g_cache)
+        lab_cache = QLabel("")
+        lab_cache.setWordWrap(True)
+        lab_cache.setObjectName("muted")
+        k_clean_browser = QCheckBox("同时清理「浏览器登录」旧缓存（如果最近用内置浏览器取钥匙，不建议勾）")
+        k_clean_browser.setChecked(False)
+        h_cact = QHBoxLayout()
+        h_cact.setContentsMargins(0, 0, 0, 0)
+        b_clean_cache = QPushButton("一键清理过期缓存")
+        h_cact.addWidget(b_clean_cache)
+        h_cact.addStretch(1)
+
+        def _upd_cache_lab():
+            cs = _HK.cache_stats()
+            lab_cache.setText(
+                f"临时截图/封面：{_HK.fmt_size(cs['temp_bytes'])}（{cs['temp_files']} 个文件） · "
+                f"旧库备份：{_HK.fmt_size(cs['backup_bytes'])} · "
+                f"浏览器缓存：{_HK.fmt_size(cs['browser_bytes'])} · "
+                f"检查 JSON：{_HK.fmt_size(cs['json_bytes'])}\n"
+                "每次启动也会自动清理 7 天前的临时图和 60 天前的旧检查缓存。"
+            )
+
+        def _do_clean_cache():
+            inc_b = k_clean_browser.isChecked()
+            res = _HK.clean_caches(clean_temp_images=True, keep_recent_days=1,
+                                   clean_old_backups=True, clean_browser_cache=inc_b, prune_json=True)
+            _upd_cache_lab()
+            QMessageBox.information(
+                d, "清理缓存",
+                f"已释放 {_HK.fmt_size(res['freed_bytes'])}（删掉 {res['removed_files']} 个过期缓存文件，"
+                f"精简 {res['removed_entries']} 条陈旧检查记录）。"
+            )
+
+        b_clean_cache.clicked.connect(_do_clean_cache)
+        _upd_cache_lab()
+        f_cache.addRow("当前占用", lab_cache)
+        f_cache.addRow("", k_clean_browser)
+        f_cache.addRow("", h_cact)
+        outer.addWidget(g_cache)
+
         g5 = QGroupBox("多台电脑互通(局域网)")
         f5 = QFormLayout(g5)
         c_lan_role = QComboBox()
@@ -4011,7 +4069,7 @@ class MainWindow(QMainWindow):
         _sync_lan_vis()
         outer.addWidget(g5)
 
-        labs = [fl.itemAt(r, QFormLayout.ItemRole.LabelRole).widget() for fl in (f, f2, f4, f3, fs, f5, fh, fc) for r in range(fl.rowCount())
+        labs = [fl.itemAt(r, QFormLayout.ItemRole.LabelRole).widget() for fl in (f, f2, f4, f3, fs, f_cache, f5, fh, fc) for r in range(fl.rowCount())
                 if fl.itemAt(r, QFormLayout.ItemRole.LabelRole) and fl.itemAt(r, QFormLayout.ItemRole.LabelRole).widget()]
         lw = max((x.sizeHint().width() for x in labs), default=0)
         for x in labs:                                   # 四组的左边标签一样宽:输入框左边对齐(设计师试用)

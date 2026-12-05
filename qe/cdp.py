@@ -180,8 +180,9 @@ class Page:
             self.cmd("Input.dispatchKeyEvent", {"type": t, "key": key, "code": key, "windowsVirtualKeyCode": code})
 
     def shot(self, path: str) -> str:
+        params = {"format": "jpeg", "quality": 75} if str(path).lower().endswith((".jpg", ".jpeg")) else {"format": "png"}
         try:
-            r = self.cmd("Page.captureScreenshot", {"format": "png"}, timeout=15)
+            r = self.cmd("Page.captureScreenshot", params, timeout=15)
         except CdpError:
             return ""
         if r.get("data"):

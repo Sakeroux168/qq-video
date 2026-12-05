@@ -47,6 +47,8 @@ class Records:
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_moved ON posts(moved_pkey)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_pkey ON posts(pkey)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_syncrev ON posts(sync_rev)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_status_pub ON posts(status, published_at)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_acc_status ON posts(account, status)")
             self._rev = int(self.conn.execute("SELECT COALESCE(MAX(sync_rev), 0) FROM posts").fetchone()[0] or 0)
             self.conn.commit()
             self._fill()
@@ -118,6 +120,62 @@ class Records:
         with _LOCK:
             r = self.conn.execute("SELECT * FROM posts WHERE id=?", (int(rid),)).fetchone()
             return dict(r) if r else None
+
+    def row_by_id(self, rid: int) -> dict | None:
+        return self._row_by_id(rid)
+
+    def distinct_dates(self) -> list[str]:
+        """返回记录库里所有有记录的日期（轻量 DISTINCT 查询，避免全表扫 3 万行）。"""
+        with _LOCK:
+            return [
+                str(r[0]) for r in self.conn.execute(
+                    "SELECT DISTINCT date FROM posts WHERE status IN ('已发','摆好','结果不明','发布中','没发成') AND COALESCE(date,'') != ''"
+                )
+            ]
+
+    def sent_rows_on(self, day: str) -> list[dict]:
+        """按发布日期前缀查某天的已发记录（走 status+published_at 复合索引）。"""
+        with _LOCK:
+            return [
+                dict(r) for r in self.conn.execute(
+                    "SELECT * FROM posts WHERE status='已发' AND published_at LIKE ? ORDER BY id",
+                    (f"{day}%",),
+                )
+            ]
+
+    def sent_titles_by_account(self, accounts: list[str] | set[str] | None = None) -> dict[str, set[str]]:
+        """只查指定账号（或全部账号）历史已发的规范化标题集合，极省内存。"""
+        from .folders import norm_name
+        accs = [str(a).strip() for a in (accounts or []) if str(a or "").strip()]
+        out: dict[str, set[str]] = {}
+        with _LOCK:
+            if accs:
+                ph = ",".join("?" * len(accs))
+                cur = self.conn.execute(
+                    f"SELECT account, title FROM posts WHERE status='已发' AND account IN ({ph})",
+                    accs,
+                )
+            else:
+                cur = self.conn.execute("SELECT account, title FROM posts WHERE status='已发'")
+            for acc, title in cur:
+                nt = norm_name(title or "")
+                if nt:
+                    out.setdefault(str(acc or ""), set()).add(nt)
+        return out
+
+    def sent_title_meta(self, accounts: list[str] | set[str] | None = None) -> list[tuple[str, str, str, str]]:
+        """轻量查询已发视频的 (account, title, date, path)，供查重提示用。"""
+        accs = [str(a).strip() for a in (accounts or []) if str(a or "").strip()]
+        with _LOCK:
+            if accs:
+                ph = ",".join("?" * len(accs))
+                cur = self.conn.execute(
+                    f"SELECT account, title, date, path FROM posts WHERE status='已发' AND account IN ({ph})",
+                    accs,
+                )
+            else:
+                cur = self.conn.execute("SELECT account, title, date, path FROM posts WHERE status='已发'")
+            return [(str(a or ""), str(t or ""), str(d or ""), str(p or "")) for a, t, d, p in cur]
 
     def mark_batch_published(self, batch: str, at: str = "") -> int:
         """at = 罐头里定时发布定的时间(北京时间「YYYY-MM-DD HH:MM」):发布时间记成那个点(每日汇总算到那天),备注写上定时。"""
@@ -761,6 +819,61 @@ class RemoteRecords:
 
     def mirror_sent_on(self, day: str) -> dict[str, int]:
         return self._mirror.sent_on(day)
+
+    def distinct_dates(self) -> list[str]:
+        if self.mirror_ready():
+            return self._mirror.distinct_dates()
+        return list({str(r.get("date") or "") for r in self.rows() if r.get("date")})
+
+    def sent_rows_on(self, day: str) -> list[dict]:
+        if self.mirror_ready():
+            return self._mirror.sent_rows_on(day)
+        return [r for r in self.rows() if r.get("status") == "已发" and str(r.get("published_at") or "").startswith(day)]
+
+    def sent_titles_by_account(self, accounts=None) -> dict[str, set[str]]:
+        if self.mirror_ready():
+            return self._mirror.sent_titles_by_account(accounts)
+        from .folders import norm_name
+        want = {str(a).strip() for a in (accounts or []) if str(a or "").strip()}
+        out: dict[str, set[str]] = {}
+        for r in self.rows():
+            if r.get("status") != "已发":
+                continue
+            acc = str(r.get("account") or "")
+            if want and acc not in want:
+                continue
+            nt = norm_name(r.get("title") or "")
+            if nt:
+                out.setdefault(acc, set()).add(nt)
+        return out
+
+    def sent_title_meta(self, accounts=None) -> list[tuple[str, str, str, str]]:
+        if self.mirror_ready():
+            return self._mirror.sent_title_meta(accounts)
+        want = {str(a).strip() for a in (accounts or []) if str(a or "").strip()}
+        out = []
+        for r in self.rows():
+            if r.get("status") != "已发":
+                continue
+            acc = str(r.get("account") or "")
+            if want and acc not in want:
+                continue
+            out.append((acc, str(r.get("title") or ""), str(r.get("date") or ""), str(r.get("path") or "")))
+        return out
+
+    def row_by_id(self, rid: int) -> dict | None:
+        if self.mirror_ready():
+            return self._mirror.row_by_id(rid)
+        for r in self.rows():
+            if int(r.get("id") or 0) == int(rid):
+                return r
+        return None
+
+    def set_shared_hook(self, fn) -> None:
+        return None
+
+    def apply_shared_events(self, events: list[dict]) -> dict:
+        return {"merged": 0, "unsent": 0, "moved": 0}
 
     def close(self) -> None:
         self._mirror.close()

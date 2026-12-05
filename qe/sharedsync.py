@@ -631,10 +631,13 @@ def backfill_recent_to_ledger(st, rec, days: int = 3, mid: str | None = None) ->
         d_iso = (today - timedelta(days=off)).isoformat()
         bf_key = (sd_key, rec_key, d_iso)
         try:
-            rows = [
-                r for r in rec.rows()
-                if r.get("status") == "已发" and str(r.get("published_at") or "").startswith(d_iso)
-            ]
+            if hasattr(rec, "sent_rows_on"):
+                rows = rec.sent_rows_on(d_iso)
+            else:
+                rows = [
+                    r for r in rec.rows()
+                    if r.get("status") == "已发" and str(r.get("published_at") or "").startswith(d_iso)
+                ]
         except Exception:
             continue
         if not rows:

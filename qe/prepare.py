@@ -138,7 +138,7 @@ class Runner:
     def shot(self, name: str):
         if self.shot_dir and self.page:
             os.makedirs(self.shot_dir, exist_ok=True)
-            self.page.shot(os.path.join(self.shot_dir, f"{bj_now().strftime('%H%M%S')}_{name}.png"))
+            self.page.shot(os.path.join(self.shot_dir, f"{bj_now().strftime('%H%M%S')}_{name}.jpg"))
 
     # ---------------- 找号、进发布页 ----------------
     def _home(self) -> Page:

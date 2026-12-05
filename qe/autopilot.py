@@ -45,6 +45,23 @@ class _Taken(Exception):
     pass
 
 
+def _adaptive_vert_workers(deps: dict | None = None) -> int:
+    """按本机当前剩余可用内存自动决定转竖屏并行路数，防止 16GB 电脑开罐头时转码顶满卡死：
+    可用 < 3.0 GB -> 1 路；< 5.5 GB -> 2 路；充裕 -> 3 路。"""
+    if deps and "vert_workers" in deps:
+        return max(1, int(deps["vert_workers"]))
+    try:
+        import psutil
+        avail_gb = psutil.virtual_memory().available / (1024 ** 3)
+        if avail_gb < 3.0:
+            return 1
+        if avail_gb < 5.5:
+            return 2
+    except Exception:
+        pass
+    return 3
+
+
 _ACC_LOCK = threading.Lock()
 _ACC_LISTENERS: list[Callable[[dict], None]] = []
 _TASK_LOCK = threading.Lock()
@@ -1236,6 +1253,11 @@ def run(
                 grp.release_all()
             except Exception:
                 pass
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
 
 
 def _run_impl(
@@ -1397,13 +1419,16 @@ def _run_impl(
             "summary": prep["reason_cannot_start"] or "目前盘里暂无已落稳可发的视频。",
         }
 
-    # 预先统计每个号历史上发过的规范标题（防同号重名）
-    sent_title_keys: dict[str, set[str]] = {}
-    for r in rec.rows():
-        if r.get("status") == "已发":
-            nt = folders.norm_name(r.get("title") or "")
-            if nt:
-                sent_title_keys.setdefault(str(r.get("account") or ""), set()).add(nt)
+    # 预先统计本轮涉及账号历史上发过的规范标题（只查涉及账号的标题列，避免全表扫 3 万行占内存）
+    if hasattr(rec, "sent_titles_by_account"):
+        sent_title_keys = rec.sent_titles_by_account(ready_nicks)
+    else:
+        sent_title_keys = {}
+        for r in rec.rows():
+            if r.get("status") == "已发":
+                nt = folders.norm_name(r.get("title") or "")
+                if nt:
+                    sent_title_keys.setdefault(str(r.get("account") or ""), set()).add(nt)
 
     # ②/⑥ 发前检查（严格按设置开关 + 纯程序关键词串游戏分级拦截）
     ff = deps.get("ffmpeg_path") or vertical.ffmpeg_path()
@@ -1529,12 +1554,13 @@ def _run_impl(
     vert_targets = [v for v in trimmed_vs if id(v) in needs_vert_ids]
     if vert_targets and not (stopped and stopped()):
         to_vert_fn = deps.get("to_vertical_fn", vertical.to_vertical)
+        vw = _adaptive_vert_workers(deps)
         v_lock = threading.Lock()
         v_done = [0]
         v_failed: set[int] = set()
         _emit_task({"op": "phase", "stage_idx": 3, "label": "自动转竖屏", "done": 0, "total": len(vert_targets), "unit": "条"}, deps)
         if on_progress:
-            on_progress(f"③/⑥ 正在把 {len(vert_targets)} 条横屏/偏方视频转成竖屏（最多同时 3 条）…")
+            on_progress(f"③/⑥ 正在把 {len(vert_targets)} 条横屏/偏方视频转成竖屏（当前内存自适应并发 {vw} 条）…")
 
         def _conv_one(v: apisrc.ApiVideo):
             if stopped and stopped():
@@ -1582,7 +1608,7 @@ def _run_impl(
                     v_failed.add(id(v))
                     skipped_items.append({"account": v.account, "title": v.title, "reasons": [f"转竖屏失败:{str(e)[:40]}"], "path": v.path})
 
-        with ThreadPoolExecutor(3) as ex:
+        with ThreadPoolExecutor(vw) as ex:
             list(ex.map(_conv_one, vert_targets))
         converted_count = v_done[0]
         if v_failed:
@@ -2045,16 +2071,19 @@ def rename_and_publish(
             "summary": "AI 改名需要先在「设置」里填好阿里百炼 Key。",
         }
 
-    # 为涉及的每个账号收集所有不能撞名的标题集合（历史已发 + 当前目录所有视频名）
-    taken_by_acc: dict[str, set[str]] = {}
+    # 为涉及的每个账号收集所有不能撞名的标题集合（走索引只查涉及账号标题，避免全表扫 3 万行）
     accs_needed = {str(it.get("account") or "").strip() for it in (items or []) if str(it.get("account") or "").strip()}
-    for r_row in rec.rows():
-        if r_row.get("status") == "已发":
-            rk_acc = str(r_row.get("account") or "").strip()
-            if rk_acc in accs_needed:
-                nt_r = folders.norm_name(r_row.get("title") or "")
-                if nt_r:
-                    taken_by_acc.setdefault(rk_acc, set()).add(nt_r)
+    if hasattr(rec, "sent_titles_by_account"):
+        taken_by_acc = rec.sent_titles_by_account(accs_needed)
+    else:
+        taken_by_acc = {}
+        for r_row in rec.rows():
+            if r_row.get("status") == "已发":
+                rk_acc = str(r_row.get("account") or "").strip()
+                if rk_acc in accs_needed:
+                    nt_r = folders.norm_name(r_row.get("title") or "")
+                    if nt_r:
+                        taken_by_acc.setdefault(rk_acc, set()).add(nt_r)
     for it in items or []:
         nk = str(it.get("account") or "").strip()
         p_it = str(it.get("path") or "").strip()

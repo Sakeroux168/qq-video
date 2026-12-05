@@ -160,10 +160,10 @@ def deborder(path: str) -> tuple[str, str]:
         return path, "too_wide"
     try:
         st = os.stat(path)
-        out = cache_file("去黑边的封面", path, f"_{int(st.st_mtime)}_{st.st_size}.png")
+        out = cache_file("去黑边的封面", path, f"_{int(st.st_mtime)}_{st.st_size}.jpg")
         if not out.exists():
             x0, y0, x1, y1 = box
-            ok, buf = cv2.imencode(".png", img[y0:y1, x0:x1])
+            ok, buf = cv2.imencode(".jpg", img[y0:y1, x0:x1], [int(cv2.IMWRITE_JPEG_QUALITY), 92])
             if not ok:
                 return path, ""
             buf.tofile(str(out))

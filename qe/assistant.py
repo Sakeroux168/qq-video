@@ -671,9 +671,14 @@ class AssistantAgent:
         if rid is not None:
             try:
                 rid_int = int(rid)
-                for r in self.rec.rows():
-                    if int(r["id"]) == rid_int:
-                        return r
+                if hasattr(self.rec, "row_by_id"):
+                    hit = self.rec.row_by_id(rid_int)
+                    if hit is not None:
+                        return hit
+                else:
+                    for r in self.rec.rows():
+                        if int(r["id"]) == rid_int:
+                            return r
             except (TypeError, ValueError):
                 pass
         acc = str(spec.get("account") or "").strip()

@@ -9987,6 +9987,90 @@ def test_sharedsync_multi_pc(tmp: Path):
     rec_b.close()
 
 
+def test_housekeep_and_perf_opts(tmp: Path):
+    print("\n[存储瘦身(过期截图清理+JSON淘汰+封面JPG) + SQLite索引按需查询 + 内存自适应转竖屏并发]")
+    import json
+    from unittest import mock
+    from qe import autopilot as AP, folders as F, housekeep as HK
+    from qe.records import Records
+
+    dd = tmp / "hk_data"
+    dd.mkdir()
+    now = 1_800_000_000.0
+    # 1) 造 1 个 10 天前旧截图 + 1 个今天新截图 + 核心保护文件
+    old_shot_dir = dd / "截图" / "2026-10-15"
+    new_shot_dir = dd / "截图" / "2026-12-05"
+    old_shot_dir.mkdir(parents=True)
+    new_shot_dir.mkdir(parents=True)
+    f_old = old_shot_dir / "old.png"
+    f_new = new_shot_dir / "new.jpg"
+    f_old.write_bytes(b"a" * 4096)
+    f_new.write_bytes(b"b" * 1024)
+    os.utime(f_old, (now - 10 * 86400, now - 10 * 86400))
+    os.utime(f_new, (now - 3600, now - 3600))
+    (dd / "发布记录.sqlite").write_bytes(b"core")
+    (dd / "发布记录.sqlite.备份_1026").write_bytes(b"x" * 2048)
+    (dd / "水印库").mkdir()
+    (dd / "水印库" / "logo.png").write_bytes(b"logo")
+    (dd / "浏览器登录").mkdir()
+    (dd / "浏览器登录" / "cache.bin").write_bytes(b"c" * 3072)
+
+    # 造 1 份带时间戳的检查 JSON（1 条 90 天前过期 + 1 条 5 天前新鲜）和 1 份超长 视频尺寸.json（2600 条）
+    (dd / "音频检查.json").write_text(json.dumps({
+        "old_k": {"at": now - 90 * 86400, "hits": []},
+        "new_k": {"at": now - 5 * 86400, "hits": []},
+    }), "utf-8")
+    (dd / "视频尺寸.json").write_text(json.dumps({f"k{i}": [1080, 1920] for i in range(2600)}), "utf-8")
+
+    r_auto = HK.auto_prune(base=dd, temp_days=7, cache_days=60, now=now)
+    check(r_auto["removed_files"] == 1 and not f_old.exists() and not old_shot_dir.exists() and f_new.exists()
+          and (dd / "发布记录.sqlite").is_file() and (dd / "水印库" / "logo.png").is_file()
+          and (dd / "浏览器登录" / "cache.bin").is_file(),
+          f"启动自动清理:删 10 天前旧截图并删空夹，保留近期图、核心库、水印库和浏览器登录 -> {r_auto}")
+    aud = json.loads((dd / "音频检查.json").read_text("utf-8"))
+    dims = json.loads((dd / "视频尺寸.json").read_text("utf-8"))
+    check(set(aud) == {"new_k"} and len(dims) == 2500 and "k2599" in dims and "k0" not in dims,
+          f"JSON 缓存自动淘汰 60 天前旧条并截断超长尺寸表 -> aud={list(aud)} dims_n={len(dims)}")
+
+    # 2) 一键清理（含旧备份与可选浏览器缓存）
+    cs = HK.cache_stats(base=dd)
+    check(cs["backup_files"] == 1 and cs["browser_bytes"] == 3072, f"缓存统计准确 -> {cs}")
+    r_clean = HK.clean_caches(base=dd, clean_temp_images=True, keep_recent_days=0,
+                              clean_old_backups=True, clean_browser_cache=True, prune_json=True)
+    check(not (dd / "发布记录.sqlite.备份_1026").exists() and not (dd / "浏览器登录").exists()
+          and (dd / "发布记录.sqlite").is_file() and r_clean["freed_bytes"] >= 5120,
+          f"一键清理删旧备份+浏览器缓存且绝不碰核心库 -> {r_clean}")
+
+    # 3) Records 轻量按需索引查询
+    rec = Records(tmp / "r_perf.sqlite")
+    v1 = F.Video(path=str(tmp / "p1.mp4"), title="测试片一", account="CSGO战神君", employee="", date="12.5")
+    v2 = F.Video(path=str(tmp / "p2.mp4"), title="测试片二", account="国漫趣谈", employee="", date="12.4")
+    id1 = rec.api_begin(v1)
+    rec.api_finish(id1, "已发", "article_id=A1")
+    rec.conn.execute("UPDATE posts SET published_at='2026-12-05 10:00:00' WHERE id=?", (id1,))
+    id2 = rec.api_begin(v2)
+    rec.api_finish(id2, "已发", "article_id=A2")
+    rec.conn.execute("UPDATE posts SET published_at='2026-12-04 10:00:00' WHERE id=?", (id2,))
+    rec.conn.commit()
+    check(set(rec.distinct_dates()) == {"12.4", "12.5"}, f"distinct_dates 精准 -> {rec.distinct_dates()}")
+    check([r["id"] for r in rec.sent_rows_on("2026-12-05")] == [id1], "sent_rows_on 走索引精准查单天")
+    tmap = rec.sent_titles_by_account(["CSGO战神君"])
+    check(list(tmap.keys()) == ["CSGO战神君"] and len(tmap["CSGO战神君"]) == 1, f"sent_titles_by_account 仅查指定号 -> {tmap}")
+    check(rec.row_by_id(id2)["title"] == "测试片二", "row_by_id 单行精准查找")
+    rec.close()
+
+    # 4) 转竖屏并发内存自适应
+    import psutil
+    from types import SimpleNamespace
+    with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=2 * 1024**3)):
+        w_low = AP._adaptive_vert_workers()
+    with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=4 * 1024**3)):
+        w_mid = AP._adaptive_vert_workers()
+    with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=8 * 1024**3)):
+        w_hi = AP._adaptive_vert_workers()
+    check((w_low, w_mid, w_hi) == (1, 2, 3), f"内存自适应转竖屏并发 1/2/3 -> {(w_low, w_mid, w_hi)}")
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -10104,6 +10188,7 @@ if __name__ == "__main__":
     test_keyword_game_guard_and_batch_card(tmp)
     test_heartbeat_cockpit_and_physical_metrics(tmp)
     test_sharedsync_multi_pc(tmp)
+    test_housekeep_and_perf_opts(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

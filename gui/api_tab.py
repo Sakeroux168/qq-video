@@ -1157,12 +1157,17 @@ class ApiTab(QWidget):
         return account, (norm_name(body) or norm_name(title) or title)
 
     def _load_sent_keys(self):
-        """记录里每个号发过的标题(已发的)。员工把发过的复制一份 / 重新下一个同名的放进新文件夹,按路径认不出,按这个认。"""
+        """记录里每个号发过的标题(已发的)。走轻量 SQL 列查询，避免全表扫 3 万行占内存。"""
         keys: dict = {}
         try:
-            for r in self.rec.rows():
-                if r["status"] == "已发":
-                    keys.setdefault(self._dkey(r["account"], r["title"]), {"date": r["date"], "path": r["path"]})
+            if hasattr(self.rec, "sent_title_meta"):
+                accs = [a.get("nick") for a in (getattr(self, "accounts", None) or []) if a.get("nick")]
+                for acc, title, date_s, path_s in self.rec.sent_title_meta(accs or None):
+                    keys.setdefault(self._dkey(acc, title), {"date": date_s, "path": path_s})
+            else:
+                for r in self.rec.rows():
+                    if r["status"] == "已发":
+                        keys.setdefault(self._dkey(r["account"], r["title"]), {"date": r["date"], "path": r["path"]})
         except Exception:
             pass
         self._sent_keys = keys
