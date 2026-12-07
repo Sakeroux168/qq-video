@@ -350,27 +350,30 @@ class Runner:
     # ---------------- 2+3. 封面 ----------------
     def _set_cover_fast(self, v) -> bool:
         """路子 B（极速直传）：本地按和预览完全一致的算法裁好 4 张 JPEG → 4 路并发上传企鹅号图库 →
-        调封面组件的 React onChange 一次性填入 4 比例并严格双验（FormRef.submitValue + 页面缩略图）。
-        任一环节不匹配立即返回 False，自动退回页面裁剪弹框，绝不留脏状态。"""
+        通过企鹅号前端官方 Redux/Dva action `creationVideo/updateVideo` 一次性写入 4 比例并严格双验
+        （videoInfoList + FormRef.submitValue + 页面 4 张缩略图渲染）。任一环节不匹配立即退回页面裁剪。"""
         import base64
         import json
         from . import omcover
-        has_fiber = self.ev("""(() => {
+        has_store = self.ev("""(() => {
             const p = window.__qe.panel();
             const cw = p && (p.querySelector('[class*=coverWrapper]') || p.querySelector('[class*=coverRight]'));
             if (!cw) return false;
             const fk = Object.keys(cw).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
             if (!fk) return false;
-            let cur = cw[fk], hasOn = false, hasRef = false;
-            for (let i = 0; i < 15 && cur; i++) {
+            let cur = cw[fk], store = null;
+            for (let i = 0; i < 60 && cur; i++) {
                 const pr = cur.memoizedProps;
-                if (pr && typeof pr.onChange === 'function' && 'value' in pr) hasOn = true;
-                if (pr && pr.FormRef && pr.FormRef.current && 'submitValue' in pr.FormRef.current) hasRef = true;
+                if (pr && pr.value && pr.value.store && typeof pr.value.store.dispatch === 'function') { store = pr.value.store; break; }
+                if (pr && pr.store && typeof pr.store.dispatch === 'function') { store = pr.store; break; }
                 cur = cur.return;
             }
-            return hasOn && hasRef;
+            if (!store) return false;
+            const st = store.getState();
+            const vl = st && st.creationVideo && st.creationVideo.videoInfoList;
+            return Array.isArray(vl) && vl.length > 0;
         })()""")
-        if not has_fiber:
+        if not has_store:
             return False
         try:
             four = C.render_four_covers(v, log=self.log)
@@ -390,8 +393,9 @@ class Runner:
             if (r.status !== 200) throw new Error(key + ' HTTP ' + r.status);
             const j = JSON.parse(txt);
             if (String(j.code) !== '0') throw new Error(key + ' code ' + j.code);
-            const u = (j.data && j.data.url && j.data.url.url) || '';
+            let u = (j.data && j.data.url && j.data.url.url) || '';
             if (!u || !u.startsWith('http')) throw new Error(key + ' no url');
+            if (!u.endsWith('/0')) u = u + '/0';
             return [key, u];
           };
           try {
@@ -401,15 +405,35 @@ class Runner:
             const cw = p && (p.querySelector('[class*=coverWrapper]') || p.querySelector('[class*=coverRight]'));
             const fk = cw && Object.keys(cw).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
             if (!fk) return {ok: false, err: 'no fiber'};
-            let cur = cw[fk], fn = null;
-            for (let i = 0; i < 15 && cur; i++) {
+            let cur = cw[fk], store = null, formId = '', vidProp = '';
+            for (let i = 0; i < 60 && cur; i++) {
               const pr = cur.memoizedProps;
-              if (pr && typeof pr.onChange === 'function' && 'value' in pr) { fn = pr.onChange; break; }
+              if (!formId && pr && pr.formId) formId = String(pr.formId);
+              if (!vidProp && pr && pr.vid) vidProp = String(pr.vid);
+              if (pr && pr.value && pr.value.store && typeof pr.value.store.dispatch === 'function') { store = pr.value.store; break; }
+              if (pr && pr.store && typeof pr.store.dispatch === 'function') { store = pr.store; break; }
               cur = cur.return;
             }
-            if (!fn) return {ok: false, err: 'no onChange'};
-            fn(poster);
-            return {ok: true, poster};
+            if (!store) return {ok: false, err: 'no store'};
+            const cv = (store.getState() || {}).creationVideo || {};
+            const vl = cv.videoInfoList || [];
+            const item = vl.find(x => (formId && x.uid === formId) || (vidProp && x.vid === vidProp)) || vl[cv.currentIndex || 0];
+            if (!item) return {ok: false, err: 'no video item'};
+            const isHoriz = (Number(item.width) && Number(item.height)) ? Number(item.width) >= Number(item.height) : false;
+            const act = {
+              vid: item.vid || vidProp || undefined,
+              uid: item.uid || formId || undefined,
+              frontFieldUpdateFrom: 'coverEditor',
+              imgurl: poster.imgurl,
+              imgVThreeToFour: poster.imgVThreeToFour,
+              img235: poster.img235,
+              imgSquare: poster.imgSquare,
+              imgurlsrc: 'capture',
+              img_direct: isHoriz ? 0 : 1,
+              diagnoseCover: poster.imgurl,
+            };
+            store.dispatch({type: 'creationVideo/updateVideo', payload: act});
+            return {ok: true, poster, uid: act.uid || '', vid: act.vid || ''};
           } catch (e) {
             return {ok: false, err: String(e)};
           }
@@ -423,14 +447,14 @@ class Runner:
             self.log(f"  (极速直传未生效:{(res or {}).get('err', '')},改走页面裁剪)")
             return False
         poster = res["poster"]
-        self.sleep(0.3)
+        self.sleep(0.35)
         verified = self.ev("""((want) => {
             const p = window.__qe.panel();
             const cw = p && (p.querySelector('[class*=coverWrapper]') || p.querySelector('[class*=coverRight]'));
             if (!cw) return false;
             const fk = Object.keys(cw).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
             let cur = fk ? cw[fk] : null, sv = null;
-            for (let i = 0; i < 15 && cur; i++) {
+            for (let i = 0; i < 20 && cur; i++) {
                 if (cur.memoizedProps && cur.memoizedProps.FormRef && cur.memoizedProps.FormRef.current) {
                     sv = cur.memoizedProps.FormRef.current.submitValue; break;
                 }
@@ -441,8 +465,8 @@ class Runner:
                 if (sv.poster[k] !== u) return false;
             }
             const urls = new Set(Object.values(want));
-            const shown = [...p.querySelectorAll('img')].filter(i => window.__qe.vis(i) && urls.has(i.src)).length;
-            return shown >= 3;
+            const shown = [...p.querySelectorAll('[class*=coverRight] img')].filter(i => window.__qe.vis(i) && urls.has(i.src)).length;
+            return shown >= 4;
         })(%s)""" % json.dumps(poster))
         if not verified:
             self.log("  (极速直传校验未通过,自动退回页面裁剪)")
@@ -469,8 +493,8 @@ class Runner:
             const p = window.__qe.panel();
             const b = [...p.querySelectorAll('button[class*=commonThumb]')].find(e => window.__qe.vis(e));
             if (b) { b.scrollIntoView({block:'center'}); b.click(); return 'ok'; }
-            const rpl = [...p.querySelectorAll('[class*=coverRight] button, [class*=coverWrapper] button')].find(
-                e => window.__qe.vis(e) && /更换|替换|修改|重新/.test((e.innerText||'').trim())
+            const rpl = [...p.querySelectorAll('.omui-thumb__action span, [class*=coverRight] button, [class*=coverWrapper] button')].find(
+                e => /更换|替换|修改|重新/.test((e.innerText||'').trim())
             );
             if (rpl) { rpl.scrollIntoView({block:'center'}); rpl.click(); return 'ok'; }
             return 'no';
