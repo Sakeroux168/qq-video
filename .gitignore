@@ -9,3 +9,4 @@ data/
 *.db-wal
 resdet/
 数据/
+ffmpeg.exe

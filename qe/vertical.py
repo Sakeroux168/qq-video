@@ -11,6 +11,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -19,12 +21,15 @@ ORIG_DIR = "横屏原片"
 FILTER = ("[0:v]scale=1080:-2:flags=bicubic,"
           "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
 _NOWIN = 0x08000000 if os.name == "nt" else 0
+_GPU_MODE_CACHE: dict[str, str] = {}
+_GPU_CACHE_LOCK = threading.Lock()
 
 
 def ffmpeg_path() -> str:
     from .config import app_dir
     for p in (os.environ.get("QE_FFMPEG", ""),
               str(app_dir() / "ffmpeg.exe"),
+              str(app_dir() / "_internal" / "ffmpeg.exe"),
               str(app_dir().parent / "百家号发布软件" / "百家号发布助手2" / "ffmpeg.exe"),
               r"E:\软件\百家号发布软件\百家号发布软件\百家号发布助手2\ffmpeg.exe"):
         if p and os.path.isfile(p):
@@ -33,7 +38,7 @@ def ffmpeg_path() -> str:
 
 
 def probe(path: str, ffmpeg: str = "") -> dict:
-    """{"w", "h", "rot", "dur"};读不出来 w=h=0。转过 90 度的(手机竖着拍、存成横的)按转过以后算。"""
+    """{"w", "h", "rot", "dur", "has_audio", "fps", "kbps"};读不出来 w=h=0。转过 90 度的(手机竖着拍、存成横的)按转过以后算。"""
     ff = ffmpeg or ffmpeg_path()
     try:
         p = subprocess.run([ff, "-hide_banner", "-i", path], capture_output=True, timeout=30, creationflags=_NOWIN)
@@ -42,19 +47,105 @@ def probe(path: str, ffmpeg: str = "") -> dict:
         txt = ""
     w = h = rot = 0
     dur = 0.0
+    fps = 0.0
+    kbps = 0
     m = re.search(r"Stream #\S+.*?Video:.*?(\d{2,5})x(\d{2,5})", txt)
     if m:
         w, h = int(m.group(1)), int(m.group(2))
+    vline = ""
+    mv = re.search(r"Stream #\S+.*?Video:[^\r\n]+", txt)
+    if mv:
+        vline = mv.group(0)
+        mf = re.search(r"(\d+(?:\.\d+)?)\s*fps", vline) or re.search(r"(\d+(?:\.\d+)?)\s*tbr", vline)
+        if mf:
+            try:
+                fps = float(mf.group(1))
+            except ValueError:
+                fps = 0.0
+        mb = re.search(r"(\d+)\s*kb/s", vline)
+        if mb:
+            kbps = int(mb.group(1))
+    if not kbps:
+        mb2 = re.search(r"bitrate:\s*(\d+)\s*kb/s", txt)
+        if mb2:
+            kbps = int(mb2.group(1))
     m = re.search(r"rotate\s*:\s*(-?\d+)", txt) or re.search(r"rotation of (-?[\d.]+) degrees", txt)
     if m:
         rot = int(abs(float(m.group(1)))) % 180
     m = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", txt)
     if m:
         dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    if not kbps and dur > 0.5:
+        try:
+            kbps = int(os.path.getsize(path) * 8 / dur / 1000)
+        except OSError:
+            kbps = 0
     if rot == 90:
         w, h = h, w
     has_aud = bool(re.search(r"Stream #\S+.*?Audio:", txt))
-    return {"w": w, "h": h, "rot": rot, "dur": dur, "has_audio": has_aud if (w or has_aud) else None}
+    return {"w": w, "h": h, "rot": rot, "dur": dur, "has_audio": has_aud if (w or has_aud) else None,
+            "fps": fps, "kbps": kbps}
+
+
+def _target_max_kbps(info: dict | None) -> int:
+    """按原片码率算合理的 VBR 上限（不掉画质且避免 2~3M 原片被硬拉成 6M 虚胖）。"""
+    src_k = int((info or {}).get("kbps") or 0)
+    if src_k <= 0:
+        return 6000
+    return max(3500, min(8000, int(src_k * 1.15)))
+
+
+def _gpu_full_mode(ff: str) -> str:
+    """探测 ffmpeg + 当前显卡驱动是否支持全 GPU 零拷贝管线（返回 'pad' / 'overlay' / ''），按路径缓存一次。"""
+    key = os.path.normcase(os.path.abspath(ff)) if ff else ""
+    if not key:
+        return ""
+    with _GPU_CACHE_LOCK:
+        if key in _GPU_MODE_CACHE:
+            return _GPU_MODE_CACHE[key]
+    mode = ""
+    try:
+        pf = subprocess.run([ff, "-hide_banner", "-filters"], capture_output=True, timeout=10, creationflags=_NOWIN)
+        ftxt = (pf.stdout or b"").decode("utf-8", "replace")
+        has_scale = "scale_cuda" in ftxt
+        has_pad = "pad_cuda" in ftxt
+        has_ov = "overlay_cuda" in ftxt
+        if has_scale and (has_pad or has_ov):
+            cand = "pad" if has_pad else "overlay"
+            if cand == "pad":
+                tcmd = [ff, "-hide_banner", "-loglevel", "error", "-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu",
+                        "-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.1:r=30",
+                        "-vf", "format=nv12,hwupload_cuda,scale_cuda=360:-2:interp_algo=bicubic,pad_cuda=360:640:(ow-iw)/2:(oh-ih)/2:black",
+                        "-c:v", "h264_nvenc", "-preset", "p3", "-f", "null", "-"]
+            else:
+                fc = ("color=c=black:s=360x640:d=0.1:r=30,format=nv12,hwupload_cuda[bg];"
+                      "[0:v]format=nv12,hwupload_cuda,scale_cuda=360:-2:interp_algo=bicubic:format=nv12[fg];"
+                      "[bg][fg]overlay_cuda=x=(W-w)/2:y=(H-h)/2:shortest=1[vout]")
+                tcmd = [ff, "-hide_banner", "-loglevel", "error", "-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu",
+                        "-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.1:r=30",
+                        "-filter_complex", fc, "-map", "[vout]",
+                        "-c:v", "h264_nvenc", "-preset", "p3", "-f", "null", "-"]
+            pt = subprocess.run(tcmd, capture_output=True, timeout=15, creationflags=_NOWIN)
+            if pt.returncode == 0:
+                mode = cand
+    except (OSError, subprocess.SubprocessError):
+        mode = ""
+    with _GPU_CACHE_LOCK:
+        _GPU_MODE_CACHE[key] = mode
+    return mode
+
+
+def _pick_work_tmp(src: Path, dst_tmp: Path) -> Path:
+    """原片在共享盘/异盘且本机临时盘剩余 >= 1GB 时，转码与 +faststart 先落本机 SSD 临时文件，减少一半网络盘 IO。"""
+    try:
+        tdir = Path(tempfile.gettempdir())
+        d_src = os.path.splitdrive(os.path.abspath(str(src)))[0].lower()
+        d_tmp = os.path.splitdrive(os.path.abspath(str(tdir)))[0].lower()
+        if d_src and d_tmp and d_src != d_tmp and shutil.disk_usage(str(tdir)).free >= 1024 * 1024 * 1024:
+            return tdir / f"qe_vert_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4"
+    except OSError:
+        pass
+    return dst_tmp
 
 
 def is_landscape(info: dict) -> bool:
@@ -72,10 +163,35 @@ def is_squarish(info: dict) -> bool:
     return w > 0 and h > 0 and w <= h and w / h > VERTICAL_MAX
 
 
-def _cmd(ff: str, src: str, dst: str, nvenc: bool, progress: bool = False) -> list[str]:
-    enc = (["-c:v", "h264_nvenc", "-preset", "fast", "-b:v", "6M"] if nvenc
-           else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"])
+def _cmd(ff: str, src: str, dst: str, nvenc: bool | str, progress: bool = False,
+         max_kbps: int = 6000, fps: float = 30.0) -> list[str]:
+    cap = max(2500, int(max_kbps or 6000))
     prog = ["-progress", "pipe:1", "-nostats"] if progress else []
+    if nvenc == "gpu_pad":
+        return [
+            ff, "-hide_banner", "-loglevel", "error", "-y",
+            "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src,
+            "-vf", "scale_cuda=1080:-2:interp_algo=bicubic,pad_cuda=1080:1920:(ow-iw)/2:(oh-ih)/2:black",
+            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21", "-b:v", "0",
+            "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+            "-c:a", "copy", "-movflags", "+faststart", *prog, dst,
+        ]
+    if nvenc == "gpu_overlay":
+        fps_s = f"{fps:.3f}".rstrip("0").rstrip(".") if (10.0 <= float(fps or 0) <= 120.0) else "30"
+        fc = (f"color=c=black:s=1080x1920:r={fps_s},format=nv12,hwupload_cuda[bg];"
+              f"[0:v]scale_cuda=1080:-2:interp_algo=bicubic:format=nv12[fg];"
+              f"[bg][fg]overlay_cuda=x=(W-w)/2:y=(H-h)/2:shortest=1[vout]")
+        return [
+            ff, "-hide_banner", "-loglevel", "error", "-y",
+            "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src,
+            "-filter_complex", fc, "-map", "[vout]", "-map", "0:a?",
+            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21", "-b:v", "0",
+            "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+            "-c:a", "copy", "-movflags", "+faststart", *prog, dst,
+        ]
+    enc = (["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "21", "-b:v", "0",
+            "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"] if nvenc
+           else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"])
     return [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-filter_complex", FILTER,
             *enc, "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", *prog, dst]
 
@@ -112,30 +228,44 @@ def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True,
         raise RuntimeError("找不到 ffmpeg.exe")
     src = Path(path)
     # 临时文件名只带进程号和随机串(不拼原文件名:NAS Linux 单文件名上限 255 字节,长中文标题再加前缀会报 WinError 123)
-    tmp = src.with_name(f"_处理中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")
+    dst_tmp = src.with_name(f"_处理中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")
+    work_tmp = _pick_work_tmp(src, dst_tmp)
     try:
-        return _convert(src, tmp, ff, stop, keep_orig, on_progress=on_progress, total_dur=total_dur)
+        return _convert(src, work_tmp, dst_tmp, ff, stop, keep_orig, on_progress=on_progress, total_dur=total_dur)
     except RuntimeError:
         raise
     except OSError as e:
         raise RuntimeError(f"转竖屏失败(文件挪不动:{e.strerror or e})")
     finally:
-        tmp.unlink(missing_ok=True)
+        if work_tmp != dst_tmp:
+            work_tmp.unlink(missing_ok=True)
+        dst_tmp.unlink(missing_ok=True)
 
 
-def _convert(src: Path, tmp: Path, ff: str, stop, keep_orig: bool = True,
+def _convert(src: Path, work_tmp: Path, dst_tmp: Path, ff: str, stop, keep_orig: bool = True,
              on_progress=None, total_dur: float = 0.0) -> tuple[str, str]:
-    import threading
     import time
     err = ""
     use_prog = on_progress is not None
-    dur_val = float(total_dur or 0.0)
-    if use_prog and dur_val <= 0:
-        try:
-            dur_val = float(probe(str(src), ff).get("dur") or 0.0)
-        except Exception:
-            dur_val = 0.0
-    for nvenc in (True, False):
+    info: dict = {}
+    try:
+        info = probe(str(src), ff)
+    except Exception:
+        info = {}
+    dur_val = float(total_dur or info.get("dur") or 0.0)
+    max_kbps = _target_max_kbps(info)
+    fps_val = float(info.get("fps") or 0.0)
+    rot_val = int(info.get("rot") or 0)
+    sw, sh = int(info.get("w") or 0), int(info.get("h") or 0)
+
+    # 3 级编码管线：全 GPU 零拷贝(NVDEC+scale_cuda+overlay/pad_cuda+NVENC) → GPU 编码(NVENC) → CPU 兜底(libx264)
+    modes: list[bool | str] = []
+    gmode = _gpu_full_mode(ff)
+    if gmode and rot_val == 0 and (sw <= 0 or sh <= 0 or (sw * 1920 >= sh * 1080)):
+        modes.append("gpu_pad" if gmode == "pad" else "gpu_overlay")
+    modes.extend([True, False])
+
+    for nvenc in modes:
         reader_th = None
         try:
             if use_prog:
@@ -144,7 +274,7 @@ def _convert(src: Path, tmp: Path, ff: str, stop, keep_orig: bool = True,
                 except Exception:
                     pass
             p = subprocess.Popen(
-                _cmd(ff, str(src), str(tmp), nvenc, progress=use_prog),
+                _cmd(ff, str(src), str(work_tmp), nvenc, progress=use_prog, max_kbps=max_kbps, fps=fps_val),
                 stdout=(subprocess.PIPE if use_prog else subprocess.DEVNULL),
                 stderr=subprocess.PIPE,
                 creationflags=_NOWIN,
@@ -176,12 +306,12 @@ def _convert(src: Path, tmp: Path, ff: str, stop, keep_orig: bool = True,
                 if stop and stop():
                     p.kill()
                     p.wait()
-                    tmp.unlink(missing_ok=True)
+                    work_tmp.unlink(missing_ok=True)
                     raise RuntimeError("停下了")
             if reader_th is not None:
                 reader_th.join(timeout=1.5)
             err = (p.stderr.read() or b"").decode("utf-8", "replace").strip()
-            if p.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
+            if p.returncode == 0 and work_tmp.is_file() and work_tmp.stat().st_size > 1024:
                 if use_prog and dur_val > 0:
                     try:
                         on_progress(dur_val, dur_val)
@@ -190,9 +320,14 @@ def _convert(src: Path, tmp: Path, ff: str, stop, keep_orig: bool = True,
                 break
         except OSError as e:
             err = str(e)
-        tmp.unlink(missing_ok=True)
+        work_tmp.unlink(missing_ok=True)
     else:
         raise RuntimeError(f"转竖屏失败:{err[-200:] or '不知道为什么'}")
+    # 若在本机 SSD 中转完成，一次性顺序拷回原目录临时文件再原子替换（防跨盘 rename 报错与中途断网损原片）
+    if work_tmp != dst_tmp:
+        shutil.copyfile(str(work_tmp), str(dst_tmp))
+        work_tmp.unlink(missing_ok=True)
+    tmp = dst_tmp
     if not keep_orig:
         return _replace_orig(src, tmp)
     odir = src.parent / ORIG_DIR

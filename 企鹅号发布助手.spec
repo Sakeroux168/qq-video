@@ -1,4 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 datas = [
@@ -7,6 +8,8 @@ datas = [
     ('resdet/resdet.exe', 'resdet'),
     ('resdet/licenses', 'resdet/licenses'),
 ]
+if os.path.isfile('ffmpeg.exe'):
+    datas.append(('ffmpeg.exe', '.'))
 binaries = []
 hiddenimports = (
     collect_submodules('qe')
