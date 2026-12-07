@@ -71,6 +71,7 @@ DEFAULTS = {
     "api_per_acc": 1,          # 同一个号一次同时传几条(用户 2026-10-19:只剩一个号时太慢;1 = 一条一条)
     "api_interval": 5,
     "api_archive_by_game": True,   # 发完挪走时按游戏分子文件夹(CSGO / DNF …,用户的习惯)         # 每条之间歇几秒(旧软件「间隔 5 秒」)
+    "vertical_cq": 24,             # 转竖屏画质档位(21~24:越小越接近原片越大,越大越省体积;默认 24 肉眼无损)
     "api_picked": {},          # 手动给号选的文件夹:{日期: {号: 文件夹}}(像旧软件的「选择」)
     "topic_model": "qwen-plus",
     "sharp_check": True,       # 发布前查清晰度(只提醒,不拦发布)

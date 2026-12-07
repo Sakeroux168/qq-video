@@ -17,6 +17,38 @@ import uuid
 from pathlib import Path
 
 ORIG_DIR = "横屏原片"
+CQ_MIN, CQ_MAX, DEFAULT_CQ = 21, 24, 24
+CQ_CHOICES = [
+    (21, "CQ 21 — 最清晰（最接近原片，体积较大）"),
+    (22, "CQ 22 — 高画质（轻度压缩，极稳妥）"),
+    (23, "CQ 23 — 均衡（肉眼看不出差，省约 3~4 成）"),
+    (24, "CQ 24 — 推荐压缩（肉眼无损，省约 4~5 成体积）"),
+]
+
+
+def clamp_cq(val) -> int:
+    try:
+        v = int(val)
+    except (TypeError, ValueError):
+        return DEFAULT_CQ
+    return max(CQ_MIN, min(CQ_MAX, v))
+
+
+def configured_cq(cq: int | None = None) -> int:
+    """读取当前生效的转竖屏 CQ 档位（显式传入优先，否则读设置.json 的 vertical_cq，默认 24）。"""
+    if cq is not None:
+        return clamp_cq(cq)
+    try:
+        import json
+        from .config import data_dir
+        p = data_dir() / "设置.json"
+        if p.is_file():
+            d = json.loads(p.read_text("utf-8-sig"))
+            if isinstance(d, dict) and "vertical_cq" in d:
+                return clamp_cq(d.get("vertical_cq"))
+    except Exception:
+        pass
+    return DEFAULT_CQ
 # 用户 2026-10-24:「改成竖屏时原本横屏的视频头和脚会模糊,改成黑边」→ 原画面缩到 1080 宽放中间,上下补纯黑
 FILTER = ("[0:v]scale=1080:-2:flags=bicubic,"
           "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
@@ -87,14 +119,27 @@ def probe(path: str, ffmpeg: str = "") -> dict:
             "fps": fps, "kbps": kbps}
 
 
-def _target_max_kbps(info: dict | None) -> int:
-    """按原片码率与帧率算 VBR 上限（搭配 CQ 24：肉眼无损前提下压缩体积、60fps 游戏画面留足余量不发糊）。"""
+def _target_max_kbps(info: dict | None, cq: int | None = None) -> int:
+    """按原片码率、帧率与所选 CQ 档位算 VBR 上限（CQ 越小给越充裕码率上限，60fps 额外留足余量不发糊）。"""
     d = info or {}
     src_k = int(d.get("kbps") or 0)
-    hi = 5500 if float(d.get("fps") or 0) >= 45.0 else 4500
+    fps_hi = float(d.get("fps") or 0) >= 45.0
+    cq_v = clamp_cq(DEFAULT_CQ if cq is None else cq)
+    # (30fps上限, 60fps上限, 下限, 原片倍率)
+    table = {
+        21: (6000, 8000, 3500, 1.15),
+        22: (5500, 6500, 3500, 1.10),
+        23: (5000, 6000, 3200, 1.08),
+        24: (4500, 5500, 3000, 1.05),
+    }
+    hi30, hi60, lo, mult = table[cq_v]
+    hi = hi60 if fps_hi else hi30
     if src_k <= 0:
         return hi
-    return max(3000, min(hi, int(src_k * 1.05)))
+    if cq_v == 21:
+        # CQ 21 允许极高码率原片保留到 8000k，跟旧版高画质策略一致
+        return max(lo, min(8000, int(src_k * mult)))
+    return max(lo, min(hi, int(src_k * mult)))
 
 
 def _gpu_full_mode(ff: str) -> str:
@@ -166,15 +211,19 @@ def is_squarish(info: dict) -> bool:
 
 
 def _cmd(ff: str, src: str, dst: str, nvenc: bool | str, progress: bool = False,
-         max_kbps: int = 4500, fps: float = 30.0) -> list[str]:
+         max_kbps: int = 4500, fps: float = 30.0, cq: int = DEFAULT_CQ) -> list[str]:
     cap = max(2500, int(max_kbps or 4500))
+    cq_v = clamp_cq(cq)
+    crf_map = {21: 21, 22: 21, 23: 22, 24: 23}
+    crf_s = str(crf_map[cq_v])
+    cq_s = str(cq_v)
     prog = ["-progress", "pipe:1", "-nostats"] if progress else []
     if nvenc == "gpu_pad":
         return [
             ff, "-hide_banner", "-loglevel", "error", "-y",
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src,
             "-vf", "scale_cuda=1080:-2:interp_algo=bicubic,pad_cuda=1080:1920:(ow-iw)/2:(oh-ih)/2:black",
-            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "24", "-b:v", "0",
+            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
             "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
             "-c:a", "copy", "-movflags", "+faststart", *prog, dst,
         ]
@@ -187,13 +236,13 @@ def _cmd(ff: str, src: str, dst: str, nvenc: bool | str, progress: bool = False,
             ff, "-hide_banner", "-loglevel", "error", "-y",
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src,
             "-filter_complex", fc, "-map", "[vout]", "-map", "0:a?",
-            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "24", "-b:v", "0",
+            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
             "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
             "-c:a", "copy", "-movflags", "+faststart", *prog, dst,
         ]
-    enc = (["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "24", "-b:v", "0",
+    enc = (["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
             "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"] if nvenc
-           else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"])
+           else ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf_s])
     return [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-filter_complex", FILTER,
             *enc, "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", *prog, dst]
 
@@ -221,9 +270,9 @@ def parse_ffmpeg_progress_line(line: str) -> float | None:
 
 
 def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True,
-                on_progress=None, total_dur: float = 0.0) -> tuple[str, str]:
+                on_progress=None, total_dur: float = 0.0, cq: int | None = None) -> tuple[str, str]:
     """转成竖屏,原片挪进「横屏原片」(keep_orig=False:原片删掉)。返回 (竖屏的位置, 原片的新位置;删了就是 "")。
-    on_progress(done_sec, total_sec):可选实时编码时长回调。
+    on_progress(done_sec, total_sec):可选实时编码时长回调；cq: 21~24（缺省自动读设置里的 vertical_cq）。
     出错一律抛 RuntimeError,原片放回原处、临时文件删掉(2026-10-15 审查:OSError 时会留下 _处理中_ 文件)。"""
     ff = ffmpeg or ffmpeg_path()
     if not ff:
@@ -233,7 +282,7 @@ def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True,
     dst_tmp = src.with_name(f"_处理中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")
     work_tmp = _pick_work_tmp(src, dst_tmp)
     try:
-        return _convert(src, work_tmp, dst_tmp, ff, stop, keep_orig, on_progress=on_progress, total_dur=total_dur)
+        return _convert(src, work_tmp, dst_tmp, ff, stop, keep_orig, on_progress=on_progress, total_dur=total_dur, cq=cq)
     except RuntimeError:
         raise
     except OSError as e:
@@ -245,17 +294,18 @@ def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True,
 
 
 def _convert(src: Path, work_tmp: Path, dst_tmp: Path, ff: str, stop, keep_orig: bool = True,
-             on_progress=None, total_dur: float = 0.0) -> tuple[str, str]:
+             on_progress=None, total_dur: float = 0.0, cq: int | None = None) -> tuple[str, str]:
     import time
     err = ""
     use_prog = on_progress is not None
+    cq_val = configured_cq(cq)
     info: dict = {}
     try:
         info = probe(str(src), ff)
     except Exception:
         info = {}
     dur_val = float(total_dur or info.get("dur") or 0.0)
-    max_kbps = _target_max_kbps(info)
+    max_kbps = _target_max_kbps(info, cq=cq_val)
     fps_val = float(info.get("fps") or 0.0)
     rot_val = int(info.get("rot") or 0)
     sw, sh = int(info.get("w") or 0), int(info.get("h") or 0)
@@ -276,7 +326,7 @@ def _convert(src: Path, work_tmp: Path, dst_tmp: Path, ff: str, stop, keep_orig:
                 except Exception:
                     pass
             p = subprocess.Popen(
-                _cmd(ff, str(src), str(work_tmp), nvenc, progress=use_prog, max_kbps=max_kbps, fps=fps_val),
+                _cmd(ff, str(src), str(work_tmp), nvenc, progress=use_prog, max_kbps=max_kbps, fps=fps_val, cq=cq_val),
                 stdout=(subprocess.PIPE if use_prog else subprocess.DEVNULL),
                 stderr=subprocess.PIPE,
                 creationflags=_NOWIN,

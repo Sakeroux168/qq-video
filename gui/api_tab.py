@@ -3147,7 +3147,10 @@ class ApiTab(QWidget):
                 return
             emit(v, "转竖屏中…")
             try:
-                new, _orig = vertical.to_vertical(v.path, ff, stop=stopped, keep_orig=False)   # 用户 2026-10-20:原片不要了
+                new, _orig = vertical.to_vertical(
+                    v.path, ff, stop=stopped, keep_orig=False,
+                    cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
+                )   # 用户 2026-10-20:原片不要了
             except Exception as e:
                 if stopped() or str(e) == "停下了":
                     emit(v, "停下了,没转")

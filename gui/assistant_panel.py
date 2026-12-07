@@ -2003,6 +2003,8 @@ class _AutopilotReportCard(QFrame):
             prep_parts.append(f"转竖屏 {self.rep['converted_count']} 条")
         if self.rep.get("outro_cut_count"):
             prep_parts.append(f"剪片尾 {self.rep['outro_cut_count']} 条")
+        if self.rep.get("auto_dup_renamed_count"):
+            prep_parts.append(f"同名自动改名 {self.rep['auto_dup_renamed_count']} 条")
         if self.rep.get("renamed_count"):
             prep_parts.append(f"整理标题 {self.rep['renamed_count']} 条")
         if self.rep.get("exported_covers_count"):

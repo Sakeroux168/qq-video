@@ -3761,6 +3761,15 @@ class MainWindow(QMainWindow):
         k_long = QCheckBox("查超过 10 分钟的视频：超过 10 分钟默认先不发，觉得可以发右键「时长没问题」放行")
         k_long.setChecked(bool(self.st.get("long_check", True)))
         f_chk.addRow("", k_long)
+        from qe import vertical as _VERT
+        c_vcq = QComboBox()
+        for cq_val, cq_label in _VERT.CQ_CHOICES:
+            c_vcq.addItem(cq_label, cq_val)
+        cur_cq = _VERT.clamp_cq(self.st.get("vertical_cq", _VERT.DEFAULT_CQ))
+        c_vcq.setCurrentIndex(max(0, c_vcq.findData(cur_cq)))
+        c_vcq.setToolTip("只影响需要转竖屏（横屏/偏方）的视频；本身就是竖屏的视频原样直传不重编。\n"
+                         "数字越小越接近原片（文件更大），数字越大压缩越省体积（上传更快）。")
+        f_chk.addRow("转竖屏画质档位", c_vcq)
         outer.addWidget(g_chk)
 
         g2 = QGroupBox("接口发(游戏 / 动漫 / 娱乐号)")
@@ -4175,7 +4184,9 @@ class MainWindow(QMainWindow):
                         for ln in e_games.toPlainText().splitlines() if "=" in ln and ln.split("=", 1)[0].strip()},
             api_interval=sp_gap.value(), api_cover=c_cov.currentData() or "原样",
             api_archive=api_get() or self.st.get("api_archive", ""),
-            api_archive_by_game=k_game.isChecked(), theme=c_theme.currentData() or TH.DEFAULT,
+            api_archive_by_game=k_game.isChecked(),
+            vertical_cq=_VERT.clamp_cq(c_vcq.currentData()),
+            theme=c_theme.currentData() or TH.DEFAULT,
             splash=k_splash.isChecked(), own_ai_url=e_ourl.text().strip(), own_ai_model=e_omodel.text().strip(),
             own_ai_key=e_okey.text().strip(), own_ai_vision=vis[0],
             machine_name=e_mname.text().strip(),

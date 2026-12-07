@@ -40,7 +40,7 @@ LOCAL_ONLY_KEYS = frozenset({
 
 SHARED_SETTING_KEYS = frozenset({
     "accounts", "daily_plan", "quota_extra", "quota_open", "redo_room",
-    "api_cover", "api_interval", "api_archive_by_game",
+    "api_cover", "api_interval", "api_archive_by_game", "vertical_cq",
     "batch_size", "topic_model", "outro_check", "sharp_check", "crop_check", "audio_check", "long_check", "game_ai_check",
     "ai_cover", "ai_cover_trust", "bad_cover_auto", "game_words",
     "ai_key",

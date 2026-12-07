@@ -36,6 +36,9 @@ CHECK_LABELS = [
     ("long_check", "超过10分钟"),
 ]
 
+# AI 助手自动发布同名处理阈值（用户 2026-12-07）：单号本批同名 ≤ 4 条自动 AI 改名直接发；> 4 条全部拦下等用户拍板
+AUTO_RENAME_DUP_MAX = 4
+
 
 class _QuotaFull(Exception):
     pass
@@ -1530,6 +1533,8 @@ def _run_impl(
 
     if cand_vs:
         _emit_task({"op": "phase", "stage_idx": 2, "label": "发前检查", "done": 0, "total": len(cand_vs), "unit": "条"}, deps)
+    dup_only_cands: list[tuple[apisrc.ApiVideo, str, bool, Any]] = []
+    dup_count_by_acc: dict[str, int] = {}
     for idx, v in enumerate(cand_vs, 1):
         if stopped and stopped():
             break
@@ -1542,10 +1547,17 @@ def _run_impl(
         _emit_task({"op": "done", "id": tid_chk, "account": v.account, "title": v.title, "summary": "检查完"}, deps)
         _emit_task({"op": "phase", "stage_idx": 2, "label": "发前检查", "done": idx, "total": len(cand_vs), "unit": "条"}, deps)
         nt = folders.norm_name(v.title)
+        dup_reason = ""
         if nt and nt in sent_title_keys.get(v.account, set()):
-            reasons.append("这个号以前发过同名视频")
+            dup_reason = "这个号以前发过同名视频"
         elif nt and nt in seen_batch_titles.get(v.account, set()):
-            reasons.append("本批里有同名重复视频")
+            dup_reason = "本批里有同名重复视频"
+        if dup_reason:
+            dup_count_by_acc[v.account] = dup_count_by_acc.get(v.account, 0) + 1
+            if not reasons:
+                dup_only_cands.append((v, dup_reason, needs_v, o_plan))
+                continue
+            reasons.append(dup_reason)
         if reasons:
             sk_entry: dict[str, Any] = {"account": v.account, "title": v.title, "reasons": reasons, "path": v.path}
             gw_one = gamecheck.alien(v.account, v.title)
@@ -1563,6 +1575,117 @@ def _run_impl(
                 needs_vert_ids.add(id(v))
             if o_plan is not None:
                 outro_plans[id(v)] = o_plan
+
+    # ②b 同名自动改名策略（用户 2026-12-07）：单号本批同名 ≤ 4 条自动 AI 改名并直接进入发布；> 4 条全部拦下待拍板
+    auto_dup_renamed: list[dict[str, Any]] = []
+    if dup_only_cands and not (stopped and stopped()):
+        dup_by_acc: dict[str, list[tuple[apisrc.ApiVideo, str, bool, Any]]] = {}
+        for item_d in dup_only_cands:
+            dup_by_acc.setdefault(item_d[0].account, []).append(item_d)
+        ai_cfg_dup = aiconf.text(st, str(st.get("topic_model") or aiconf.TEXT_MODEL))
+        dup_asker = deps.get("dup_asker")
+        ledger_dup = topic.Ledger(data_dir() / "改名记录.json")
+        batch_at_dup = f"{bj_str()}¦AI助手同名自动改名"
+        for nick, cands_d in dup_by_acc.items():
+            if stopped and stopped():
+                break
+            total_dups = dup_count_by_acc.get(nick, len(cands_d))
+            if total_dups > AUTO_RENAME_DUP_MAX:
+                aplog.write(
+                    "②重名拦截",
+                    f"该号本批同名共 {total_dups} 条（超过 {AUTO_RENAME_DUP_MAX} 条上限），全部拦下等你拍板",
+                    level="WARN", account=nick, day_iso=day_iso,
+                )
+                for v, dup_reason, _nv, _op in cands_d:
+                    skipped_items.append({"account": nick, "title": v.title, "reasons": [dup_reason], "path": v.path})
+                    aplog.write("②检查", f"拦截跳过：《{v.title}》—— {dup_reason}（该号同名共 {total_dups} 条，超 {AUTO_RENAME_DUP_MAX} 条需拍板）", level="SKIP", account=nick, day_iso=day_iso)
+                    _set_acc(nick, detail=f"跳过：《{v.title[:18]}》", skip_delta=1)
+                continue
+            if dup_asker is None and not ai_cfg_dup.key:
+                for v, dup_reason, _nv, _op in cands_d:
+                    skipped_items.append({"account": nick, "title": v.title, "reasons": [dup_reason], "path": v.path})
+                    aplog.write("②检查", f"拦截跳过：《{v.title}》—— {dup_reason}（未配 AI Key 无法自动改名）", level="SKIP", account=nick, day_iso=day_iso)
+                    _set_acc(nick, detail=f"跳过：《{v.title[:18]}》", skip_delta=1)
+                continue
+            used_set = set(sent_title_keys.get(nick, set())) | set(seen_batch_titles.get(nick, set()))
+            scanned_dirs: set[str] = set()
+            for v, _dr, _nv, _op in cands_d:
+                d_dir = os.path.dirname(v.path)
+                if d_dir and d_dir not in scanned_dirs and os.path.isdir(d_dir):
+                    scanned_dirs.add(d_dir)
+                    try:
+                        for fn in os.listdir(d_dir):
+                            st_fn, ex_fn = os.path.splitext(fn)
+                            if ex_fn.lower() in apisrc.VIDEO_EXTS:
+                                nt_fn = folders.norm_name(st_fn)
+                                if nt_fn:
+                                    used_set.add(nt_fn)
+                    except OSError:
+                        pass
+            for idx_d, (v, dup_reason, needs_v, o_plan) in enumerate(cands_d, 1):
+                if stopped and stopped():
+                    break
+                old_title = v.title
+                old_path = v.path
+                if on_progress:
+                    on_progress(f"②/⑥ 同名自动改名（{idx_d}/{len(cands_d)}）：[{nick}] 《{old_title[:18]}》…")
+                _set_acc(nick, status="running", stage="同名自动改名", detail=f"同名≤{AUTO_RENAME_DUP_MAX}条自动改名：《{old_title[:16]}》")
+                if folders.norm_name(old_title):
+                    used_set.add(folders.norm_name(old_title))
+
+                def _is_taken(cand: str, _s=used_set, _d=os.path.dirname(old_path), _ext=os.path.splitext(old_path)[1]) -> bool:
+                    nc = folders.norm_name(cand)
+                    if not nc or nc in _s:
+                        return True
+                    if os.path.exists(os.path.join(_d, cand + _ext)):
+                        return True
+                    return False
+
+                err_why = ""
+                new_t = ""
+                try:
+                    new_t = dupname.new_title(old_title, _is_taken, ai_cfg_dup, asker=dup_asker)
+                    if not new_t:
+                        err_why = "AI 未生成合适的不重名标题"
+                except Exception as e:
+                    err_why = str(e)[:60]
+
+                if new_t:
+                    try:
+                        new_p = _rename_video_and_covers(old_path, new_t)
+                        try:
+                            ledger_dup.add(batch_at_dup, old_path, new_p)
+                        except Exception:
+                            pass
+                        v.path = new_p
+                        v.title = new_t
+                        nt_new = folders.norm_name(new_t)
+                        if nt_new:
+                            used_set.add(nt_new)
+                            seen_batch_titles.setdefault(nick, set()).add(nt_new)
+                        if watch is not None:
+                            watch.skipped_fingerprints.pop(pkey(old_path), None)
+                        clean_vs.append(v)
+                        if needs_v:
+                            needs_vert_ids.add(id(v))
+                        if o_plan is not None:
+                            outro_plans[id(v)] = o_plan
+                        auto_dup_renamed.append({
+                            "account": nick, "old_title": old_title, "new_title": new_t,
+                            "old_path": old_path, "new_path": new_p,
+                        })
+                        aplog.write(
+                            "②重名自动改",
+                            f"同号同名共 {total_dups} 条（≤{AUTO_RENAME_DUP_MAX}），自动改名并继续发布：《{old_title}》→《{new_t}》",
+                            level="OK", account=nick, day_iso=day_iso,
+                        )
+                        continue
+                    except Exception as e:
+                        err_why = f"文件改名失败:{str(e)[:50]}"
+
+                skipped_items.append({"account": nick, "title": old_title, "reasons": [dup_reason], "path": old_path})
+                aplog.write("②重名自动改", f"自动改名未成（退回待拍板）：《{old_title}》—— {err_why}", level="WARN", account=nick, day_iso=day_iso)
+                _set_acc(nick, detail=f"改名失败待拍板：《{old_title[:16]}》", skip_delta=1)
 
     # 按每个号剩余规定条数截断，避免给今天超额用不上的视频做无谓的转竖屏
     trimmed_vs: list[apisrc.ApiVideo] = []
@@ -1620,6 +1743,8 @@ def _run_impl(
                     v_kw["on_progress"] = _on_v_prog
                 if _fn_accepts(to_vert_fn, "total_dur"):
                     v_kw["total_dur"] = v_dur
+                if _fn_accepts(to_vert_fn, "cq"):
+                    v_kw["cq"] = vertical.clamp_cq(st.get("vertical_cq", vertical.DEFAULT_CQ))
                 new_p, _orig = to_vert_fn(v.path, ff, **v_kw)
                 v.path = new_p
                 aplog.write("③转竖屏", f"转竖屏成功：《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
@@ -1882,10 +2007,12 @@ def _run_impl(
     uns_n = len(batch1["unsure"])
     skip_n = len(skipped_items)
     blk_acc_n = len(batch_game_blocks)
+    auto_dup_n = len(auto_dup_renamed)
     summary = (
         ("已手动停止。" if was_stopped else "今日 16 个号全自动运行完成。")
         + f" 共发布 {pub_n} 条"
         + (f"（含自动补发 {ret_n} 条）" if ret_n else "")
+        + (f"，同名自动改名 {auto_dup_n} 条" if auto_dup_n else "")
         + (f"，整批串游戏拦截 {blk_acc_n} 个号" if blk_acc_n else "")
         + (f"，拦下异常 {skip_n} 条" if skip_n else "")
         + (f"，失败 {fail_n} 条" if fail_n else "")
@@ -1907,6 +2034,8 @@ def _run_impl(
         "outro_cut_count": len(outro_cut_items),
         "outro_cut_items": outro_cut_items,
         "renamed_count": renamed_count,
+        "auto_dup_renamed_count": auto_dup_n,
+        "auto_dup_renamed_items": auto_dup_renamed,
         "cleaned_dirs_count": len(cleaned_dirs),
         "black_covers": black_items,
         "exported_covers_count": exported_covers,

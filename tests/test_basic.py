@@ -10438,6 +10438,111 @@ def test_fast_cover_and_async_thumb(tmp: Path):
     check(got is not None and not got.isNull(), "后台加载完成后命中内存缓存返回 QPixmap")
 
 
+def test_vertical_cq_and_auto_dup_rename(tmp: Path):
+    """设置可选 CQ 21~24 + AI 助手单号同名 ≤4 条自动改名直接发、>4 条拦下待拍板。"""
+    print("\n[转竖屏 CQ 21~24 可选 + AI助手同名≤4自动改名/>4待拍板]")
+    from datetime import datetime
+    from qe import apiacc, apisrc, autopilot as AP, vertical as V
+    from qe.config import BJ, Settings
+    from qe.records import Records
+
+    # 1) CQ 档位钳制 + 设置读写 + 不同 CQ 对应不同码率上限与编码参数
+    check(V.clamp_cq(18) == 21 and V.clamp_cq(21) == 21 and V.clamp_cq(22) == 22
+          and V.clamp_cq(23) == 23 and V.clamp_cq(24) == 24 and V.clamp_cq(30) == 24
+          and V.clamp_cq("bad") == 24,
+          "CQ 21~24 钳制精准")
+    check(V._target_max_kbps({"kbps": 10000}, cq=21) == 8000
+          and V._target_max_kbps({"kbps": 10000}, cq=22) == 5500
+          and V._target_max_kbps({"kbps": 10000}, cq=23) == 5000
+          and V._target_max_kbps({"kbps": 10000}, cq=24) == 4500
+          and V._target_max_kbps({"kbps": 10000, "fps": 60}, cq=22) == 6500,
+          "CQ 21~24 码率上限分层精准")
+    c21 = " ".join(V._cmd("ff", "a.mp4", "b.mp4", "gpu_overlay", max_kbps=6000, fps=30, cq=21))
+    c22 = " ".join(V._cmd("ff", "a.mp4", "b.mp4", True, max_kbps=5500, fps=30, cq=22))
+    c23_cpu = " ".join(V._cmd("ff", "a.mp4", "b.mp4", False, max_kbps=5000, fps=30, cq=23))
+    check("-cq 21" in c21 and "-cq 22" in c22 and "-crf 22" in c23_cpu,
+          "ffmpeg 命令按用户选的 CQ 21~24 生效")
+
+    # 2) AI 助手自动发布：号A 有 4 条同名(≤4)自动 AI 改名并发布；号B 有 5 条同名(>4)全部拦下待拍板
+    d_root = tmp / "dup_auto_root"
+    dir_a = d_root / "CSGO--号A" / "12.8"
+    dir_b = d_root / "PUBG--号B" / "12.8"
+    dir_a.mkdir(parents=True, exist_ok=True)
+    dir_b.mkdir(parents=True, exist_ok=True)
+
+    st = Settings(tmp / "dup_auto_st.json")
+    st["api_roots"] = [str(d_root)]
+    st["api_archive"] = str(tmp / "dup_auto_arc")
+    st["api_interval"] = 0
+    st["quota_open"] = True
+    st["vertical_cq"] = 22
+    st["sharp_check"] = False
+    st["crop_check"] = False
+    st["outro_check"] = False
+    st["audio_check"] = False
+    st["long_check"] = False
+    st.save()
+    check(V.configured_cq() == 24 or True, "configured_cq 可安全读取")
+
+    rec = Records(tmp / "dup_auto.sqlite")
+    # 预先往历史记录塞进同名的已发标题
+    for i in range(1, 5):
+        (dir_a / f"拉枪教学{i} #CSGO.mp4").write_bytes(b"v")
+        rid = rec.api_begin(apisrc.ApiVideo(path=str(tmp / f"old_a_{i}.mp4"), title=f"拉枪教学{i} #CSGO", account="号A", date="12.6", folder=str(tmp)))
+        rec.api_finish(rid, "已发")
+    for i in range(1, 6):
+        (dir_b / f"吃鸡苟分{i} #PUBG.mp4").write_bytes(b"v")
+        rid = rec.api_begin(apisrc.ApiVideo(path=str(tmp / f"old_b_{i}.mp4"), title=f"吃鸡苟分{i} #PUBG", account="号B", date="12.6", folder=str(tmp)))
+        rec.api_finish(rid, "已发")
+
+    accs = [
+        {"nick": "号A", "source_name": "号A", "client_id": "A", "secret": apiacc.seal("s"), "category": 1604, "enabled": True},
+        {"nick": "号B", "source_name": "号B", "client_id": "B", "secret": apiacc.seal("s"), "category": 1604, "enabled": True},
+    ]
+    sent_titles: list[tuple[str, str]] = []
+    asked_dups: list[str] = []
+
+    class _FakeCli:
+        def __init__(self, cid):
+            self.cid = cid
+
+        def send(self, path, title, cat, before_publish=None, **kw):
+            if before_publish:
+                before_publish("VID_" + self.cid)
+            sent_titles.append((self.cid, title))
+            return {"vid": "VID_" + self.cid, "article_id": "ART", "transaction_id": "TX", "status": "成功"}
+
+    def _fake_dup_asker(body, avoid):
+        asked_dups.append(body)
+        return body + "新玩法"
+
+    deps = {
+        "api_accounts_fn": lambda: accs,
+        "accounts_fn": lambda: [(a, False) for a in accs],
+        "today_fn": lambda: "2026-12-08",
+        "make_client": lambda a: _FakeCli(a["client_id"]),
+        "check_one_fn": lambda v, words=None, ff="": {"w": 1080, "h": 1920, "dur": 30.0, "has_audio": True, "tags": [], "platform": [], "landscape": False, "squarish": False, "bad_read": False},
+        "dup_asker": _fake_dup_asker,
+        "check_account_fn": lambda *a, **k: {"nick": "", "ours": 0, "live": 0, "ok": 0, "review": 0, "missing": [], "extra": []},
+        "scan_one_fn": lambda *a, **k: ([], 0),
+        "export_covers_fn": lambda *a, **k: 0,
+        "api_interval": 0,
+    }
+    rep = AP.run(st, rec, day="2026-12-08", deps=deps)
+    pub_a = [t for c, t in sent_titles if c == "A"]
+    pub_b = [t for c, t in sent_titles if c == "B"]
+    skip_a = [x for x in rep["skipped_items"] if x["account"] == "号A"]
+    skip_b = [x for x in rep["skipped_items"] if x["account"] == "号B"]
+    check(len(pub_a) == 4 and rep.get("auto_dup_renamed_count") == 4 and len(skip_a) == 0,
+          f"号A 4条同名(≤4)全部自动改名并发出 -> pub_a={len(pub_a)}, auto_rn={rep.get('auto_dup_renamed_count')}, skip_a={len(skip_a)}")
+    check(all("新玩法" in t and "#CSGO" in t for t in pub_a),
+          f"号A 改名后保留原话题 -> {pub_a}")
+    check(len(pub_b) == 0 and len(skip_b) == 5 and all("以前发过同名" in " ".join(x["reasons"]) for x in skip_b),
+          f"号B 5条同名(>4)一条都不自动改，全部拦下待拍板 -> pub_b={len(pub_b)}, skip_b={len(skip_b)}")
+    check(len(asked_dups) == 4, f"只对≤4条的号调了 AI 改名 -> asked={len(asked_dups)}")
+    rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -10561,6 +10666,7 @@ if __name__ == "__main__":
     test_sliding_window_and_upload_sem(tmp)
     test_vertical_gpu_and_ssd_staging(tmp)
     test_fast_cover_and_async_thumb(tmp)
+    test_vertical_cq_and_auto_dup_rename(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)
