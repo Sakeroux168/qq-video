@@ -43,13 +43,29 @@ def _guard(text: str):
 # (只认 item- 下面的 title-:右边「诊断助手」的 class 也带 title-)
 TAB_SEL = '[class^="item-"] > [class^="title-"]'
 
-# 页面里用的小工具:找看得见的元素、按字点按钮(带禁词检查)
+# 页面里用的小工具:找看得见的元素、按字点按钮(带禁词检查);兼容企鹅号 2026-12 新旧两版视频发布页
 _JS_LIB = r"""
 window.__qe = {
   tabs: () => [...document.querySelectorAll('[class^="item-"] > [class^="title-"]')].filter(e => window.__qe.vis(e)),
   vis: e => !!(e && e.offsetParent !== null && e.getBoundingClientRect().width > 0),
   dlg: () => [...document.querySelectorAll('.omui-dialog')].filter(e => window.__qe.vis(e)).pop() || null,
   bad: t => /发布|发表|定时|存草稿|投稿/.test(t || ''),
+  titleEl: () => {
+    const inp = [...document.querySelectorAll('input.omui-input__inner')].find(
+      e => window.__qe.vis(e) && (e.placeholder || '').includes('标题')
+    );
+    if (inp) return inp;
+    return [...document.querySelectorAll('.omui-inputautogrowing__inner')].find(e => window.__qe.vis(e)) || null;
+  },
+  titleVal: e => {
+    e = e || window.__qe.titleEl();
+    if (!e) return '';
+    return ((e.tagName === 'INPUT' || e.tagName === 'TEXTAREA') ? (e.value || '') : (e.innerText || '')).trim();
+  },
+  panel: () => {
+    const t = window.__qe.titleEl();
+    return (t && (t.closest('.omui-panel') || t.closest('.omui-form'))) || document.body;
+  },
   clickText: (root, sel, text) => {
     const els = [...(root || document).querySelectorAll(sel)].filter(e => window.__qe.vis(e) && (e.innerText || e.textContent || '').trim() === text);
     const e = els[els.length - 1];
@@ -299,11 +315,11 @@ class Runner:
             raise PrepError("顶上找不到这条的小页签")
         # 页签上一直是原来的文件名;标题框可能被 set_title 改干净了(2026-10-18 实测),两个都认
         want = [title] + ([self._shown[title]] if title in getattr(self, "_shown", {}) else [])
-        self.wait("((ws) => { const t = [...document.querySelectorAll('.omui-inputautogrowing__inner')].find(e => window.__qe.vis(e)); return t && ws.includes(t.innerText.trim()); })(%s)" % _js_list(want),
+        self.wait("((ws) => { const t = window.__qe.titleEl(); return !!t && ws.includes(window.__qe.titleVal(t)); })(%s)" % _js_list(want),
                   15, "切到这条")
 
     def wait_uploaded(self, title: str):
-        """当前这条传完(「视频添加成功」)。大文件可能要好几分钟。"""
+        """当前这条传完(新版「上传成功」 / 旧版「视频添加成功」)。大文件可能要好几分钟。"""
         end = time.time() + 30 * 60
         last = 0
         while time.time() < end:
@@ -316,10 +332,10 @@ class Runner:
                     continue
             except CdpError:
                 pass
-            st = self.ev("""(() => { const f = [...document.querySelectorAll('.omui-inputautogrowing__inner')].find(e => window.__qe.vis(e));
-                const box = f && f.closest('.omui-panel');
+            st = self.ev("""(() => { const box = window.__qe.panel();
                 const t = (box || document.body).innerText || '';
-                return t.includes('视频添加成功') ? 'ok' : (t.includes('上传失败') || t.includes('添加失败') ? 'fail' : 'wait'); })()""")
+                const ok = t.includes('视频添加成功') || t.includes('上传成功');
+                return ok ? 'ok' : (t.includes('上传失败') || t.includes('添加失败') ? 'fail' : 'wait'); })()""")
             if st == "ok":
                 return
             if st == "fail":
@@ -424,8 +440,8 @@ class Runner:
             raise PrepError("裁剪一直没到「完成」")
         self.wait("!window.__qe.dlg()", 90, "封面裁好(弹框关掉)")
         # 每个号裁剪的比例不一样多(测试号只有 3:4、9:16;家长研习空间还有 2.35:1、公众号小图):裁过的比例都要在封面那一栏里出现
-        self.wait("((tags) => { const f = [...document.querySelectorAll('.omui-inputautogrowing__inner')].find(e => window.__qe.vis(e));"
-                  " const t = ((f && f.closest('.omui-panel')) || document.body).innerText || ''; return tags.every(x => !x || t.includes(x)); })(%s)"
+        self.wait("((tags) => { const p = window.__qe.panel(); const t = (p || document.body).innerText || '';"
+                  " return tags.every(x => !x || t.includes(x)); })(%s)"
                   % _js_list([x for x in done if x != "?"]), 30, "封面出现在页面上")
         self.log(f"  封面:{'竖的比例用竖屏图,' if vfile else ''}{'、'.join(done)} 都对好了")
 
@@ -480,14 +496,51 @@ class Runner:
         return int(self.ev("(document.body.innerText.match(/封面图尺寸过小/g) || []).length") or 0)
 
     def _cover_done(self) -> bool:
-        """这条的封面已经设过了(封面那一栏里有带比例字样的小图,没有那个大 + 号)。"""
-        return bool(self.ev("""(() => { const f = [...document.querySelectorAll('.omui-inputautogrowing__inner')].find(e => window.__qe.vis(e));
-            const p = f && f.closest('.omui-panel'); if (!p) return false;
-            const plus = [...p.querySelectorAll('button[class*=commonThumb]')].some(e => window.__qe.vis(e));
+        """这条的封面已经设过了(封面那一栏里有带比例字样的小图,没有待添加的大 + 号)。"""
+        return bool(self.ev("""(() => { const p = window.__qe.panel(); if (!p) return false;
+            const plus = [...p.querySelectorAll('button[class*=commonThumb]')].some(
+              e => window.__qe.vis(e) && (e.classList.contains('omui-button--add') || !e.querySelector('img'))
+            );
             return !plus && (p.innerText || '').includes('3:4'); })()"""))
 
     # ---------------- 4. 自主声明 ----------------
+    def _has_inline_decl(self) -> bool:
+        return bool(self.ev("""(() => {
+            const p = window.__qe.panel();
+            return [...p.querySelectorAll('[role="radiogroup"] [role="radio"]')].some(
+              e => window.__qe.vis(e) && (e.innerText || '').trim() === '无需标注'
+            );
+        })()"""))
+
     def set_declaration(self):
+        # 2026-12 新版企鹅号：自主声明（含AI生成内容选项）已直接平铺在表单内，无需弹窗
+        if self._has_inline_decl():
+            done = self.ev("""(() => {
+                const p = window.__qe.panel();
+                const el = [...p.querySelectorAll('[role="radiogroup"] [role="radio"]')].find(
+                  e => window.__qe.vis(e) && (e.innerText || '').trim() === '无需标注'
+                );
+                if (!el) return 'no';
+                if (el.getAttribute('aria-checked') === 'true') return 'ok';
+                el.scrollIntoView({block: 'center'});
+                el.click();
+                return 'clicked';
+            })()""")
+            if done == "ok":
+                return
+            if done != "clicked":
+                raise PrepError("页内自主声明里找不到「无需标注」")
+            self.sleep(0.3)
+            ok = self.ev("""(() => {
+                const p = window.__qe.panel();
+                const el = [...p.querySelectorAll('[role="radiogroup"] [role="radio"]')].find(
+                  e => window.__qe.vis(e) && (e.innerText || '').trim() === '无需标注'
+                );
+                return !!(el && el.getAttribute('aria-checked') === 'true');
+            })()""")
+            if not ok:
+                raise PrepError("页内自主声明「无需标注」没选上")
+            return
         if self._form_text_has("作者声明：无需标注"):
             return
         self.click_text("添加内容自主声明")
@@ -506,6 +559,9 @@ class Runner:
     # ---------------- 5. AI 生成声明 ----------------
     def set_ai_declaration(self):
         if self._form_text_has("已完成AI生成素材声明"):
+            return
+        # 2026-12 新版企鹅号：「含AI生成内容」已并入页内自主声明单选组，选了「无需标注」即代表非 AI，不再有「进行补充」弹窗
+        if self._has_inline_decl():
             return
         r = self.ev("""(() => { const a = [...document.querySelectorAll('a')].find(e => window.__qe.vis(e) && (e.innerText||'').trim().startsWith('进行补充'));
             if (!a) return 'no'; a.scrollIntoView({block:'center'}); a.click(); return 'ok'; })()""")
@@ -526,10 +582,11 @@ class Runner:
 
     # ---------------- 一批 ----------------
     def set_title(self, new: str, orig: str = "") -> None:
-        """把当前这条的标题改成 new(标题框是 contenteditable 的 span:真鼠标点进去、Ctrl+A、打字)。
+        """把当前这条的标题改成 new(兼容新版 <input> 和旧版 contenteditable:真鼠标点进去、Ctrl+A、打字)。
         用户 2026-10-18:标题里的乱码尾巴 / @ 那段删掉再发(教育号不改员工的文件名,在罐头里改)。"""
-        xy = self.ev("""(() => { const t = [...document.querySelectorAll('.omui-inputautogrowing__inner')].find(e => window.__qe.vis(e));
-            if (!t || !t.isContentEditable) return null; t.scrollIntoView({block: 'center'}); const b = t.getBoundingClientRect();
+        xy = self.ev("""(() => { const t = window.__qe.titleEl();
+            if (!t || !(t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return null;
+            t.scrollIntoView({block: 'center'}); const b = t.getBoundingClientRect();
             return [b.left + Math.min(20, b.width / 2), b.top + b.height / 2]; })()""")
         if not xy:
             raise PrepError("找不到标题框")
@@ -541,8 +598,7 @@ class Runner:
         self.sleep(0.5)
         self.page.key("Tab", 9)                          # 离开标题框,让页面记下来
         self.sleep(0.5)
-        got = self.ev("""(() => { const t = [...document.querySelectorAll('.omui-inputautogrowing__inner')].find(e => window.__qe.vis(e));
-            return t ? t.innerText.trim() : ''; })()""")
+        got = self.ev("window.__qe.titleVal()")
         if got != new:
             raise PrepError(f"标题没改上(要「{new}」,框里是「{got}」)")
         if orig:
@@ -713,7 +769,9 @@ class Runner:
         btn = self.ev("""(() => { const b = [...document.querySelectorAll('button')].filter(e => window.__qe.vis(e) && e.innerText.trim() === '定时发布').pop();
             if (!b) return null; b.scrollIntoView({block: 'nearest'}); const x = b.getBoundingClientRect(); return [x.left + x.width / 2, x.top + x.height / 2]; })()""")
         if not btn:
-            raise PrepError("找不到「定时发布」按钮")
+            if self._has_inline_sched():
+                return self._schedule_all_inline(titles, when, confirm=confirm)
+            raise PrepError("找不到「定时发布」按钮或开关")
         for dx in (-30, -10, 0):                        # 鼠标慢慢移上去,菜单才弹出来(和「发布」一样)
             self.page.cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": btn[0] + dx, "y": btn[1]})
             self.sleep(0.3)
@@ -782,9 +840,86 @@ class Runner:
                 return "ok"
         raise PrepError("点完定时发布 3 分钟还没看到结果(发布页上视频还在),请你看一眼")
 
-    def _set_sched_time(self, when):
-        """在「定时发布」框里选日期、选时间(2026-10-17 实测):
-        点框里的时间 → 弹出选时间的小框(日历 + 时:分 +「清空 / 确定」),常开在窗口下边看不见、网页又被大框锁着滚不动 →
+    def _has_inline_sched(self) -> bool:
+        return bool(self.ev("""(() => {
+            const p = window.__qe.panel();
+            return [...p.querySelectorAll('.omui-form__group')].some(
+              e => window.__qe.vis(e) && (e.innerText || '').trim().startsWith('定时发布') && !!e.querySelector('.omui-switch')
+            );
+        })()"""))
+
+    def _toggle_inline_sched(self, want_on: bool) -> None:
+        r = self.ev(f"""(() => {{
+            const p = window.__qe.panel();
+            const g = [...p.querySelectorAll('.omui-form__group')].find(
+              e => window.__qe.vis(e) && (e.innerText || '').trim().startsWith('定时发布')
+            );
+            const sw = g && g.querySelector('.omui-switch');
+            if (!sw) return 'no';
+            sw.scrollIntoView({{block: 'center'}});
+            const on = sw.className.includes('is--active') || sw.className.includes('checked');
+            if (on === {'true' if want_on else 'false'}) return 'ok';
+            sw.click();
+            return 'clicked';
+        }})()""")
+        if r == "no":
+            raise PrepError("表单里找不到「定时发布」开关")
+        if r == "clicked":
+            self.sleep(0.5)
+
+    def _schedule_all_inline(self, titles: list[str], when, confirm: bool = True) -> str:
+        """2026-12 新版企鹅号定时发布：每条视频各自在「更多设置 → 定时发布」打开开关并选定同一时间，
+        逐条核对准确无误后，再点底部「发布 → 全部发布」一起提交定时。"""
+        want = when.strftime("%Y-%m-%d %H:%M")
+        touched: list[str] = []
+        try:
+            for t in titles:
+                self._chk()
+                self.ensure_visible()
+                self.select_tab(t)
+                self._toggle_inline_sched(True)
+                touched.append(t)
+                self.wait("""(() => {
+                    const p = window.__qe.panel();
+                    const g = [...p.querySelectorAll('.omui-form__group')].find(
+                      e => window.__qe.vis(e) && (e.innerText || '').trim().startsWith('定时发布')
+                    );
+                    return !!(g && g.querySelector('.omui-datepicker-input input'));
+                })()""", 8, "「定时发布」时间输入框")
+                self._set_sched_time(when, in_dialog=False)
+                got = self.ev("""(() => {
+                    const p = window.__qe.panel();
+                    const g = [...p.querySelectorAll('.omui-form__group')].find(
+                      e => window.__qe.vis(e) && (e.innerText || '').trim().startsWith('定时发布')
+                    );
+                    const i = g && g.querySelector('.omui-datepicker-input input');
+                    return i ? (i.value || '').trim() : '';
+                })()""")
+                if got != want:
+                    raise PrepError(f"「{t[:18]}」定时时间没填对(要 {want},框里是「{got}」)")
+            self.log(f"这批 {len(titles)} 条的定时时间都已填好并核对无误:{want}")
+        except Exception:
+            for t in touched:
+                try:
+                    self.select_tab(t)
+                    self._toggle_inline_sched(False)
+                except Exception:
+                    pass
+            raise
+        if not confirm:
+            for t in touched:
+                try:
+                    self.select_tab(t)
+                    self._toggle_inline_sched(False)
+                except Exception:
+                    pass
+            return "checked"
+        # 二次核对：确保最后切回提交前无弹框，再走底部「发布 → 全部发布」提交本批定时
+        return self.publish_all(titles)
+
+    def _set_sched_time(self, when, in_dialog: bool = True):
+        """在「定时发布」框(或新版页内开关)里选日期、选时间(2026-10-17 / 2026-12-07 实测):
+        点时间输入框 → 弹出选时间的小框(日历 + 时:分 +「清空 / 确定」),常开在窗口下边看不见 →
         小框里的东西都用网页里的点击(不用真鼠标)。点日期会把时间变回 00:00,所以先点日期;
         再点「时:分」弹出两列:小时 00~23、分钟 00/05/…/55(5 分钟一档),选好点它的「确定」,最后点小框的「确定」。"""
         if when.minute % 5:
@@ -800,10 +935,24 @@ class Runner:
                 raise PrepError(f"选时间的小框{'关了' if r == 'closed' else '里找不到' + what}")
             self.sleep(0.4)
 
-        inp = self.ev("""(() => { const i = window.__qe.dlg().querySelector('.omui-datepicker-input input'); if (!i) return null;
-            const b = i.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()""")
+        if in_dialog:
+            inp_js = """(() => { const i = window.__qe.dlg().querySelector('.omui-datepicker-input input'); if (!i) return null;
+                const b = i.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()"""
+        else:
+            inp_js = """(() => {
+                const p = window.__qe.panel();
+                const g = [...p.querySelectorAll('.omui-form__group')].find(
+                  e => window.__qe.vis(e) && (e.innerText || '').trim().startsWith('定时发布')
+                );
+                const i = g && g.querySelector('.omui-datepicker-input input');
+                if (!i) return null;
+                i.scrollIntoView({block: 'center'});
+                const b = i.getBoundingClientRect();
+                return [b.left + b.width / 2, b.top + b.height / 2];
+            })()"""
+        inp = self.ev(inp_js)
         if not inp:
-            raise PrepError("定时发布的框里找不到时间输入框")
+            raise PrepError("定时发布里找不到时间输入框")
         self.page.click_xy(*inp)
         self.wait(f"!!{panel}", 5, "选时间的小框")
         self.sleep(0.3)
