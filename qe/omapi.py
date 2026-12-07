@@ -20,7 +20,7 @@ import requests
 
 AUTH = "https://auth.om.qq.com/omoauth2/accesstoken"
 API = "https://api.om.qq.com"
-TRUNK = 4 * 1024 * 1024          # 一片 4MB(上限 500MB):约每秒回报一次真实上传 MB 进度,断网重传代价也更小
+TRUNK = 8 * 1024 * 1024          # 一片 8MB(上限 500MB):比 4MB 少一半请求往返延迟,进度条依然顺滑,断网重传代价也很小
                                  # 100MB 一片要传三分钟进度才跳一次,用户以为卡死了;小片进度勤、断网只重传这一片
 TRUNK_TRIES = 3                  # 一片因为网络没传上(没收到平台回话),原地重传几次
 
@@ -257,16 +257,25 @@ class Client:
 
     def send(self, path: str, title: str, cat: int, on_progress=None, stop=None, log=None,
              self_declare: int | None = 0, aigc: str = "2", before_publish=None, cover: str = "",
-             cover_upload=None) -> dict:
+             cover_upload=None, upload_sem=None) -> dict:
         """整条:传 → vid → 发 → 等结果。返回 {"vid","article_id","transaction_id","status"}。
         status:「成功」/「处理中」(平台已收下,还在处理)。
         cover:要传的封面图(空 = 不传,平台自己截);cover_upload(图) → 图片地址(omcover.upload)。
         传不上 / 平台不收不耽误发,原因放在返回的 "cover" 里。
         before_publish(vid):真正调发布接口前调一下(界面先记一笔「发布中」,程序中途关掉也不会再发)。
+        upload_sem:可选上传并发信号量,只在真正上传视频数据时占用,传完进等 vid/发接口/挪归档时立刻释放让带宽给下一条。
         发布请求发出去后没收到回话 → 抛 Unknown;平台已收下、之后查进度出错 → 不算失败,返回「处理中」。"""
         say = log or self.log
-        say("上传中")
-        tid = self.upload(path, on_progress=on_progress, stop=stop)
+        if upload_sem is not None:
+            say("排队上传")
+            with upload_sem:
+                if stop and stop():
+                    raise Stopped("停下了")
+                say("上传中")
+                tid = self.upload(path, on_progress=on_progress, stop=stop)
+        else:
+            say("上传中")
+            tid = self.upload(path, on_progress=on_progress, stop=stop)
         say("等企鹅号拿vid")
         vid = self.wait_vid(tid, stop=stop)
         if stop and stop():

@@ -901,7 +901,7 @@ def _publish_batch(
     key_errors: list[dict[str, Any]] = []
 
     slock = state_lock or threading.Lock()
-    upsem = threading.Semaphore(6)
+    upsem = threading.Semaphore(8)
     total = len(videos_to_send)
     started_cnt = [0]
     lan_broken = threading.Event()
@@ -956,6 +956,9 @@ def _publish_batch(
             return
 
         last_ts = [0.0]
+        pub_lock = threading.Lock()
+        pub_last = [0.0]
+        pub_pace = (min(float(gap), max(1.0, float(gap) / per_acc)) if (gap > 0 and per_acc > 1) else 0.0)
 
         def _wait_gap() -> bool:
             if gap <= 0 or last_ts[0] <= 0:
@@ -1002,6 +1005,13 @@ def _publish_batch(
             rid: dict[str, Any] = {}
 
             def begin(vid, _v=v, _rid=rid):
+                if pub_pace > 0:
+                    with pub_lock:
+                        while time.time() < pub_last[0] + pub_pace:
+                            if (stopped and stopped()) or lan_broken.is_set():
+                                raise omapi.Stopped("停下了")
+                            sleep_fn(min(0.15, max(0.02, (pub_last[0] + pub_pace) - time.time())))
+                        pub_last[0] = time.time()
                 got = rec.try_begin(_v, f"vid={vid}", day=day_iso, cap=cap_of.get(nick))
                 if got == -1:
                     raise _QuotaFull()
@@ -1077,6 +1087,8 @@ def _publish_batch(
                 }
                 if _fn_accepts(cl.send, "on_progress"):
                     send_kw["on_progress"] = _on_up_prog
+                if _fn_accepts(cl.send, "upload_sem"):
+                    send_kw["upload_sem"] = upsem
                 r = cl.send(v.path, v.title.strip(), cat, **send_kw)
             except omapi.Stopped:
                 _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "已停止"}, deps)
@@ -1181,33 +1193,52 @@ def _publish_batch(
             _upd_acc(nick, status="running", stage=stage_short, detail=f"已发：《{v.title[:22]}》", sent_delta=1)
             return "ok"
 
-        def _send_sem(v: apisrc.ApiVideo) -> str:
-            with upsem:
-                return _send_one(v)
-
         pos = 0
-        while pos < len(acc_vs):
-            if (stopped and stopped()) or lan_broken.is_set():
-                break
-            left_acc = plan.left_today(rec, st, nick, day=day_iso)
-            if left_acc == 0:
+        if per_acc <= 1:
+            while pos < len(acc_vs):
+                if (stopped and stopped()) or lan_broken.is_set():
+                    break
+                left_acc = plan.left_today(rec, st, nick, day=day_iso)
+                if left_acc == 0:
+                    with slock:
+                        for rv in acc_vs[pos:]:
+                            quota_skipped.append({"account": nick, "title": rv.title})
+                    break
+                if pos > 0 and not _wait_gap():
+                    break
+                res1 = _send_one(acc_vs[pos])
+                pos += 1
+                last_ts[0] = time.time()
+                if res1 in ("fatal", "stop", "quota"):
+                    break
+        else:
+            from concurrent.futures import FIRST_COMPLETED, wait as _wait_futs
+            need_acc = plan.left_today(rec, st, nick, day=day_iso)
+            okc = 0
+            pending: set = set()
+            halted = False
+            with ThreadPoolExecutor(per_acc) as gex:
+                while True:
+                    while (not halted and not (stopped and stopped()) and not lan_broken.is_set()
+                           and pos < len(acc_vs)
+                           and len(pending) < per_acc
+                           and (need_acc is None or okc + len(pending) < need_acc)):
+                        pending.add(gex.submit(_send_one, acc_vs[pos]))
+                        pos += 1
+                    if not pending:
+                        break
+                    done_futs, pending = _wait_futs(pending, return_when=FIRST_COMPLETED)
+                    for f in done_futs:
+                        r1 = f.result()
+                        if r1 in ("ok", "unsure"):
+                            okc += 1
+                        elif r1 in ("fatal", "stop", "quota"):
+                            halted = True
+            if (not halted and not (stopped and stopped()) and not lan_broken.is_set()
+                    and pos < len(acc_vs) and need_acc is not None and okc >= need_acc):
                 with slock:
                     for rv in acc_vs[pos:]:
                         quota_skipped.append({"account": nick, "title": rv.title})
-                break
-            if pos > 0 and not _wait_gap():
-                break
-            gsize = per_acc if left_acc is None else min(per_acc, max(1, left_acc))
-            grp = acc_vs[pos:pos + gsize]
-            pos += len(grp)
-            if len(grp) == 1:
-                res_list = [_send_sem(grp[0])]
-            else:
-                with ThreadPoolExecutor(len(grp)) as gex:
-                    res_list = list(gex.map(_send_sem, grp))
-            last_ts[0] = time.time()
-            if "fatal" in res_list or "stop" in res_list or "quota" in res_list:
-                break
 
     workers = max(1, min(par, len(by_acc)))
     if workers == 1:

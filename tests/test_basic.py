@@ -10260,6 +10260,100 @@ def test_entertainment_api_category(tmp: Path):
     rec.close()
 
 
+def test_sliding_window_and_upload_sem(tmp: Path):
+    """提速优化(2026-12-07):8MB分片 + upload_sem只在上传阶段占坑 + 滑动窗口不等最慢那条 + 精准额度闸。"""
+    print("\n[提速优化:8MB分片 + 窄锁 + 滑动窗口流水线]")
+    import threading
+    from unittest import mock
+    from qe import apiacc, autopilot, omapi
+    from qe.config import Settings
+    from qe.records import Records
+    from qe.apisrc import ApiVideo
+
+    # 1) TRUNK 提升到 8MB
+    check(omapi.TRUNK == 8 * 1024 * 1024, f"上传分片为 8MB -> {omapi.TRUNK}")
+
+    # 2) upload_sem 只锁 upload 阶段，进入 wait_vid / before_publish / publish 前已释放
+    sem = threading.Semaphore(1)
+    states = {}
+    cl = omapi.Client("cid", "sec")
+    vp = tmp / "sem_test.mp4"
+    vp.write_bytes(b"123456")
+
+    def fake_upload(path, on_progress=None, stop=None):
+        states["in_upload_locked"] = not sem.acquire(blocking=False)
+        return "TID1"
+
+    def fake_wait_vid(tid, timeout=300, stop=None):
+        got = sem.acquire(blocking=False)
+        if got:
+            sem.release()
+        states["in_wait_vid_free"] = got
+        return "VID1"
+
+    def fake_publish(vid, title, cat, **k):
+        got = sem.acquire(blocking=False)
+        if got:
+            sem.release()
+        states["in_publish_free"] = got
+        return {"transaction_id": "PT1", "article_id": "A1"}
+
+    with mock.patch.object(cl, "upload", side_effect=fake_upload), \
+         mock.patch.object(cl, "wait_vid", side_effect=fake_wait_vid), \
+         mock.patch.object(cl, "token", return_value="T"), \
+         mock.patch.object(cl, "publish", side_effect=fake_publish), \
+         mock.patch.object(cl, "wait_done", return_value="成功"):
+        r = cl.send(str(vp), "测试标题", 500, upload_sem=sem)
+    check(r["status"] == "成功" and states.get("in_upload_locked")
+          and states.get("in_wait_vid_free") and states.get("in_publish_free"),
+          f"upload_sem 仅在上传时占坑、等vid和发布前已释放 -> {states}")
+
+    # 3) autopilot 滑动窗口：per_acc=2 时，第 1 条慢(0.5s)、后面快(0.06s)，第 3 条必须在第 1 条结束前启动；
+    #    同时额度为 4 条（素材有 5 条）严格只发 4 条，绝不多发！
+    apiacc.save([{"nick": "粉圈安利站", "source_name": "粉圈安利站", "client_id": "c", "secret": apiacc.seal("s"), "category": 500, "enabled": True}])
+    st = Settings(tmp / "st_sw.json")
+    st["api_archive"] = str(tmp / "sw_arc" / "{date}")
+    st["api_per_acc"] = 2
+    st["api_threads"] = 1
+    st["api_interval"] = 0
+    st["api_cover"] = "不传"
+    st["daily_plan"] = [{"cat": "娱乐", "label": "娱乐总发布量", "accounts": {"粉圈安利站": 4}}]
+    rec = Records(tmp / "rec_sw.sqlite")
+    d = tmp / "sw_src" / "粉圈安利站" / "12.7"
+    d.mkdir(parents=True)
+    vs = []
+    for k in range(5):
+        p = d / f"v{k}.mp4"
+        p.write_bytes(b"v")
+        vs.append(ApiVideo(path=str(p), title=f"v{k}", account="粉圈安利站", date="12.7", folder=str(d)))
+
+    ev_log = {}
+    elock = threading.Lock()
+
+    class PipeCl:
+        def send(self, path, title, cat, before_publish=None, upload_sem=None, **kw):
+            t_s = time.time()
+            with elock:
+                ev_log[title] = {"start": t_s}
+            time.sleep(0.5 if title == "v0" else 0.06)
+            if before_publish:
+                before_publish("V")
+            with elock:
+                ev_log[title]["end"] = time.time()
+            return {"vid": "V", "article_id": f"A_{title}", "transaction_id": "T", "status": "成功"}
+
+    accs_by_nick = {a["nick"]: a for a in apiacc.load()}
+    out = autopilot._publish_batch(
+        st, rec, "2026-12-07", accs_by_nick, vs, {}, None, None,
+        deps={"make_client": lambda a: PipeCl()},
+    )
+    check(len(out["published"]) == 4 and len(out["quota_skipped"]) == 1,
+          f"滑动窗口精准控额(5条素材限4条只发4条) -> pub={len(out['published'])}, skip={len(out['quota_skipped'])}")
+    check("v2" in ev_log and "v0" in ev_log and ev_log["v2"]["start"] < ev_log["v0"]["end"],
+          f"不等最慢那条:v2 在 v0 结束前已启动补位 -> v2_start-v0_end={ev_log['v2']['start'] - ev_log['v0']['end']:.3f}s")
+    rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -10380,6 +10474,7 @@ if __name__ == "__main__":
     test_housekeep_and_perf_opts(tmp)
     test_batch_reconcile_schedule(tmp)
     test_entertainment_api_category(tmp)
+    test_sliding_window_and_upload_sem(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

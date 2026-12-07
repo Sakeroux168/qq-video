@@ -4005,7 +4005,7 @@ class ApiTab(QWidget):
         by_acc_vs = {n: [self.videos[i] for i in idx] for n, idx in by_acc.items()}
         gate = {"last": 0.0}
         glock = threading.Lock()
-        upsem = threading.Semaphore(6 if per_acc > 1 else 10 ** 6)       # 所有号加起来同时最多传 6 条(4 个号 × 5 条挤在一起反而慢)
+        upsem = threading.Semaphore(8 if per_acc > 1 else 10 ** 6)       # 全局最多 8 路同时上传视频数据(只锁上传阶段,等处理/归档不占带宽)
         stats = {"ok": 0, "fail": 0, "unsure": 0, "skip": 0, "done": 0, "bad_acc": [], "fails": [], "acc_ok": {}, "nocov": []}
         slock = threading.Lock()
 
@@ -4067,6 +4067,10 @@ class ApiTab(QWidget):
                 emit(-1, f"「{nick}」的分类不对({a.get('category')!r}),先不发 —— 去「设置」里重新「从旧软件搬账号…」")
                 bump("fail", len(idx_vs))
                 return
+            pub_lock = threading.Lock()
+            pub_last = [0.0]
+            pub_pace = (min(gap, max(1.0, gap / per_acc)) if (gap > 0 and per_acc > 1) else 0.0)
+
             def one(k, v, turn=True):
                 """发一条:返回 "ok" / "next"(这条跳过或没发成,接着下一条)/ "stop"(停了)/ "quota"(到规定条数了)/ "fatal"(号的密钥坏了,这个号后面的别发)。"""
                 if stopped():
@@ -4085,6 +4089,13 @@ class ApiTab(QWidget):
                 rid = {}
 
                 def begin(vid, v=v, rid=rid):
+                    if pub_pace > 0:
+                        with pub_lock:
+                            while time.time() < pub_last[0] + pub_pace:
+                                if stopped():
+                                    raise Stopped("停下了")
+                                time.sleep(min(0.15, max(0.02, (pub_last[0] + pub_pace) - time.time())))
+                            pub_last[0] = time.time()
                     cap = cap_of.get(nick)
                     got = _retry(lambda: self.rec.try_begin(v, f"vid={vid}", day=plan.today(), cap=cap))
                     if got == -1:
@@ -4116,7 +4127,7 @@ class ApiTab(QWidget):
                     emit(-1, f"「{v.title}」封面图读不出来({type(e).__name__}),这条用平台截的")
                 try:
                     r = cl.send(v.path, v.title.strip(), cat, stop=stopped, before_publish=begin, cover=cimg,
-                                cover_upload=omcover.upload,
+                                cover_upload=omcover.upload, upload_sem=upsem if per_acc > 1 else None,
                                 on_progress=lambda o, s, v=v: emit(v, f"上传 {o * 100 // max(1, s)}%({o >> 20}/{s >> 20}MB)"),
                                 log=lambda m, v=v: emit(v, m + "…"))
                 except Stopped:
@@ -4208,31 +4219,55 @@ class ApiTab(QWidget):
                 with slock:
                     stats["bad_acc"].append(nick)
             def run1(ki):
-                with upsem:
-                    return "stop" if stopped() else one(ki[0], ki[1], turn=False)
-            # 用户 2026-10-20:发到这个号今天的规定条数就停(need = 还能发几条;None = 不限),没发成的拿下一条补
-            # 用户 2026-10-19:同一个号一次传几条 —— 一组同时传,这组都发完歇「间隔」秒再下一组;所有号加起来同时最多 6 条
+                return "stop" if stopped() else one(ki[0], ki[1], turn=False)
+            # 滑动窗口流水线(2026-12-07 提速优化):
+            # - per_acc == 1:一条一条发(原样);
+            # - per_acc > 1:单号始终保持最多 per_acc 条在跑,任意 1 条跑完立刻补位(不再干等最慢那条也不全员歇 5 秒);
+            #   同号发布接口调用按 pub_pace 错峰,upsem 只锁上传视频字节阶段(最多 8 路),单号也能吃满上行带宽。
             need = left_of.get(nick)
             okc, pos = 0, 0
             try:
-                while pos < len(idx_vs) and (need is None or okc < need):
-                    if stopped():
-                        return
-                    size = per_acc if need is None else min(per_acc, need - okc)
-                    grp = list(enumerate(idx_vs[pos:pos + size], pos))
-                    pos += len(grp)
-                    if per_acc == 1:                           # 一条一条发(原来的样子)
-                        res1 = [one(*grp[0])]
-                    else:
-                        if not wait_turn(stopped):
+                if per_acc == 1:
+                    while pos < len(idx_vs) and (need is None or okc < need):
+                        if stopped():
                             return
-                        with ThreadPoolExecutor(len(grp)) as ex:
-                            res1 = list(ex.map(run1, grp))
-                    okc += res1.count("ok") + res1.count("unsure")
-                    if "fatal" in res1:
+                        r1 = one(pos, idx_vs[pos])
+                        pos += 1
+                        if r1 in ("ok", "unsure"):
+                            okc += 1
+                        elif r1 == "fatal":
+                            fatal_rest(idx_vs[pos:])
+                            return
+                        elif r1 in ("stop", "quota"):
+                            return
+                else:
+                    from concurrent.futures import FIRST_COMPLETED, wait as _wait_futs
+                    pending: set = set()
+                    halted = False
+                    has_fatal = False
+                    with ThreadPoolExecutor(per_acc) as ex:
+                        while True:
+                            while (not halted and not stopped()
+                                   and pos < len(idx_vs)
+                                   and len(pending) < per_acc
+                                   and (need is None or okc + len(pending) < need)):
+                                item = (pos, idx_vs[pos])
+                                pos += 1
+                                pending.add(ex.submit(run1, item))
+                            if not pending:
+                                break
+                            done_futs, pending = _wait_futs(pending, return_when=FIRST_COMPLETED)
+                            for f in done_futs:
+                                r1 = f.result()
+                                if r1 in ("ok", "unsure"):
+                                    okc += 1
+                                elif r1 == "fatal":
+                                    has_fatal = True
+                                    halted = True
+                                elif r1 in ("stop", "quota"):
+                                    halted = True
+                    if has_fatal:
                         fatal_rest(idx_vs[pos:])
-                        return
-                    if "stop" in res1 or "quota" in res1:
                         return
             finally:
                 with slock:
