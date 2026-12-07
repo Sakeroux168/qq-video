@@ -88,11 +88,13 @@ def probe(path: str, ffmpeg: str = "") -> dict:
 
 
 def _target_max_kbps(info: dict | None) -> int:
-    """按原片码率算合理的 VBR 上限（不掉画质且避免 2~3M 原片被硬拉成 6M 虚胖）。"""
-    src_k = int((info or {}).get("kbps") or 0)
+    """按原片码率与帧率算 VBR 上限（搭配 CQ 24：肉眼无损前提下压缩体积、60fps 游戏画面留足余量不发糊）。"""
+    d = info or {}
+    src_k = int(d.get("kbps") or 0)
+    hi = 5500 if float(d.get("fps") or 0) >= 45.0 else 4500
     if src_k <= 0:
-        return 6000
-    return max(3500, min(8000, int(src_k * 1.15)))
+        return hi
+    return max(3000, min(hi, int(src_k * 1.05)))
 
 
 def _gpu_full_mode(ff: str) -> str:
@@ -164,15 +166,15 @@ def is_squarish(info: dict) -> bool:
 
 
 def _cmd(ff: str, src: str, dst: str, nvenc: bool | str, progress: bool = False,
-         max_kbps: int = 6000, fps: float = 30.0) -> list[str]:
-    cap = max(2500, int(max_kbps or 6000))
+         max_kbps: int = 4500, fps: float = 30.0) -> list[str]:
+    cap = max(2500, int(max_kbps or 4500))
     prog = ["-progress", "pipe:1", "-nostats"] if progress else []
     if nvenc == "gpu_pad":
         return [
             ff, "-hide_banner", "-loglevel", "error", "-y",
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src,
             "-vf", "scale_cuda=1080:-2:interp_algo=bicubic,pad_cuda=1080:1920:(ow-iw)/2:(oh-ih)/2:black",
-            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21", "-b:v", "0",
+            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "24", "-b:v", "0",
             "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
             "-c:a", "copy", "-movflags", "+faststart", *prog, dst,
         ]
@@ -185,13 +187,13 @@ def _cmd(ff: str, src: str, dst: str, nvenc: bool | str, progress: bool = False,
             ff, "-hide_banner", "-loglevel", "error", "-y",
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src,
             "-filter_complex", fc, "-map", "[vout]", "-map", "0:a?",
-            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21", "-b:v", "0",
+            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "24", "-b:v", "0",
             "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
             "-c:a", "copy", "-movflags", "+faststart", *prog, dst,
         ]
-    enc = (["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "21", "-b:v", "0",
+    enc = (["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "24", "-b:v", "0",
             "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"] if nvenc
-           else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"])
+           else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"])
     return [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-filter_complex", FILTER,
             *enc, "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", *prog, dst]
 

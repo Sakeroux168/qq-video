@@ -10359,12 +10359,13 @@ def test_vertical_gpu_and_ssd_staging(tmp: Path):
     print("\n[转竖屏提速:自适应码率 + SSD中转 + 全GPU管线]")
     from qe import vertical as V
 
-    # 1) 自适应码率：避免 2M 原片硬拉 6M 虚胖，同时高码率原片不掉画质
-    check(V._target_max_kbps({"kbps": 0}) == 6000
-          and V._target_max_kbps({"kbps": 2200}) == 3500
-          and V._target_max_kbps({"kbps": 4000}) == 4600
-          and V._target_max_kbps({"kbps": 10000}) == 8000,
-          "自适应码率上限精准")
+    # 1) 自适应码率 + CQ 24 肉眼无损压缩：常规 30fps 上限 4500k，60fps 游戏留足 5500k 余量不发糊
+    check(V._target_max_kbps({"kbps": 0}) == 4500
+          and V._target_max_kbps({"kbps": 2200}) == 3000
+          and V._target_max_kbps({"kbps": 4000}) == 4200
+          and V._target_max_kbps({"kbps": 10000}) == 4500
+          and V._target_max_kbps({"kbps": 10000, "fps": 60}) == 5500,
+          "自适应码率上限精准(30fps/60fps分层)")
 
     # 2) 异盘（如 X:\）触发本机 SSD 临时中转，同盘不额外拷贝
     same_tmp = tmp / "_处理中_same.mp4"
@@ -10374,11 +10375,12 @@ def test_vertical_gpu_and_ssd_staging(tmp: Path):
     picked = V._pick_work_tmp(other_src, other_dst)
     check(picked != other_dst and picked.name.startswith("qe_vert_"), f"X 盘自动走本机 SSD 中转 -> {picked}")
 
-    # 3) gpu_overlay 命令含 scale_cuda + overlay_cuda + 保留音轨(-map 0:a?) + 精确帧率
-    cmd_ov = V._cmd("ffmpeg.exe", "in.mp4", "out.mp4", "gpu_overlay", max_kbps=4600, fps=60.0)
+    # 3) gpu_overlay 命令含 scale_cuda + overlay_cuda + CQ 24 + 保留音轨(-map 0:a?) + 精确帧率
+    cmd_ov = V._cmd("ffmpeg.exe", "in.mp4", "out.mp4", "gpu_overlay", max_kbps=4500, fps=60.0)
     cmd_s = " ".join(cmd_ov)
     check("-hwaccel_output_format cuda" in cmd_s and "scale_cuda=1080:-2" in cmd_s
-          and "overlay_cuda=" in cmd_s and "r=60" in cmd_s and "-map 0:a?" in cmd_s and "-maxrate 4600k" in cmd_s,
+          and "overlay_cuda=" in cmd_s and "r=60" in cmd_s and "-map 0:a?" in cmd_s
+          and "-cq 24" in cmd_s and "-maxrate 4500k" in cmd_s,
           f"gpu_overlay 命令完整 -> {cmd_s[:160]}")
 
     # 4) 端到端真转一条 60fps 横屏视频，验证 1080x1920 + 60fps + 音频保留
