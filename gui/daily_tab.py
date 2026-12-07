@@ -75,8 +75,13 @@ class DailyTab(QWidget):
         top.addWidget(b)
         v.addLayout(top)
 
-        self.cards = StatCards([("游戏", "游戏"), ("教育", "教育"), ("动漫", "动漫"), ("影视", "影视"), ("总", "总发布量")],
-                               rings={"游戏": "acc", "教育": "green", "动漫": "orange", "影视": "orange", "总": "acc"})
+        plan_cats = [g.get("cat") for g in plan.plan(self.st) if g.get("cat")]
+        card_cats = list(dict.fromkeys(plan_cats)) if plan_cats else ["游戏", "教育", "动漫", "娱乐"]
+        if "娱乐" not in card_cats and "影视" not in card_cats:
+            card_cats.append("娱乐")
+        ring_map = {"游戏": "acc", "教育": "green", "动漫": "orange", "娱乐": "orange", "影视": "orange", "总": "acc"}
+        self.cards = StatCards([(c, c) for c in card_cats] + [("总", "总发布量")],
+                               rings={c: ring_map.get(c, "acc") for c in card_cats + ["总"]})
         v.addWidget(self.cards)
         hr = QHBoxLayout()
         self.hint = QLabel("")                          # 草图 ③:一个小标签「12 个号还没发够」,鼠标放上去看是哪些

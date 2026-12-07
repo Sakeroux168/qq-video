@@ -10201,6 +10201,65 @@ def test_batch_reconcile_schedule(tmp: Path):
         rec.close()
 
 
+def test_entertainment_api_category(tmp: Path):
+    """娱乐明星 4 个号改走 API（分类 500 明星资讯 + 认 12.7 可发、拦 12.4(待审核)）。"""
+    print("\n[娱乐明星 API 分组与目录规则]")
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from qe import accounts as A, apiacc, apisrc, plan
+    from qe.config import Settings
+    from qe.records import Records
+    from gui.daily_tab import DailyTab
+    from gui.today_tab import TodayTab
+
+    # 1) date_key 认 12.7 可发 / 12.7（可发） / 12.7(可发)，严拦 12.4(待审核) 等阻塞备注
+    check(apisrc.date_key("12.7 可发") == "12.7"
+          and apisrc.date_key("12.7（可发）") == "12.7"
+          and apisrc.date_key("12.7(可发)") == "12.7",
+          "date_key 认「12.7 可发 / 12.7（可发） / 12.7(可发)」")
+    check(apisrc.date_key("12.4(待审核)") == ""
+          and apisrc.date_key("12.7（正在处理）") == ""
+          and apisrc.date_key("12.7(不能用)") == ""
+          and apisrc.date_key("待审核") == "",
+          "date_key 严拦「12.4(待审核) / 正在处理 / 不能用」")
+
+    # 2) 娱乐分组走 API，默认分类 500 明星资讯，可加号并进每日汇总 & 今天页卡片
+    check("娱乐" in plan.API_CATS and "娱乐" not in plan.CZGT_CATS and not A.czgt("娱乐"),
+          "娱乐分组归 API_CATS，不进罐头组")
+    check(apiacc.CATEGORIES.get(500) == "明星资讯" and A.DEFAULT_CATEGORY.get("娱乐") == 500,
+          "官方分类 500 = 明星资讯")
+    st = Settings(tmp / "st_ent.json")
+    rec = Records(tmp / "rec_ent.sqlite")
+    A.add(st, "粉圈安利站", "娱乐", 40, folder="粉圈安利站")
+    acc = apiacc.find("粉圈安利站")
+    check(acc is not None and acc["category"] == 500 and plan.quota_of(st, "粉圈安利站") == 40,
+          f"新增娱乐号默认 category=500、规定 40 -> {acc}")
+
+    # 3) 扫描目录：只拿 12.7 可发，绝不扫 12.4(待审核) 和 待审核
+    root = tmp / "ent_root"
+    (root / "粉圈安利站" / "12.7 可发").mkdir(parents=True)
+    (root / "粉圈安利站" / "12.4(待审核)").mkdir(parents=True)
+    (root / "粉圈安利站" / "待审核").mkdir(parents=True)
+    (root / "粉圈安利站" / "12.7 可发" / "可发视频1.mp4").write_bytes(b"v")
+    (root / "粉圈安利站" / "12.4(待审核)" / "待审视频2.mp4").write_bytes(b"v")
+    (root / "粉圈安利站" / "待审核" / "待审视频3.mp4").write_bytes(b"v")
+    check(apisrc.dates([str(root)], {"粉圈安利站"}) == ["12.7"],
+          f"dates 只出 12.7 -> {apisrc.dates([str(root)], {'粉圈安利站'})}")
+    v127 = apisrc.videos([str(root)], "12.7", {"粉圈安利站"})
+    v124 = apisrc.videos([str(root)], "12.4", {"粉圈安利站"})
+    check([v.title for v in v127] == ["可发视频1"] and v124 == [],
+          f"videos 只出可发视频1、12.4为空 -> {v127}, {v124}")
+
+    # 4) DailyTab & TodayTab 都含「娱乐」卡片
+    dt = DailyTab(st, rec)
+    check("娱乐" in dt.cards.vals, f"每日汇总卡片含娱乐 -> {list(dt.cards.vals)}")
+    tt = TodayTab(st, rec, main=None)
+    check("娱乐" in tt.rings, f"今天页圆环含娱乐 -> {list(tt.rings)}")
+    dt.close()
+    tt.close()
+    rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -10320,6 +10379,7 @@ if __name__ == "__main__":
     test_sharedsync_multi_pc(tmp)
     test_housekeep_and_perf_opts(tmp)
     test_batch_reconcile_schedule(tmp)
+    test_entertainment_api_category(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

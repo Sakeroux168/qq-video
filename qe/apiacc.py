@@ -15,7 +15,7 @@ from ctypes import wintypes
 from .config import data_dir
 
 OLD_DB = r"Z:\测试\企鹅号批量发布\data\qepm.db"
-CATEGORIES = {1604: "网络游戏", 1600: "手机游戏", 1605: "电竞赛事", 401: "动漫周边"}
+CATEGORIES = {1604: "网络游戏", 1600: "手机游戏", 1605: "电竞赛事", 401: "动漫周边", 500: "明星资讯", 501: "饭拍饭制"}
 
 
 class _Blob(ctypes.Structure):

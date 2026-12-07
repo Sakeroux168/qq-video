@@ -260,7 +260,7 @@ def snapshot_accounts(
             })
         elif nick in ready_map:
             rinfo = ready_map[nick]
-            rc = int(rinfo.get("to_send") or 0)
+            rc = int(rinfo.get("to_send") or rinfo.get("estimated_run") or rinfo.get("pending_count") or 0)
             t_val = (sent + rc) if (is_free or q <= 0) else q
             out.append({
                 "account": nick, "status": "waiting", "stage": f"就绪 {rc} 条",

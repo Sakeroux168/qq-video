@@ -10,9 +10,9 @@ import copy
 from . import apiacc
 from . import plan as P
 
-CATS = ("游戏", "动漫", "教育", "影视")
-# 游戏 / 动漫号默认的视频分类(接口要):游戏 = 网络游戏,动漫 = 动漫周边
-DEFAULT_CATEGORY = {"游戏": 1604, "动漫": 401}
+CATS = ("游戏", "动漫", "娱乐", "教育", "影视")
+# 游戏 / 动漫 / 娱乐号默认的视频分类(接口要):游戏 = 网络游戏,动漫 = 动漫周边,娱乐 = 明星资讯
+DEFAULT_CATEGORY = {"游戏": 1604, "动漫": 401, "娱乐": 500}
 
 
 def czgt(cat: str) -> bool:

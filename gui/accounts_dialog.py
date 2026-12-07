@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog
 from qe import accounts as A
 from qe import plan as P
 
-HOW = {"游戏": "接口发", "动漫": "接口发", "教育": "罐头里发", "影视": "罐头里发"}
+HOW = {"游戏": "接口发", "动漫": "接口发", "娱乐": "接口发", "教育": "罐头里发", "影视": "罐头里发"}
 FILM_ROOT = r"X:\2企鹅号视频\高热剧集二创"
 
 
@@ -61,10 +61,10 @@ class AddDialog(QDialog):
         film = cat == "影视"
         self.b_pick.setVisible(film)
         self.e_folder.clear()
-        if cat in ("游戏", "动漫"):
-            self.lab_folder.setText("游戏名" if cat == "游戏" else "动漫名")
-            self.e_folder.setPlaceholderText("比如 CSGO(发完按它分子文件夹)")
-            self.note.setText(f"{cat}号用接口发。素材文件夹照老规矩叫「游戏名--号名」,只有一个横杠「…-号名」的也认;\n"
+        if cat in ("游戏", "动漫", "娱乐"):
+            self.lab_folder.setText({"游戏": "游戏名", "动漫": "动漫名", "娱乐": "娱乐号名"}[cat])
+            self.e_folder.setPlaceholderText("比如 粉圈安利站(发完按它分子文件夹)" if cat == "娱乐" else "比如 CSGO(发完按它分子文件夹)")
+            self.note.setText(f"{cat}号用接口发。素材文件夹照老规矩叫「游戏名--号名」或直接叫号名,只有一个横杠「…-号名」的也认;\n"
                               "文件夹里写的名字和号名不一样的,这里直接填完整的文件夹名。\n"
                               "加上以后要扫码取钥匙(用手机登录这个号的企鹅号),取到钥匙才能发。")
         elif cat == "教育":

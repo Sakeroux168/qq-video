@@ -858,7 +858,7 @@ class MainWindow(QMainWindow):
         self.ai_drawer = AssistantView(self.ai_hub, compact=True, on_close=lambda: self.toggle_ai_drawer(False), parent=self)
         self.pages = {"today": self.today, "edu": w, "api": self.api_tab, "daily": self.daily, "records": r, "ai": self.ai_page}
         root, self.nav, self.stack = shell(
-            [("today", "今天", self.today), ("school", "教育 / 影视", w), ("game", "游戏 / 动漫", self.api_tab),
+            [("today", "今天", self.today), ("school", "教育", w), ("game", "游戏 / 动漫 / 娱乐", self.api_tab),
              ("chart", "每日汇总", self.daily), ("table", "数据记录", r), ("chat", "AI 助手", self.ai_page)],
             self.edit_settings, f"第 {APP_VERSION} 版",
             drawer=self.ai_drawer, on_toggle_drawer=self.toggle_ai_drawer,
@@ -3763,7 +3763,7 @@ class MainWindow(QMainWindow):
         f_chk.addRow("", k_long)
         outer.addWidget(g_chk)
 
-        g2 = QGroupBox("接口发(16 个游戏 / 动漫号)")
+        g2 = QGroupBox("接口发(游戏 / 动漫 / 娱乐号)")
         f2 = QFormLayout(g2)
         sp_thr = QSpinBox()
         sp_thr.setRange(1, 5)
@@ -3831,7 +3831,7 @@ class MainWindow(QMainWindow):
         hkl.setContentsMargins(0, 0, 0, 0)
         b_accs = QPushButton("账号管理…")
         b_accs.setObjectName("primary")
-        b_accs.setToolTip("新增账号、改分组(游戏 / 动漫 / 教育 / 影视)、改每天规定几条、去掉不用的号。")
+        b_accs.setToolTip("新增账号、改分组(游戏 / 动漫 / 娱乐 / 教育)、改每天规定几条、去掉不用的号。")
         b_accs.clicked.connect(lambda: (self.manage_accounts(d), e_acc.setPlainText(      # 加了 / 去掉了教育号:框里跟着变
             "\n".join(f"{a['name']}={'、'.join(a.get('aliases') or [])}" for a in self.st["accounts"] if not a.get("dir")))))
         b_accs.setEnabled(not self.api_tab.busy())

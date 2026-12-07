@@ -12,7 +12,7 @@ from qe.config import bj_now
 from gui.widgets import Bar, GLYPH, ICON_FONT, ProbCard, Ring, fade_in, glyph_label, repolish, roll, tok
 
 WEEK = "一二三四五六日"
-CAT_ICON = {"游戏": ("game", "acc"), "教育": ("school", "green"), "动漫": ("movie", "orange"), "影视": ("movie", "green")}
+CAT_ICON = {"游戏": ("game", "acc"), "教育": ("school", "green"), "动漫": ("movie", "orange"), "娱乐": ("movie", "orange"), "影视": ("movie", "green")}
 
 
 class TodayTab(QWidget):
@@ -52,13 +52,13 @@ class TodayTab(QWidget):
         row.addWidget(self.lab_eta)
         v.addLayout(row)
 
-        # 三个圆环:游戏 / 教育 / 动漫,点了去「每日汇总」
+        # 圆环:游戏 / 教育 / 动漫 / 娱乐(没配娱乐组时自动隐藏),点了去「每日汇总」
         self.rings_w = QWidget()
         rl = QHBoxLayout(self.rings_w)
         rl.setContentsMargins(0, 4, 0, 0)
         rl.setSpacing(12)
         self.rings: dict[str, tuple] = {}
-        for cat in ("游戏", "教育", "动漫"):
+        for cat in ("游戏", "教育", "动漫", "娱乐"):
             icon, colkey = CAT_ICON[cat]
             card = QPushButton()
             card.setObjectName("ringCard")
@@ -214,7 +214,11 @@ class TodayTab(QWidget):
         self.lab_sent.setText(f"今天已发 {ta} / {s.get('total_rule', tq)} 条(按发出去的时间算)")
         rrule = s.get("rows_rule") or [q for _l, q, _a in s["rows"]]
         cats = {g["cat"]: (q, a, rq) for g, (_lab, q, a), rq in zip(plan.plan(self.st), s["rows"], rrule)}
-        for cat, (ring, num, lab, _card) in self.rings.items():
+        for cat, (ring, num, lab, card) in self.rings.items():
+            if cat == "娱乐" and cat not in cats:
+                card.hide()
+                continue
+            card.show()
             q, a, rq = cats.get(cat, (0, 0, 0))
             ring.set_value(a / q if q else 0, animate_)
             num.setText(f"{a}<span style='font-size:13px;font-weight:normal;color:{t['mu']}'> / {rq}</span>")
