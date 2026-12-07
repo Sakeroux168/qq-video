@@ -10397,6 +10397,45 @@ def test_vertical_gpu_and_ssd_staging(tmp: Path):
               f"端到端转竖屏 1080x1920 60fps 含音频 -> {inf}")
 
 
+def test_fast_cover_and_async_thumb(tmp: Path):
+    """路子B极速封面预裁 + 教育页异步缩略图不卡顿回归测试。"""
+    print("\n[路子B四比例预裁 + 异步缩略图]")
+    import io
+    import time
+    from PIL import Image
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from qe import cover as C, folders as F
+    import gui.widgets as W
+
+    # 1) render_four_covers 精准生成 4 张目标尺寸 JPEG
+    img_p = tmp / "cov_src.png"
+    im = Image.new("RGB", (1920, 1080), (40, 120, 200))
+    im.save(img_p)
+    v = F.Video(path=str(tmp / "demo.mp4"), title="demo", account="家长小天地", employee="没分人", date="12.7",
+                cover=str(img_p), plan={"cx": 0.3, "cy": 0.4})
+    four = C.render_four_covers(v)
+    expected = {"imgVThreeToFour": (864, 1152), "imgurl": (648, 1152), "img235": (1410, 600), "imgSquare": (1080, 1080)}
+    check(set(four.keys()) == set(expected.keys()), f"4 个键齐全 -> {list(four.keys())}")
+    for k, wh in expected.items():
+        with Image.open(io.BytesIO(four[k])) as cim:
+            check(cim.size == wh and cim.format == "JPEG", f"{k} 尺寸与格式精准 -> {cim.size} {cim.format}")
+
+    # 2) async thumb: 首次非阻塞返回 None，后台读完后命中内存缓存返回 QPixmap
+    W.invalidate_thumb(str(img_p))
+    first = W.thumb(str(img_p))
+    check(first is None, "首次调用非阻塞，立刻返回 None 不卡主线程")
+    t0 = time.time()
+    got = None
+    while time.time() - t0 < 5:
+        app.processEvents()
+        got = W.thumb(str(img_p))
+        if got is not None:
+            break
+        time.sleep(0.02)
+    check(got is not None and not got.isNull(), "后台加载完成后命中内存缓存返回 QPixmap")
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -10519,6 +10558,7 @@ if __name__ == "__main__":
     test_entertainment_api_category(tmp)
     test_sliding_window_and_upload_sem(tmp)
     test_vertical_gpu_and_ssd_staging(tmp)
+    test_fast_cover_and_async_thumb(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

@@ -535,3 +535,62 @@ def image_size(path: str) -> tuple[int, int]:
 
 def exists(p: str) -> bool:
     return bool(p) and os.path.isfile(p)
+
+
+def render_four_covers(v, log=lambda m: None) -> dict[str, bytes]:
+    """按和「预览封面」完全一致的 crop_rect 算法，在内存里一次裁好企鹅号 4 个比例的精准封面 JPEG 字节：
+      - imgVThreeToFour (3:4 -> 864x1152)
+      - imgurl          (9:16 -> 648x1152)
+      - img235          (2.35:1 -> 1410x600)
+      - imgSquare       (1:1 -> 1080x1080)
+    供创作罐头「极速直传封面」使用（跳过裁剪弹框逐张拖拽）。"""
+    import io
+    from PIL import Image, ImageOps
+    upfile = upload_file(v.cover)
+    vfile = upload_file(v.vcover) if getattr(v, "vcover", "") and exists(v.vcover) else ""
+    iw0, ih0 = image_size(upfile)
+    wide = ""
+    plan_main = dict(v.plan or {})
+    if needs_wide(iw0, ih0, plan_main):
+        try:
+            wide = wide_cover(v.cover, plan_main, log=log)
+        except Exception as e:
+            log(f"  ⚠ AI 扩图没成({e}),2.35:1 改成切掉一点头顶")
+            plan_main = dict(plan_main, no_ai=True, ai235=False)
+    specs = (
+        ("imgVThreeToFour", 3.0 / 4.0, (864, 1152), vfile or upfile, (v.vplan if vfile else plan_main)),
+        ("imgurl", 9.0 / 16.0, (648, 1152), vfile or upfile, (v.vplan if vfile else plan_main)),
+        ("img235", 2.35, (1410, 600), wide or upfile, (None if wide else plan_main)),
+        ("imgSquare", 1.0, (1080, 1080), upfile, plan_main),
+    )
+    opened: dict[str, Image.Image] = {}
+    out: dict[str, bytes] = {}
+    try:
+        for key, ratio, target_wh, src_path, pl in specs:
+            im = opened.get(src_path)
+            if im is None:
+                with Image.open(src_path) as raw:
+                    im = ImageOps.exif_transpose(raw).convert("RGB")
+                opened[src_path] = im
+            iw, ih = im.size
+            if key == "img235" and wide and src_path == wide:
+                cropped = im
+            else:
+                tx, ty, bw, bh = crop_rect(iw, ih, ratio, pl)
+                x0 = max(0, int(round(tx)))
+                y0 = max(0, int(round(ty)))
+                x1 = min(iw, max(x0 + 1, int(round(tx + bw))))
+                y1 = min(ih, max(y0 + 1, int(round(ty + bh))))
+                cropped = im.crop((x0, y0, x1, y1))
+            if cropped.size != target_wh:
+                cropped = cropped.resize(target_wh, Image.LANCZOS)
+            buf = io.BytesIO()
+            cropped.save(buf, format="JPEG", quality=92, optimize=True)
+            out[key] = buf.getvalue()
+    finally:
+        for im in opened.values():
+            try:
+                im.close()
+            except Exception:
+                pass
+    return out

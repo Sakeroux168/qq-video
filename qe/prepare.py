@@ -88,6 +88,7 @@ class Runner:
         self.port = ports[0]
         self.page: Page | None = None
         self.account = ""
+        self._covers_set: set[str] = set()               # 本轮由软件亲手设好封面的视频标题(防被企鹅号第1条自动封面误判跳过)
         self._awake_at = 0.0                             # 上次叫醒罐头的时间(最小化了任务不动,2026-10-19)
         self._told_min = False
         # A 放在单独的小哨兵里每秒看一次:主流程卡在「等罐头回话」时也照样能把窗口恢复
@@ -140,7 +141,7 @@ class Runner:
                 v = None
             if v:
                 return v
-            time.sleep(0.5)
+            time.sleep(0.2)
         raise PrepError(f"等不到{what}(等了 {int(timeout)} 秒)")
 
     def click_text(self, text: str, sel: str = "button", in_dialog: bool = False) -> None:
@@ -343,28 +344,142 @@ class Runner:
             if time.time() - last > 30:
                 self.log(f"  「{title[:16]}」还在传…")
                 last = time.time()
-            time.sleep(2)
+            time.sleep(0.7)
         raise PrepError("视频传了 30 分钟还没传完")
 
     # ---------------- 2+3. 封面 ----------------
+    def _set_cover_fast(self, v) -> bool:
+        """路子 B（极速直传）：本地按和预览完全一致的算法裁好 4 张 JPEG → 4 路并发上传企鹅号图库 →
+        调封面组件的 React onChange 一次性填入 4 比例并严格双验（FormRef.submitValue + 页面缩略图）。
+        任一环节不匹配立即返回 False，自动退回页面裁剪弹框，绝不留脏状态。"""
+        import base64
+        import json
+        from . import omcover
+        has_fiber = self.ev("""(() => {
+            const p = window.__qe.panel();
+            const cw = p && (p.querySelector('[class*=coverWrapper]') || p.querySelector('[class*=coverRight]'));
+            if (!cw) return false;
+            const fk = Object.keys(cw).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+            if (!fk) return false;
+            let cur = cw[fk], hasOn = false, hasRef = false;
+            for (let i = 0; i < 15 && cur; i++) {
+                const pr = cur.memoizedProps;
+                if (pr && typeof pr.onChange === 'function' && 'value' in pr) hasOn = true;
+                if (pr && pr.FormRef && pr.FormRef.current && 'submitValue' in pr.FormRef.current) hasRef = true;
+                cur = cur.return;
+            }
+            return hasOn && hasRef;
+        })()""")
+        if not has_fiber:
+            return False
+        try:
+            four = C.render_four_covers(v, log=self.log)
+        except Exception as e:
+            self.log(f"  (本地预裁封面失败:{e},改走页面裁剪)")
+            return False
+        payload = {k: base64.b64encode(b).decode("ascii") for k, b in four.items()}
+        up_js = """(async (items, fields, url) => {
+          const uploadOne = async ([key, b64]) => {
+            const bin = atob(b64); const u8 = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+            const fd = new FormData();
+            for (const k in fields) fd.append(k, fields[k]);
+            fd.append('file', new Blob([u8], {type: 'image/jpeg'}), key + '.jpg');
+            const r = await fetch(url, {method: 'POST', body: fd, credentials: 'include'});
+            const txt = await r.text();
+            if (r.status !== 200) throw new Error(key + ' HTTP ' + r.status);
+            const j = JSON.parse(txt);
+            if (String(j.code) !== '0') throw new Error(key + ' code ' + j.code);
+            const u = (j.data && j.data.url && j.data.url.url) || '';
+            if (!u || !u.startsWith('http')) throw new Error(key + ' no url');
+            return [key, u];
+          };
+          try {
+            const pairs = await Promise.all(Object.entries(items).map(uploadOne));
+            const poster = Object.fromEntries(pairs);
+            const p = window.__qe.panel();
+            const cw = p && (p.querySelector('[class*=coverWrapper]') || p.querySelector('[class*=coverRight]'));
+            const fk = cw && Object.keys(cw).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+            if (!fk) return {ok: false, err: 'no fiber'};
+            let cur = cw[fk], fn = null;
+            for (let i = 0; i < 15 && cur; i++) {
+              const pr = cur.memoizedProps;
+              if (pr && typeof pr.onChange === 'function' && 'value' in pr) { fn = pr.onChange; break; }
+              cur = cur.return;
+            }
+            if (!fn) return {ok: false, err: 'no onChange'};
+            fn(poster);
+            return {ok: true, poster};
+          } catch (e) {
+            return {ok: false, err: String(e)};
+          }
+        })(%s, %s, %s)""" % (json.dumps(payload), json.dumps(omcover.FIELDS), json.dumps(omcover.UPLOAD))
+        try:
+            res = self.page.ev(up_js, timeout=45)
+        except CdpError as e:
+            self.log(f"  (极速直传封面超时/出错:{e},改走页面裁剪)")
+            return False
+        if not isinstance(res, dict) or not res.get("ok"):
+            self.log(f"  (极速直传未生效:{(res or {}).get('err', '')},改走页面裁剪)")
+            return False
+        poster = res["poster"]
+        self.sleep(0.3)
+        verified = self.ev("""((want) => {
+            const p = window.__qe.panel();
+            const cw = p && (p.querySelector('[class*=coverWrapper]') || p.querySelector('[class*=coverRight]'));
+            if (!cw) return false;
+            const fk = Object.keys(cw).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+            let cur = fk ? cw[fk] : null, sv = null;
+            for (let i = 0; i < 15 && cur; i++) {
+                if (cur.memoizedProps && cur.memoizedProps.FormRef && cur.memoizedProps.FormRef.current) {
+                    sv = cur.memoizedProps.FormRef.current.submitValue; break;
+                }
+                cur = cur.return;
+            }
+            if (!sv || !sv.poster) return false;
+            for (const [k, u] of Object.entries(want)) {
+                if (sv.poster[k] !== u) return false;
+            }
+            const urls = new Set(Object.values(want));
+            const shown = [...p.querySelectorAll('img')].filter(i => window.__qe.vis(i) && urls.has(i.src)).length;
+            return shown >= 3;
+        })(%s)""" % json.dumps(poster))
+        if not verified:
+            self.log("  (极速直传校验未通过,自动退回页面裁剪)")
+            return False
+        self._covers_set.add(v.title)
+        self.shot(f"极速封面_{v.title[:8]}")
+        self.log("  封面:3:4、9:16、2.35:1、1:1 已按调整位置极速直传 ⚡")
+        return True
+
     def set_cover(self, v):
         if not C.exists(v.cover):
             raise PrepError("没有封面图")
-        if self._cover_done():
+        if self._cover_done(v.title):
             self.log("  封面已经设好了,跳过")
+            return
+        if self._set_cover_fast(v):
             return
         upfile = C.upload_file(v.cover)
         vfile = C.upload_file(v.vcover) if getattr(v, "vcover", "") and C.exists(v.vcover) else ""
         if upfile != v.cover:
             self.log("  封面图太小,放大了再传(会有点糊,最好让员工出大一点的图)")
         first = vfile or upfile                             # 竖的比例在前(3:4 先来):有竖图就先传竖图
-        r = self.ev("""(() => { const b = [...document.querySelectorAll('button[class*=commonThumb]')].find(e => window.__qe.vis(e));
-            if (!b) return 'no'; b.scrollIntoView({block:'center'}); b.click(); return 'ok'; })()""")
+        r = self.ev("""(() => {
+            const p = window.__qe.panel();
+            const b = [...p.querySelectorAll('button[class*=commonThumb]')].find(e => window.__qe.vis(e));
+            if (b) { b.scrollIntoView({block:'center'}); b.click(); return 'ok'; }
+            const rpl = [...p.querySelectorAll('[class*=coverRight] button, [class*=coverWrapper] button')].find(
+                e => window.__qe.vis(e) && /更换|替换|修改|重新/.test((e.innerText||'').trim())
+            );
+            if (rpl) { rpl.scrollIntoView({block:'center'}); rpl.click(); return 'ok'; }
+            return 'no';
+        })()""")
         if r != "ok":
             raise PrepError("找不到封面按钮")
         self.wait("(() => { const d = window.__qe.dlg(); return d && d.innerText.includes('本地上传'); })()", 15, "封面弹框")
         self.click_text("本地上传", sel="*", in_dialog=True)
-        self.sleep(1)
+        self.wait("(() => [...document.querySelectorAll('input[type=file]')].some(i => (i.accept||'').includes('image') && i.closest('.omui-dialog') && window.__qe.vis(i.closest('.omui-dialog'))))()", 8, "封面上传框")
         idx = self.ev("""[...document.querySelectorAll('input[type=file]')].findIndex(i => (i.accept||'').includes('image') && i.closest('.omui-dialog') && window.__qe.vis(i.closest('.omui-dialog')))""")
         if idx is None or idx < 0:
             raise PrepError("封面弹框里找不到传图片的地方")
@@ -372,7 +487,7 @@ class Runner:
         self.page.set_files("input[type=file]", [first], index=int(idx))
         end = time.time() + 60
         while True:
-            self.sleep(0.6)
+            self.sleep(0.3)
             st = self.ev("""((n0) => { if ((document.body.innerText.match(/封面图尺寸过小/g) || []).length > n0) return 'small';
                 const d = window.__qe.dlg(); return d && [...d.querySelectorAll('button')].some(b => window.__qe.vis(b) && b.innerText.trim() === '下一步') ? 'ok' : ''; })(%d)""" % small0)
             if st == "ok":
@@ -383,7 +498,7 @@ class Runner:
                 raise PrepError("等不到封面图传上去(60 秒)")
         self.click_text("下一步", in_dialog=True)
         self.wait("(() => { const d = window.__qe.dlg(); return d && !!d.querySelector('ezimage-cropper'); })()", 20, "裁剪页")
-        self.sleep(1.2)
+        self.sleep(0.5)
         iw, ih = C.image_size(upfile)
         # 2.35:1 下面有「标题区域」:大头照挪框也躲不开 → 这一个比例「更换当前封面」换成专用图(脸在标题区上面),后面的比例再换回原图
         wide = ""
@@ -425,7 +540,7 @@ class Runner:
                 x0, y0, x1, y1 = C.box_drag(info["canvas"], iw, ih, ratio, plan)
                 if abs(x1 - x0) > 1 or abs(y1 - y0) > 1:
                     self.page.drag(x0, y0, x1, y1)
-                    self.sleep(0.6)
+                    self.sleep(0.25)
             done.append(info["tag"] or "?")
             self.shot(f"裁剪_{info['tag'].replace(':', 'x')}_{v.title[:8]}")
             last = self.ev("(() => [...window.__qe.dlg().querySelectorAll('button')].some(b => window.__qe.vis(b) && b.innerText.trim() === '完成'))()")
@@ -435,7 +550,7 @@ class Runner:
             self.click_text("下一步", in_dialog=True)
             self.wait("((t) => { const s = window.__qe.dlg().querySelector('ezimage-cropper').shadowRoot; const on = s.querySelector('.preview__option-item.radio-checked');"
                       " return on && ((on.querySelector('.preview__img-tag')||{}).innerText||'').trim() !== t; })(%r)" % info["tag"], 10, "下一个比例")
-            self.sleep(0.8)
+            self.sleep(0.35)
         else:
             raise PrepError("裁剪一直没到「完成」")
         self.wait("!window.__qe.dlg()", 90, "封面裁好(弹框关掉)")
@@ -443,6 +558,7 @@ class Runner:
         self.wait("((tags) => { const p = window.__qe.panel(); const t = (p || document.body).innerText || '';"
                   " return tags.every(x => !x || t.includes(x)); })(%s)"
                   % _js_list([x for x in done if x != "?"]), 30, "封面出现在页面上")
+        self._covers_set.add(v.title)
         self.log(f"  封面:{'竖的比例用竖屏图,' if vfile else ''}{'、'.join(done)} 都对好了")
 
     def _replace_current(self, file: str):
@@ -495,13 +611,21 @@ class Runner:
         """页面上现在有几条「封面图尺寸过小」(提示会留一会儿:只认传完以后新冒出来的)。"""
         return int(self.ev("(document.body.innerText.match(/封面图尺寸过小/g) || []).length") or 0)
 
-    def _cover_done(self) -> bool:
-        """这条的封面已经设过了(封面那一栏里有带比例字样的小图,没有待添加的大 + 号)。"""
-        return bool(self.ev("""(() => { const p = window.__qe.panel(); if (!p) return false;
+    def _cover_done(self, title: str = "") -> bool:
+        """这条的封面已经由咱们设过了(防止第 1 条被企鹅号「智能推荐封面图」塞入同一张默认帧而误判跳过)。"""
+        if title and title in self._covers_set:
+            return True
+        return bool(self.ev("""(() => {
+            const p = window.__qe.panel(); if (!p) return false;
             const plus = [...p.querySelectorAll('button[class*=commonThumb]')].some(
               e => window.__qe.vis(e) && (e.classList.contains('omui-button--add') || !e.querySelector('img'))
             );
-            return !plus && (p.innerText || '').includes('3:4'); })()"""))
+            if (plus || !(p.innerText || '').includes('3:4')) return false;
+            const cwrap = p.querySelector('[class*=coverRight]') || p;
+            const uniq = new Set([...cwrap.querySelectorAll('img')].filter(i => window.__qe.vis(i) && /^https?:/.test(i.src || '')).map(i => i.src));
+            // 企鹅号「智能推荐封面图」会把 4 个框全填成同一个 URL(uniq.size <= 1)，这种绝不算已设好！
+            return uniq.size >= 2;
+        })()"""))
 
     # ---------------- 4. 自主声明 ----------------
     def _has_inline_decl(self) -> bool:
@@ -591,13 +715,13 @@ class Runner:
         if not xy:
             raise PrepError("找不到标题框")
         self.page.click_xy(*xy)
-        self.sleep(0.3)
+        self.sleep(0.15)
         for typ in ("keyDown", "keyUp"):
             self.page.cmd("Input.dispatchKeyEvent", {"type": typ, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2})
         self.page.cmd("Input.insertText", {"text": new})
-        self.sleep(0.5)
+        self.sleep(0.2)
         self.page.key("Tab", 9)                          # 离开标题框,让页面记下来
-        self.sleep(0.5)
+        self.sleep(0.2)
         got = self.ev("window.__qe.titleVal()")
         if got != new:
             raise PrepError(f"标题没改上(要「{new}」,框里是「{got}」)")
@@ -716,8 +840,8 @@ class Runner:
             raise PrepError("找不到「发布」按钮")
         for dx in (-30, -10, 0):                        # 鼠标慢慢移上去,菜单才弹出来
             self.page.cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": btn[0] + dx, "y": btn[1]})
-            self.sleep(0.3)
-        self.sleep(0.8)
+            self.sleep(0.15)
+        self.sleep(0.4)
         menu = self.ev("""(() => { const b = [...document.querySelectorAll('button.tool_batch_publish,button')].find(e => window.__qe.vis(e) && e.innerText.trim() === '全部发布');
             if (!b) return null; const x = b.getBoundingClientRect(); return [x.left + x.width / 2, x.top + x.height / 2]; })()""")
         if len(titles) > 1 and not menu:
@@ -865,7 +989,7 @@ class Runner:
         if r == "no":
             raise PrepError("表单里找不到「定时发布」开关")
         if r == "clicked":
-            self.sleep(0.5)
+            self.sleep(0.25)
 
     def _schedule_all_inline(self, titles: list[str], when, confirm: bool = True) -> str:
         """2026-12 新版企鹅号定时发布：每条视频各自在「更多设置 → 定时发布」打开开关并选定同一时间，
@@ -933,7 +1057,7 @@ class Runner:
                 return 'ok'; }})()""")
             if r != "ok":
                 raise PrepError(f"选时间的小框{'关了' if r == 'closed' else '里找不到' + what}")
-            self.sleep(0.4)
+            self.sleep(0.18)
 
         if in_dialog:
             inp_js = """(() => { const i = window.__qe.dlg().querySelector('.omui-datepicker-input input'); if (!i) return null;

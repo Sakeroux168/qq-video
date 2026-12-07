@@ -3,7 +3,7 @@
 「全部 / 要处理 / 能发 / 已发」Segmented、进度圆环 Ring、数字滚动 roll、明细展开收起 slide、
 列表里的彩色状态胶囊 PillDelegate、左边导航(图标 + 文字 + 红点数字)、开场动画 Splash。
 颜色在 gui/theme.py(QSS 按 objectName 配;自己画的用 theme.cur()),这里只管摆和动。"""
-from PySide6.QtCore import (QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal)
+from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal)
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QMenu,
                                QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout,
@@ -1023,34 +1023,117 @@ class EduTreeDelegate(QStyledItemDelegate):
 
 
 _THUMBS: dict = {}
+_THUMBS_PENDING: set = set()
+_THUMB_LOADER = None
 THUMB = Qt.ItemDataRole.UserRole + 5                   # 表格第一列存封面图的路径(画小图用)
 
 
-def thumb(path: str, maxw: int = 60, maxh: int = 48):
-    """封面小图(读一次记着;文件变了重读)。读不出来返回 None。"""
-    import os
-    from PySide6.QtGui import QImageReader
-    try:
-        key = (path, os.path.getmtime(path), maxw, maxh)
-    except OSError:
-        return None
-    pm = _THUMBS.get(key)
-    if pm is None:
-        rd = QImageReader(path)
-        sz = rd.size()
-        if not sz.isValid() or sz.width() <= 0:
-            _THUMBS[key] = False
-            return None
-        k = min(maxw / sz.width(), maxh / sz.height()) * 2
-        rd.setScaledSize(QSize(max(1, int(sz.width() * k)), max(1, int(sz.height() * k))))
-        img = rd.read()
-        pm = QPixmap.fromImage(img) if not img.isNull() else False
+class _AsyncThumbLoader(QObject):
+    """后台线程池异步从本机/NAS 读封面并缩放成 QImage，主线程转 QPixmap 并合并重绘，彻底解决教育页滚动卡顿。"""
+    ready = Signal(str, int, int, object)
+
+    def __init__(self):
+        super().__init__()
+        from concurrent.futures import ThreadPoolExecutor
+        import weakref
+        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="qe_thumb")
+        self._views: list = []
+        self._weakref = weakref
+        self._repaint_timer = QTimer(self)
+        self._repaint_timer.setSingleShot(True)
+        self._repaint_timer.setInterval(40)
+        self._repaint_timer.timeout.connect(self._flush_views)
+        self.ready.connect(self._on_ready)
+
+    def watch(self, view):
+        if view is None:
+            return
+        for ref in self._views:
+            if ref() is view:
+                return
+        self._views.append(self._weakref.ref(view))
+
+    def request(self, path: str, maxw: int, maxh: int):
+        key = (path, maxw, maxh)
+        if key in _THUMBS or key in _THUMBS_PENDING:
+            return
+        _THUMBS_PENDING.add(key)
+        self._pool.submit(self._load_one, path, maxw, maxh)
+
+    def _load_one(self, path: str, maxw: int, maxh: int):
+        from PySide6.QtGui import QImageReader
+        img = None
+        try:
+            rd = QImageReader(path)
+            sz = rd.size()
+            if sz.isValid() and sz.width() > 0:
+                k = min(maxw / sz.width(), maxh / sz.height()) * 2
+                rd.setScaledSize(QSize(max(1, int(sz.width() * k)), max(1, int(sz.height() * k))))
+                im = rd.read()
+                if not im.isNull():
+                    img = im
+        except Exception:
+            img = None
+        try:
+            self.ready.emit(path, maxw, maxh, img)
+        except RuntimeError:
+            pass
+
+    def _on_ready(self, path: str, maxw: int, maxh: int, img):
+        key = (path, maxw, maxh)
+        _THUMBS_PENDING.discard(key)
+        pm = QPixmap.fromImage(img) if img is not None else False
         if pm:
             pm.setDevicePixelRatio(2)
-        if len(_THUMBS) > 600:
+        if len(_THUMBS) > 800:
             _THUMBS.clear()
         _THUMBS[key] = pm
-    return pm or None
+        if not self._repaint_timer.isActive():
+            self._repaint_timer.start()
+
+    def _flush_views(self):
+        alive = []
+        for ref in self._views:
+            v = ref()
+            if v is not None:
+                alive.append(ref)
+                try:
+                    vp = v.viewport() if hasattr(v, "viewport") else v
+                    if vp is not None:
+                        vp.update()
+                except RuntimeError:
+                    pass
+        self._views = alive
+
+
+def _thumb_loader() -> _AsyncThumbLoader:
+    global _THUMB_LOADER
+    if _THUMB_LOADER is None:
+        _THUMB_LOADER = _AsyncThumbLoader()
+    return _THUMB_LOADER
+
+
+def invalidate_thumb(path: str = ""):
+    """换封面图或刷新时可按路径清缓存（空串 = 清全部）。"""
+    if not path:
+        _THUMBS.clear()
+        return
+    for k in [k for k in _THUMBS if k[0] == path]:
+        _THUMBS.pop(k, None)
+
+
+def thumb(path: str, maxw: int = 60, maxh: int = 48, view=None):
+    """封面小图（非阻塞）：命中内存缓存立刻返回 QPixmap；未命中先返 None 并丢后台线程读，读完自动刷新表格。"""
+    if not path:
+        return None
+    key = (path, maxw, maxh)
+    pm = _THUMBS.get(key)
+    if pm is not None:
+        return pm or None
+    loader = _thumb_loader()
+    loader.watch(view)
+    loader.request(path, maxw, maxh)
+    return None
 
 
 class EduTableDelegate(QStyledItemDelegate):
@@ -1069,7 +1152,7 @@ class EduTableDelegate(QStyledItemDelegate):
         if status.startswith("已发"):
             painter.setOpacity(0.55)
         x, cy = r.left() + 2, r.center().y()
-        pm = thumb(str(index.data(THUMB) or ""))
+        pm = thumb(str(index.data(THUMB) or ""), view=option.widget)
         box = QRectF(x, cy - 24, 60, 48)
         if pm:
             w, h = pm.width() / pm.devicePixelRatio(), pm.height() / pm.devicePixelRatio()
@@ -1103,7 +1186,7 @@ class EduTableDelegate(QStyledItemDelegate):
 class DailyDelegate(QStyledItemDelegate):
     """每日汇总的表:品类只在每段第一行写(带颜色点),段和段之间一条线;「这天发了」画进度条;「还差」画胶囊。"""
 
-    CAT = {"游戏": "acc", "教育": "green", "动漫": "orange"}
+    CAT = {"游戏": "acc", "教育": "green", "动漫": "orange", "娱乐": "orange"}
 
     def paint(self, painter, option, index):
         t = tok()
