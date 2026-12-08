@@ -1171,9 +1171,16 @@ class ApiTab(QWidget):
         except Exception:
             pass
         self._sent_keys = keys
+        try:
+            accs = [a.get("nick") for a in (getattr(self, "accounts", None) or []) if a.get("nick")]
+            self._sent_fps = self.rec.sent_fps_by_account(accs or None) if hasattr(self.rec, "sent_fps_by_account") else {}
+        except Exception:
+            self._sent_fps = {}
 
     def _refresh_dups(self):
-        """哪几条不发(重复):① 这个号以前发过同名的;② 列表里同一个号同名的,只留第一条。{行: 为什么}。"""
+        """哪几条不发(重复):① 这个号以前发过同名的;② 列表里同一个号同名的,只留第一条;
+        ③ 视频文件内容指纹完全相同的重复副本（不管带不带 (2)、改没改标题，硬拦不发且不给 AI 改名）。{行: 为什么}。"""
+        from qe.records import find_content_dups
         out, first = {}, {}
         keys = getattr(self, "_sent_keys", {})
         cnt: dict = {}
@@ -1192,6 +1199,11 @@ class ApiTab(QWidget):
                 out[i] = f"同一天有{cnt[k]}条同名"
                 continue
             first[k] = i
+        # 第二层：按文件内容指纹（大小预筛 + 头中尾各64KB哈希）拦截一模一样的副本（保留真正的 (2)/(3) 集数）
+        entries = [(i, v.account, v.path, v.title) for i, v in enumerate(self.videos) if not self._sent(i) and i not in out]
+        cdups = find_content_dups(entries, getattr(self, "_sent_fps", None))
+        for i, (ckind, _cref) in cdups.items():
+            out[i] = "发过相同视频" if ckind == "history" else "同批重复视频"
         self._dups = out
 
     def _refresh_blocked(self):
@@ -3444,9 +3456,13 @@ class ApiTab(QWidget):
         """处理重名(用户 2026-11-03):重名的(发过同名 / 同一天有几条同名)让 AI 照原标题改一个意思相近的
         (「记住意思必须相近,不能有其他风格」),先列「原 → 新」给人看,点「改」才改;同名封面跟着改,能撤销。"""
         from qe import dupname
-        raw = [i for i in self.target_rows() if i in self._dups and not self._sent(i)]
+        raw = [i for i in self.target_rows() if i in self._dups and not self._sent(i)
+               and self._dups[i] not in ("发过相同视频", "同批重复视频")]
         if not raw:
-            QMessageBox.information(self, "处理重名", "没有重名的视频" + ("(选中的里面)" if self.selected_rows() else "") + "。")
+            has_cdup = any(i in self._dups and self._dups[i] in ("发过相同视频", "同批重复视频") for i in self.target_rows())
+            tip = ("只有内容完全相同的重复视频副本（不能改名重发，请选中按 Delete 移进「重复删除」）。"
+                   if has_cdup else "没有重名的视频" + ("(选中的里面)" if self.selected_rows() else "") + "。")
+            QMessageBox.information(self, "处理重名", tip)
             return
         rows = self._idle_rows(raw, "处理重名")
         if not rows:

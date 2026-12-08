@@ -2,6 +2,7 @@
 
 「发的时间」= 用户在罐头里点完「全部发布」、回软件点「这批发好了」的时间(发布是人点的,软件只能这么记)。
 """
+import hashlib
 import os
 import sqlite3
 import threading
@@ -13,6 +14,109 @@ from .config import bj_str, data_dir
 def pkey(path: str) -> str:
     """路径的统一写法(大小写、斜杠、..):设置里素材文件夹换个写法(X:/ x:\\),发过的也认得出来(审查第 7 条)。"""
     return os.path.normcase(os.path.normpath(str(path or "")))
+
+
+MIN_FP_BYTES = 4096          # 真视频都远大于 4KB；避开单元测试里的 1 字节假文件 b"x"
+_FP_SLICE = 65536            # 抽头 / 中 / 尾各 64KB（共 192KB，1~3 毫秒算出，不卡共享盘）
+_FP_LOCK = threading.Lock()
+_FP_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def file_fp(path: str) -> str:
+    """计算视频内容快速指纹 'size:blake2b_128'（头+中+尾各 64KB）。文件不存在或小于 4KB 返回 ''。"""
+    if not path:
+        return ""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    sz = int(st.st_size)
+    if sz < MIN_FP_BYTES:
+        return ""
+    ck = (pkey(path), sz, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))))
+    with _FP_LOCK:
+        hit = _FP_CACHE.get(ck)
+        if hit is not None:
+            return hit
+    h = hashlib.blake2b(digest_size=16)
+    try:
+        with open(path, "rb") as f:
+            if sz <= _FP_SLICE * 3:
+                h.update(f.read())
+            else:
+                h.update(f.read(_FP_SLICE))
+                f.seek((sz - _FP_SLICE) // 2)
+                h.update(f.read(_FP_SLICE))
+                f.seek(sz - _FP_SLICE)
+                h.update(f.read(_FP_SLICE))
+    except OSError:
+        return ""
+    fp = f"{sz}:{h.hexdigest()}"
+    with _FP_LOCK:
+        if len(_FP_CACHE) > 20000:
+            _FP_CACHE.clear()
+        _FP_CACHE[ck] = fp
+    return fp
+
+
+def find_content_dups(entries, sent_fps_by_acc: dict[str, dict[str, dict]] | None = None) -> dict:
+    """按视频文件内容指纹查重（保留真正的集数 (2)/(3)，精准揪出字节一模一样的重复副本）：
+    entries: [(key, account, path, title), ...] 按保留优先级排好序（排前面的保留，后面重复的标出）。
+    sent_fps_by_acc: {account: {fp: {'title': ..., 'path': ..., 'date': ...}}}。
+    性能保护：先按文件大小预筛，只有大小撞上历史已发或本批 >=2 条同大小时才抽 192KB 算指纹，独一无二的视频 0 磁盘读！
+    返回 {key: ('history'|'batch', matched_title)}。"""
+    sent_fps_by_acc = sent_fps_by_acc or {}
+    sent_sizes: dict[str, set[int]] = {}
+    for acc, mp in sent_fps_by_acc.items():
+        s_set: set[int] = set()
+        for fp in mp:
+            p0 = str(fp or "").partition(":")[0]
+            if p0.isdigit():
+                s_set.add(int(p0))
+        if s_set:
+            sent_sizes[acc] = s_set
+
+    # 第一遍：仅 stat 文件大小（几乎 0 开销）
+    meta: list[tuple] = []
+    size_cnt: dict[tuple[str, int], int] = {}
+    for key, acc, path, title in entries:
+        sz = 0
+        try:
+            sz = int(os.path.getsize(path)) if path else 0
+        except OSError:
+            sz = 0
+        meta.append((key, acc, path, title, sz))
+        if sz >= MIN_FP_BYTES:
+            k_sz = (acc, sz)
+            size_cnt[k_sz] = size_cnt.get(k_sz, 0) + 1
+
+    # 第二遍：只对「大小撞上历史或同批 >=2 条」的算 192KB 指纹；同大小时优先保留不带 (2)/副本 后缀的原片
+    import re as _re
+    _copy_suf = _re.compile(r"(?:\s*[（(]\s*\d+\s*[)）]|\s*[-—_]\s*副本(?:\s*\(\d+\))?)\s*$")
+    meta_ordered = sorted(
+        enumerate(meta),
+        key=lambda p: (bool(_copy_suf.search(str(p[1][3] or ""))), p[0]),
+    )
+    out: dict = {}
+    seen_batch: dict[tuple[str, str], tuple[str, str]] = {}
+    for _orig_idx, (key, acc, path, title, sz) in meta_ordered:
+        if sz < MIN_FP_BYTES:
+            continue
+        if size_cnt.get((acc, sz), 0) < 2 and sz not in sent_sizes.get(acc, ()):
+            continue
+        fp = file_fp(path)
+        if not fp:
+            continue
+        hist = (sent_fps_by_acc.get(acc) or {}).get(fp)
+        if hist and pkey(hist.get("path") or "") != pkey(path):
+            out[key] = ("history", str(hist.get("title") or ""))
+            continue
+        bk = (acc, fp)
+        if bk in seen_batch:
+            out[key] = ("batch", seen_batch[bk][1])
+            continue
+        seen_batch[bk] = (pkey(path), str(title or ""))
+    return out
 
 _LOCK = threading.RLock()
 _SCHEMA = """
@@ -44,11 +148,14 @@ class Records:
                 self.conn.execute("ALTER TABLE posts ADD COLUMN moved_pkey TEXT")
             if "sync_rev" not in cols:
                 self.conn.execute("ALTER TABLE posts ADD COLUMN sync_rev INTEGER DEFAULT 0")
+            if "file_fp" not in cols:
+                self.conn.execute("ALTER TABLE posts ADD COLUMN file_fp TEXT DEFAULT ''")
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_moved ON posts(moved_pkey)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_pkey ON posts(pkey)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_syncrev ON posts(sync_rev)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_status_pub ON posts(status, published_at)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_acc_status ON posts(account, status)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_acc_fp ON posts(account, file_fp)")
             self._rev = int(self.conn.execute("SELECT COALESCE(MAX(sync_rev), 0) FROM posts").fetchone()[0] or 0)
             self.conn.commit()
             self._fill()
@@ -89,10 +196,11 @@ class Records:
             self.conn.commit()
 
     def prepared(self, v, batch: str, note: str = "") -> int:
+        fp = file_fp(v.path)
         with _LOCK:
             cur = self.conn.execute(
-                "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,note,pkey,sync_rev) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (v.date, v.account, v.employee, v.title, v.path, v.cover_kind, batch, "摆好", bj_str(), note, pkey(v.path), self._next_rev()))
+                "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,note,pkey,sync_rev,file_fp) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (v.date, v.account, v.employee, v.title, v.path, v.cover_kind, batch, "摆好", bj_str(), note, pkey(v.path), self._next_rev(), fp))
             self.conn.commit()
             return int(cur.lastrowid)
 
@@ -177,6 +285,28 @@ class Records:
                 cur = self.conn.execute("SELECT account, title, date, path FROM posts WHERE status='已发'")
             return [(str(a or ""), str(t or ""), str(d or ""), str(p or "")) for a, t, d, p in cur]
 
+    def sent_fps_by_account(self, accounts: list[str] | set[str] | None = None) -> dict[str, dict[str, dict]]:
+        """轻量查询指定账号（或全部账号）历史已发视频的内容指纹映射：{account: {file_fp: {title, date, path}}}。"""
+        accs = [str(a).strip() for a in (accounts or []) if str(a or "").strip()]
+        out: dict[str, dict[str, dict]] = {}
+        with _LOCK:
+            if accs:
+                ph = ",".join("?" * len(accs))
+                cur = self.conn.execute(
+                    f"SELECT account, file_fp, title, date, path FROM posts WHERE status='已发' AND COALESCE(file_fp,'')!='' AND account IN ({ph})",
+                    accs,
+                )
+            else:
+                cur = self.conn.execute(
+                    "SELECT account, file_fp, title, date, path FROM posts WHERE status='已发' AND COALESCE(file_fp,'')!=''"
+                )
+            for acc, fp, title, date_s, path_s in cur:
+                if acc and fp:
+                    out.setdefault(str(acc), {}).setdefault(str(fp), {
+                        "title": str(title or ""), "date": str(date_s or ""), "path": str(path_s or ""),
+                    })
+        return out
+
     def mark_batch_published(self, batch: str, at: str = "") -> int:
         """at = 罐头里定时发布定的时间(北京时间「YYYY-MM-DD HH:MM」):发布时间记成那个点(每日汇总算到那天),备注写上定时。"""
         with _LOCK:
@@ -193,10 +323,11 @@ class Records:
     def manual_published(self, v, note: str = "人手动发的", at: str = "") -> None:
         """人在罐头里自己发了(软件没摆成 / 没摆):记成已发,发布时间 = 现在(补记);
         at = 去企鹅号查到的发布时间(「2026-11-09 14:32:10」,每日汇总算到那天)。"""
+        fp = file_fp(v.path)
         with _LOCK:
             cur = self.conn.execute(
-                "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,sync_rev) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (v.date, v.account, v.employee, v.title, v.path, v.cover_kind, "手动", "已发", "", at or bj_str(), note, pkey(v.path), self._next_rev()))
+                "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,sync_rev,file_fp) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (v.date, v.account, v.employee, v.title, v.path, v.cover_kind, "手动", "已发", "", at or bj_str(), note, pkey(v.path), self._next_rev(), fp))
             self.conn.commit()
             rid = int(cur.lastrowid)
         row = self._row_by_id(rid)
@@ -206,11 +337,12 @@ class Records:
     # ---------------- 接口发的 16 个号(员工一栏记「接口」,和教育的放一起数) ----------------
     def api_result(self, v, status: str, note: str = "") -> None:
         """status:已发 / 没发成。v.path 记原来的位置(发完挪走了也能查到是哪条)。"""
+        fp = file_fp(v.path)
         with _LOCK:
             cur = self.conn.execute(
-                "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,sync_rev) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,sync_rev,file_fp) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (v.date, v.account, "接口", v.title, v.path, "", "接口", status, "",
-                 bj_str() if status == "已发" else "", note, pkey(v.path), self._next_rev()))
+                 bj_str() if status == "已发" else "", note, pkey(v.path), self._next_rev(), fp))
             self.conn.commit()
             rid = int(cur.lastrowid)
         if status == "已发":
@@ -220,10 +352,11 @@ class Records:
 
     def api_begin(self, v, note: str = "") -> int:
         """真正调发布接口之前先记一笔「发布中」:程序这时候被关 / 崩了,下次也不会自动再发(要人去后台看)。返回记录 id。"""
+        fp = file_fp(v.path)
         with _LOCK:
             cur = self.conn.execute(
-                "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,sync_rev) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (v.date, v.account, "接口", v.title, v.path, "", "接口", "发布中", bj_str(), "", note, pkey(v.path), self._next_rev()))
+                "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,sync_rev,file_fp) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (v.date, v.account, "接口", v.title, v.path, "", "接口", "发布中", bj_str(), "", note, pkey(v.path), self._next_rev(), fp))
             self.conn.commit()
             return int(cur.lastrowid)
 

@@ -1354,6 +1354,21 @@ class MainWindow(QMainWindow):
             if day and F.day_of(r["date"]) == day and self.rec.relink(r["id"], v.path):
                 continue
             v.skip = "发过同名"                              # 用户 2026-11-03:备注写短
+        # 第二层：按文件内容指纹查重（抓出字节一模一样的重复副本，保留真正的 (2)/(3) 分集，且不让 AI 改名）
+        from qe.records import find_content_dups
+        accs_v = {v.account for v in vs if v.account}
+        sent_fps = self.rec.sent_fps_by_account(accs_v) if hasattr(self.rec, "sent_fps_by_account") else {}
+        ordered_vs = sorted(
+            [v for v in vs if not v.skip],
+            key=lambda v: (not bool(self.rec.status_of(v.path)), v.employee == F.NO_EMP, v.employee, v.path),
+        )
+        cdups = find_content_dups([(id(v), v.account, v.path, v.title) for v in ordered_vs], sent_fps)
+        for v in ordered_vs:
+            if v.skip or self.rec.status_of(v.path):
+                continue
+            hit = cdups.get(id(v))
+            if hit:
+                v.skip = "发过相同视频" if hit[0] == "history" else "同批重复视频"
 
     def _say_report(self, acc: str, rep: list) -> int:
         """翻文件夹时跳过的 / 打不开的说给人听(不悄悄漏掉)。返回打不开的个数。"""

@@ -10543,6 +10543,100 @@ def test_vertical_cq_and_auto_dup_rename(tmp: Path):
     rec.close()
 
 
+def test_content_fp_dup_guard(tmp: Path):
+    """视频文件内容指纹防重(2026-12-08):
+    1) 真正的分集 (1)/(2) 内容不同 → 正常全部放行；
+    2) 同批字节完全一致的 (2) 副本（就算话题不同/标题全改）→ 硬拦不发且绝不走 AI 自动改名；
+    3) 跨天历史已发过内容完全一致的视频（哪怕换了全新标题）→ 按 SQLite file_fp 硬拦不发。"""
+    print("\n[视频内容指纹防重:放行真分集(2) + 硬拦同批/历史相同视频副本]")
+    from qe import apiacc, apisrc, autopilot as AP
+    from qe.config import Settings
+    from qe.records import Records, file_fp, find_content_dups
+
+    d_root = tmp / "fp_root"
+    dir_gm = d_root / "动漫--国漫解说馆" / "12.8"
+    dir_gm.mkdir(parents=True, exist_ok=True)
+
+    # 造真实 >= 8KB 内容的视频文件
+    vid_a_bytes = (b"FTYP_VID_A_XUNER_" * 600) + bytes(range(256)) * 4
+    vid_ep1_bytes = (b"FTYP_EPISODE_001_" * 600) + bytes(range(256)) * 4
+    vid_ep2_bytes = (b"FTYP_EPISODE_002_" * 600) + bytes(range(256)) * 4
+    vid_hist_bytes = (b"FTYP_HISTORY_OLD_" * 600) + bytes(range(256)) * 4
+
+    # 同批一对字节完全一致（模拟 11.8 员工拷两遍带 (2) 且话题不同）
+    f_orig = dir_gm / "薰儿名场面 #斗破苍穹.mp4"
+    f_copy = dir_gm / "薰儿名场面 #国漫女神 #斗破苍穹 (2).mp4"
+    f_orig.write_bytes(vid_a_bytes)
+    f_copy.write_bytes(vid_a_bytes)
+
+    # 真正的分集 (1) 和 (2)：标题像但视频字节不同 → 必须都放行
+    f_ep1 = dir_gm / "剑来名场面 (1) #剑来.mp4"
+    f_ep2 = dir_gm / "剑来名场面 (2) #剑来.mp4"
+    f_ep1.write_bytes(vid_ep1_bytes)
+    f_ep2.write_bytes(vid_ep2_bytes)
+
+    # 历史发过的同内容视频，今天改了个完全不同的标题塞进来 → 必须硬拦
+    f_old = tmp / "old_sent_video.mp4"
+    f_old.write_bytes(vid_hist_bytes)
+    f_reup = dir_gm / "换了个全新标题的旧视频 #斗罗大陆.mp4"
+    f_reup.write_bytes(vid_hist_bytes)
+
+    check(file_fp(str(f_orig)) == file_fp(str(f_copy)) and bool(file_fp(str(f_orig))), "同内容文件指纹完全一致")
+    check(file_fp(str(f_ep1)) != file_fp(str(f_ep2)), "不同分集内容指纹不同")
+
+    st = Settings(tmp / "fp_st.json")
+    st["api_roots"] = [str(d_root)]
+    st["api_archive"] = str(tmp / "fp_arc")
+    st["api_interval"] = 0
+    st["quota_open"] = True
+    st["sharp_check"] = False
+    st["crop_check"] = False
+    st["outro_check"] = False
+    st["audio_check"] = False
+    st["long_check"] = False
+    st.save()
+
+    rec = Records(tmp / "fp.sqlite")
+    rid = rec.api_begin(apisrc.ApiVideo(path=str(f_old), title="上周发过的老标题 #斗罗大陆", account="国漫解说馆", date="12.1", folder=str(tmp)))
+    rec.api_finish(rid, "已发")
+    fps_map = rec.sent_fps_by_account({"国漫解说馆"})
+    check(file_fp(str(f_old)) in fps_map.get("国漫解说馆", {}), "发布记录自动持久化 file_fp")
+
+    accs = [{"nick": "国漫解说馆", "source_name": "国漫解说馆", "client_id": "GM", "secret": apiacc.seal("s"), "category": 1604, "enabled": True}]
+    sent_titles: list[str] = []
+    asked_ai: list[str] = []
+
+    class _FakeCli:
+        def send(self, path, title, cat, before_publish=None, **kw):
+            if before_publish:
+                before_publish("VID_GM")
+            sent_titles.append(title)
+            return {"vid": "VID_GM", "article_id": "ART", "transaction_id": "TX", "status": "成功"}
+
+    deps = {
+        "api_accounts_fn": lambda: accs,
+        "accounts_fn": lambda: [(a, False) for a in accs],
+        "today_fn": lambda: "2026-12-08",
+        "make_client": lambda _a: _FakeCli(),
+        "check_one_fn": lambda v, words=None, ff="": {"w": 1080, "h": 1920, "dur": 30.0, "has_audio": True, "tags": [], "platform": [], "landscape": False, "squarish": False, "bad_read": False},
+        "dup_asker": lambda b, av: (asked_ai.append(b), b + "改名")[1],
+        "check_account_fn": lambda *a, **k: {"nick": "", "ours": 0, "live": 0, "ok": 0, "review": 0, "missing": [], "extra": []},
+        "scan_one_fn": lambda *a, **k: ([], 0),
+        "export_covers_fn": lambda *a, **k: 0,
+        "api_interval": 0,
+    }
+    rep = AP.run(st, rec, day="2026-12-08", deps=deps)
+    check(len(sent_titles) == 3 and any("(1)" in t for t in sent_titles) and any("(2)" in t for t in sent_titles)
+          and "薰儿名场面 #斗破苍穹" in sent_titles,
+          f"真分集(1)(2)+原片1条全部正常发布(优先保留不带(2)的原片) -> {sent_titles}")
+    skips = rep["skipped_items"]
+    check(len(skips) == 2 and all(AP.classify_issue_item(x)["kind"] == "dup_file" and not AP.classify_issue_item(x)["action_label"] for x in skips),
+          f"同批(2)副本+跨天换名旧片均归为 dup_file 硬拦且不提供改名按钮 -> {[(x['title'], AP.classify_issue_item(x)) for x in skips]}")
+    check(len(asked_ai) == 0, f"内容相同副本绝不触发 AI 自动改名 -> asked_ai={asked_ai}")
+    check(all(not AP.is_overridable_item(x) for x in skips), "内容相同副本禁止放行补发")
+    rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -10667,6 +10761,7 @@ if __name__ == "__main__":
     test_vertical_gpu_and_ssd_staging(tmp)
     test_fast_cover_and_async_thumb(tmp)
     test_vertical_cq_and_auto_dup_rename(tmp)
+    test_content_fp_dup_guard(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

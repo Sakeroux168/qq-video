@@ -26,7 +26,7 @@ from . import (
 )
 from .config import BJ, bj_now, bj_str, data_dir
 from .lansync import LanError
-from .records import pkey
+from .records import find_content_dups, pkey
 
 CHECK_LABELS = [
     ("sharp_check", "视频模糊"),
@@ -1453,7 +1453,7 @@ def _run_impl(
             "summary": prep["reason_cannot_start"] or "目前盘里暂无已落稳可发的视频。",
         }
 
-    # 预先统计本轮涉及账号历史上发过的规范标题（只查涉及账号的标题列，避免全表扫 3 万行占内存）
+    # 预先统计本轮涉及账号历史上发过的规范标题与文件内容指纹（只查涉及账号，避免全表扫 3 万行占内存）
     if hasattr(rec, "sent_titles_by_account"):
         sent_title_keys = rec.sent_titles_by_account(ready_nicks)
     else:
@@ -1463,6 +1463,7 @@ def _run_impl(
                 nt = folders.norm_name(r.get("title") or "")
                 if nt:
                     sent_title_keys.setdefault(str(r.get("account") or ""), set()).add(nt)
+    sent_fps_by_acc = rec.sent_fps_by_account(ready_nicks) if hasattr(rec, "sent_fps_by_account") else {}
 
     # ②/⑥ 发前检查（严格按设置开关 + 纯程序关键词串游戏分级拦截）
     ff = deps.get("ffmpeg_path") or vertical.ffmpeg_path()
@@ -1533,6 +1534,8 @@ def _run_impl(
 
     if cand_vs:
         _emit_task({"op": "phase", "stage_idx": 2, "label": "发前检查", "done": 0, "total": len(cand_vs), "unit": "条"}, deps)
+    # 按视频文件内容指纹查重（头中尾各64KB，保留真正的集数 (2)/(3)，精准硬拦内容一模一样的副本且绝不自动改名重发）
+    content_dups = find_content_dups([(id(v), v.account, v.path, v.title) for v in cand_vs], sent_fps_by_acc)
     dup_only_cands: list[tuple[apisrc.ApiVideo, str, bool, Any]] = []
     dup_count_by_acc: dict[str, int] = {}
     for idx, v in enumerate(cand_vs, 1):
@@ -1546,12 +1549,20 @@ def _run_impl(
         _c, reasons, needs_v, o_plan = _check_video_issues(v, st, flags, ff, words, deps, stopped)
         _emit_task({"op": "done", "id": tid_chk, "account": v.account, "title": v.title, "summary": "检查完"}, deps)
         _emit_task({"op": "phase", "stage_idx": 2, "label": "发前检查", "done": idx, "total": len(cand_vs), "unit": "条"}, deps)
+        cdup = content_dups.get(id(v))
+        if cdup:
+            ckind, cref = cdup
+            if ckind == "history":
+                reasons.append("这个号以前发过内容完全相同的视频" + (f"（原片《{cref[:18]}》）" if cref else ""))
+            else:
+                reasons.append("本批里有内容完全相同的重复视频" + (f"（与《{cref[:18]}》完全一样）" if cref else ""))
         nt = folders.norm_name(v.title)
         dup_reason = ""
-        if nt and nt in sent_title_keys.get(v.account, set()):
-            dup_reason = "这个号以前发过同名视频"
-        elif nt and nt in seen_batch_titles.get(v.account, set()):
-            dup_reason = "本批里有同名重复视频"
+        if not cdup:
+            if nt and nt in sent_title_keys.get(v.account, set()):
+                dup_reason = "这个号以前发过同名视频"
+            elif nt and nt in seen_batch_titles.get(v.account, set()):
+                dup_reason = "本批里有同名重复视频"
         if dup_reason:
             dup_count_by_acc[v.account] = dup_count_by_acc.get(v.account, 0) + 1
             if not reasons:
@@ -2053,13 +2064,14 @@ def _run_impl(
     }
 
 
-HARD_SKIP_KEYWORDS = ("视频打不开", "文件损坏", "0 字节", "0字节", "以前发过同名", "本批里有同名", "密钥失效")
+HARD_SKIP_KEYWORDS = ("视频打不开", "文件损坏", "0 字节", "0字节", "以前发过同名", "本批里有同名", "内容完全相同", "密钥失效")
 
 
 def classify_issue_item(item: dict[str, Any]) -> dict[str, str]:
     """把一条待拍板 / 失败视频归类，给战报卡片与 AI 助手提供对症处理方案。
 
     kind 取值：
+      - dup_file   : 文件内容字节完全相同的重复副本（不可改名重发，只能移到重复删除）
       - dup        : 历史发过同名（可 AI 改名并发布 / 移到重复删除）
       - dup_batch  : 本批里有同名重复（可 AI 改名并发布 / 移到重复删除）
       - retry      : 转竖屏 / 剪片尾 / 上传发布失败（可重试/重转补发 / 移走不发）
@@ -2078,6 +2090,8 @@ def classify_issue_item(item: dict[str, Any]) -> dict[str, str]:
         return {"kind": "key_error", "badge": "密钥失效", "tone": "bad", "action_label": ""}
     if any(k in joined for k in ("视频打不开", "文件损坏", "0 字节", "0字节")):
         return {"kind": "corrupt", "badge": "文件损坏", "tone": "bad", "action_label": ""}
+    if "内容完全相同" in joined:
+        return {"kind": "dup_file", "badge": "重复文件", "tone": "bad", "action_label": ""}
     if "本批里有同名" in joined:
         return {"kind": "dup_batch", "badge": "批内重名", "tone": "warn", "action_label": "✦ AI 改名并发布"}
     if "以前发过同名" in joined or "发过同名" in joined:
