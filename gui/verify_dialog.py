@@ -4,10 +4,26 @@
 「没发上」的打勾,点「拎回来重发」:视频挪回原来的文件夹、记录改成没发成,去「16 个号」点刷新、发布就行。
 """
 from PySide6.QtCore import QDate, QThread, Qt, Signal
-from PySide6.QtWidgets import (QDateEdit, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QListWidget, QListWidgetItem,
-                               QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
+from PySide6.QtGui import QBrush, QColor
+from PySide6.QtWidgets import (QButtonGroup, QDateEdit, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
+                               QListWidget, QListWidgetItem, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
+                               QVBoxLayout)
 
 from qe import apiacc, verify
+
+
+def _row_bucket(m: dict) -> str:
+    """把核对明细分成三类，避免「真正没发上」和「审核中/加工中」混成一锅粥：
+    - sure    : 标记已发但后台确实没发上（默认打勾，优先展示）
+    - pending : 企鹅号上还在审核中 / 加工中 / 定时发布（正常等待，默认不打勾）
+    - other   : 其他需看一眼（被删 / 打回 / 已有同标题 / 已补发等，默认不打勾）
+    """
+    if m.get("sure", True):
+        return "sure"
+    why = str(m.get("why") or "")
+    if any(k in why for k in ("审核中", "加工中", "处理中", "定时发布")):
+        return "pending"
+    return "other"
 
 
 class VerifyWorker(QThread):
@@ -112,8 +128,36 @@ class VerifyDialog(QDialog):
         self.t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.t.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         v.addWidget(self.t, 2)
-        v.addWidget(QLabel("未进入「已发布」/ 假发成功（打勾的确定没发上可拎回重发；加工中 / 审核中 / 需看一眼的默认没打勾，卡住可手动勾上拎回）:"))
+        # 分类切换栏：默认只看「确实没发上」，把「审核中 / 加工中」彻底分开（用户 2026-12-08）
+        fbar = QHBoxLayout()
+        fbar.setSpacing(6)
+        self._flt = "sure"
+        self._flt_grp = QButtonGroup(self)
+        self._flt_grp.setExclusive(True)
+        self._flt_btns: dict[str, QPushButton] = {}
+        for key, title, tip in (
+            ("sure", "确实没发上 (0)", "软件标了已发，但企鹅号后台查无此条 / 发布失败（已自动打勾，点右下角直接拎回重发）"),
+            ("pending", "审核中 / 加工中 (0)", "企鹅号后台已经收到了，正在审核或转码加工，正常等一会儿就行（卡很久才需要手动勾上拎回）"),
+            ("other", "其他需看一眼 (0)", "后台已删除、被打回或已补发过的条目（默认不打勾）"),
+            ("all", "全部 (0)", "把上面几类合在一起查看"),
+        ):
+            fb = QPushButton(title)
+            fb.setCheckable(True)
+            fb.setToolTip(tip)
+            fb.clicked.connect(lambda _c=False, k=key: self._apply_filter(k))
+            self._flt_grp.addButton(fb)
+            self._flt_btns[key] = fb
+            fbar.addWidget(fb)
+        self._flt_btns["sure"].setChecked(True)
+        self._flt_btns["other"].setVisible(False)
+        fbar.addStretch(1)
+        v.addLayout(fbar)
+        self.lab_list_tip = QLabel("当前只显示「确实没发上」的条目（已自动打勾，直接点「拎回来重发」即可；想看审核/加工中的点上面标签切换）：")
+        self.lab_list_tip.setObjectName("muted")
+        self.lab_list_tip.setWordWrap(True)
+        v.addWidget(self.lab_list_tip)
         self.miss = QListWidget()
+        self.miss.itemChanged.connect(lambda _it: self._refresh_back_btn())
         v.addWidget(self.miss, 2)
         self.lab_extra = QLabel("")
         self.lab_extra.setObjectName("muted")
@@ -166,6 +210,9 @@ class VerifyDialog(QDialog):
         self.setWindowTitle(f"去企鹅号核对 · {span}" + (f" · {'、'.join(self.nicks)}" if self.nicks else ""))
         self.t.setRowCount(0)
         self.miss.clear()
+        self._flt = "sure"
+        self._flt_btns["sure"].setChecked(True)
+        self._refresh_filter_counts()
         self.lab_extra.setText("")
         self.b_back.setEnabled(False)
         self.b_xls.setEnabled(False)
@@ -257,28 +304,95 @@ class VerifyDialog(QDialog):
             from PySide6.QtGui import QBrush, QColor
             for c in range(8):
                 self.t.item(k, c).setBackground(QBrush(QColor(cur()["rows"]["red" if need or r.get("error") else "yellow"])))
-        for m in r.get("missing") or []:
+        from gui.theme import cur
+        row_pal = cur()["rows"]
+        # 按「确实没发上 → 其他需看一眼 → 审核/加工中」排序，同时打上分组标签和浅底色
+        order_map = {"sure": 0, "other": 1, "pending": 2}
+        badge_map = {"sure": "[没发上] ", "pending": "[审核/加工中] ", "other": "[看一眼] "}
+        bg_map = {"sure": row_pal["red"], "other": row_pal["yellow"], "pending": ""}
+        sorted_ms = sorted(r.get("missing") or [], key=lambda x: order_map.get(_row_bucket(x), 9))
+        for m in sorted_ms:
+            bkt = _row_bucket(m)
             when = f"{int(m['day'][5:7])}.{int(m['day'][8:10])} · " if m.get("day") else ""
-            it = QListWidgetItem(f"{m['account']} · {when}{m['title']} —— {m['why']}")
+            it = QListWidgetItem(f"{badge_map[bkt]}{m['account']} · {when}{m['title']} —— {m['why']}")
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             it.setCheckState(Qt.CheckState.Checked if m.get("sure", True) else Qt.CheckState.Unchecked)
             it.setData(Qt.ItemDataRole.UserRole, len(self.rows))
+            it.setData(Qt.ItemDataRole.UserRole + 2, bkt)
+            if bg_map.get(bkt):
+                it.setBackground(QBrush(QColor(bg_map[bkt])))
             self.rows.append(m)
             self.miss.addItem(it)
+            it.setHidden(self._flt != "all" and bkt != self._flt)
+        self._refresh_filter_counts()
         self.extra += [(r["nick"], e) for e in r.get("extra") or []]
+
+    def _refresh_filter_counts(self):
+        cnt = {"sure": 0, "pending": 0, "other": 0}
+        for k in range(self.miss.count()):
+            bkt = self.miss.item(k).data(Qt.ItemDataRole.UserRole + 2) or "other"
+            cnt[bkt] = cnt.get(bkt, 0) + 1
+        tot = sum(cnt.values())
+        self._flt_btns["sure"].setText(f"确实没发上 ({cnt['sure']})")
+        self._flt_btns["pending"].setText(f"审核中 / 加工中 ({cnt['pending']})")
+        self._flt_btns["other"].setText(f"其他需看一眼 ({cnt['other']})")
+        self._flt_btns["all"].setText(f"全部 ({tot})")
+        self._flt_btns["other"].setVisible(cnt["other"] > 0 or self._flt == "other")
+        self._refresh_back_btn()
+
+    def _apply_filter(self, key: str):
+        self._flt = key
+        if key in self._flt_btns:
+            self._flt_btns[key].setChecked(True)
+        for k in range(self.miss.count()):
+            it = self.miss.item(k)
+            bkt = it.data(Qt.ItemDataRole.UserRole + 2) or "other"
+            it.setHidden(key != "all" and bkt != key)
+        tips = {
+            "sure": "当前只显示「确实没发上」的条目（已自动打勾，直接点「拎回来重发」即可；想看审核/加工中的点上面标签切换）：",
+            "pending": "这些视频企鹅号后台已经收到了，正在审核或转码加工，正常不用管（只有卡很久没动才需要手动打勾拎回）：",
+            "other": "这些视频已被删除、被打回或已有同标题记录（默认不打勾，确需补发再手动勾上）：",
+            "all": "全部条目一览（红底为确实没发上已打勾，其余为审核/加工中或需看一眼默认不打勾）：",
+        }
+        self.lab_list_tip.setText(tips.get(key, ""))
+
+    def _refresh_back_btn(self):
+        checked = 0
+        for k in range(self.miss.count()):
+            it = self.miss.item(k)
+            if it.checkState() == Qt.CheckState.Checked and not it.data(Qt.ItemDataRole.UserRole + 1):
+                checked += 1
+        self.b_back.setText(f"拎回来重发 (已勾 {checked} 条)" if checked else "拎回来重发")
+        self.b_back.setEnabled(checked > 0)
 
     def _end(self):
         s = self.sender()
         if s is not None and s is not self.w:                 # 上一次查询的「查完了」:不算
             return
         n = len(self.rows)
-        sure = sum(1 for m in self.rows if m.get("sure", True))
+        sure = sum(1 for m in self.rows if _row_bucket(m) == "sure")
+        pend = sum(1 for m in self.rows if _row_bucket(m) == "pending")
+        other = n - sure - pend
+        # 若确实没发上为 0，自动切到有内容的分组，避免列表默认空白让人疑惑
+        if sure > 0:
+            self._apply_filter("sure")
+        elif pend > 0:
+            self._apply_filter("pending")
+        elif other > 0:
+            self._apply_filter("other")
+        else:
+            self._apply_filter("all")
+        self._refresh_filter_counts()
         lag = any(r.get("lag") for r in self.results.values())
-        self.lab_done.setText(((f"查完了:{sure} 条要补(打了勾)" + (f",{n - sure} 条未进「已发布」/需看一眼(没打勾)" if n > sure else ""))
-                               if n else "查完了:软件记的已发,企鹅号「已发布」里都有 ✓")
+        parts = []
+        if sure:
+            parts.append(f"确实没发上 {sure} 条(已打勾)")
+        if pend:
+            parts.append(f"审核/加工中 {pend} 条(正常等待)")
+        if other:
+            parts.append(f"其他需看一眼 {other} 条")
+        self.lab_done.setText((("查完了：" + " · ".join(parts)) if parts else "查完了:软件记的已发,企鹅号「已发布」里都有 ✓")
                               + (" · 刚发 1~2 小时内接口列表有延迟(开着创作罐头登着号再点「查」看实时)" if lag else ""))
-        self.b_back.setText("拎回来重发(打勾的)" if n else "拎回来重发")
-        self.b_back.setEnabled(bool(n))
         self.b_xls.setEnabled(self.st is not None)
         if self.extra:
             self.lab_extra.setText(f"企鹅号上{'这段日子' if len(getattr(self, 'days', [])) > 1 else '这天'}还有 {len(self.extra)} 条软件没记的(手动发的 / 别的软件发的,不用管):" +
