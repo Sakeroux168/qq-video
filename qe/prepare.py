@@ -66,6 +66,11 @@ window.__qe = {
     const t = window.__qe.titleEl();
     return (t && (t.closest('.omui-panel') || t.closest('.omui-form'))) || document.body;
   },
+  coverEl: () => (
+    [...document.querySelectorAll('[class*=coverWrapper]')].find(e => window.__qe.vis(e)) ||
+    [...document.querySelectorAll('[class*=coverRight]')].find(e => window.__qe.vis(e)) ||
+    null
+  ),
   clickText: (root, sel, text) => {
     const els = [...(root || document).querySelectorAll(sel)].filter(e => window.__qe.vis(e) && (e.innerText || e.textContent || '').trim() === text);
     const e = els[els.length - 1];
@@ -89,6 +94,7 @@ class Runner:
         self.page: Page | None = None
         self.account = ""
         self._covers_set: set[str] = set()               # 本轮由软件亲手设好封面的视频标题(防被企鹅号第1条自动封面误判跳过)
+        self._fast_acts: dict[str, dict] = {}            # uid/vid -> 极速封面完整 payload，整批末复检防企鹅号异步推荐封面覆写
         self._awake_at = 0.0                             # 上次叫醒罐头的时间(最小化了任务不动,2026-10-19)
         self._told_min = False
         # A 放在单独的小哨兵里每秒看一次:主流程卡在「等罐头回话」时也照样能把窗口恢复
@@ -350,14 +356,16 @@ class Runner:
     # ---------------- 2+3. 封面 ----------------
     def _set_cover_fast(self, v) -> bool:
         """路子 B（极速直传）：本地按和预览完全一致的算法裁好 4 张 JPEG → 4 路并发上传企鹅号图库 →
-        通过企鹅号前端官方 Redux/Dva action `creationVideo/updateVideo` 一次性写入 4 比例并严格双验
-        （videoInfoList + FormRef.submitValue + 页面 4 张缩略图渲染）。任一环节不匹配立即退回页面裁剪。"""
+        通过企鹅号前端官方 Redux/Dva action `creationVideo/updateVideo` 一次性写入 4 比例及
+        frontFieldZoomImgs / imgurl_ext / imgurlsrc*，并严格三验（Redux + FormRef + 当前可见缩略图）。
+        2026-12-08 修两处关键坑：
+        1) 必须用 window.__qe.coverEl() 找「当前可见页签」的 coverWrapper（原 querySelector 会抓到第 1 个隐藏页签，导致第 2~10 条全写到第 1 条上并退回逐张裁剪）；
+        2) 必须同步写入 frontFieldZoomImgs.normal/235 与 imgurl_ext 与全部 imgurlsrc*（企鹅号点发布时优先读 frontFieldZoomImgs.normal，不写的话会发回系统推荐的有字封面）。"""
         import base64
         import json
         from . import omcover
         has_store = self.ev("""(() => {
-            const p = window.__qe.panel();
-            const cw = p && (p.querySelector('[class*=coverWrapper]') || p.querySelector('[class*=coverRight]'));
+            const cw = window.__qe.coverEl();
             if (!cw) return false;
             const fk = Object.keys(cw).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
             if (!fk) return false;
@@ -401,10 +409,9 @@ class Runner:
           try {
             const pairs = await Promise.all(Object.entries(items).map(uploadOne));
             const poster = Object.fromEntries(pairs);
-            const p = window.__qe.panel();
-            const cw = p && (p.querySelector('[class*=coverWrapper]') || p.querySelector('[class*=coverRight]'));
+            const cw = window.__qe.coverEl();
             const fk = cw && Object.keys(cw).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
-            if (!fk) return {ok: false, err: 'no fiber'};
+            if (!fk) return {ok: false, err: 'no visible cover fiber'};
             let cur = cw[fk], store = null, formId = '', vidProp = '';
             for (let i = 0; i < 60 && cur; i++) {
               const pr = cur.memoizedProps;
@@ -417,23 +424,46 @@ class Runner:
             if (!store) return {ok: false, err: 'no store'};
             const cv = (store.getState() || {}).creationVideo || {};
             const vl = cv.videoInfoList || [];
-            const item = vl.find(x => (formId && x.uid === formId) || (vidProp && x.vid === vidProp)) || vl[cv.currentIndex || 0];
+            const curIdx = (typeof cv.currentIndex === 'number' && vl[cv.currentIndex] && !vl[cv.currentIndex].hide) ? cv.currentIndex : -1;
+            const curItem = curIdx >= 0 ? vl[curIdx] : null;
+            const byId = vl.find(x => !x.hide && (
+              (formId && (x.uid === formId || x.formId === formId || x.vid === formId)) ||
+              (vidProp && x.vid === vidProp)
+            ));
+            // 安全互锁：可见 DOM 对应的视频必须和 Redux 当前选中页签一致，绝不跨页签写串封面
+            const item = byId || curItem;
             if (!item) return {ok: false, err: 'no video item'};
-            const isHoriz = (Number(item.width) && Number(item.height)) ? Number(item.width) >= Number(item.height) : false;
+            if (byId && curItem && byId !== curItem) {
+              return {ok: false, err: 'tab mismatch(dom=' + (byId.uid || byId.vid) + ',cur=' + (curItem.uid || curItem.vid) + ')'};
+            }
+            const isHoriz = (Number(item.width) && Number(item.height))
+              ? Number(item.width) >= Number(item.height)
+              : (item.layout === 'h');
+            const sizeKey = isHoriz ? '640360' : '7201280';
+            const extObj = {'1': poster.imgurl};
+            extObj[sizeKey] = poster.imgurl;
             const act = {
               vid: item.vid || vidProp || undefined,
               uid: item.uid || formId || undefined,
               frontFieldUpdateFrom: 'coverEditor',
               imgurl: poster.imgurl,
-              imgVThreeToFour: poster.imgVThreeToFour,
-              img235: poster.img235,
-              imgSquare: poster.imgSquare,
               imgurlsrc: 'capture',
+              imgurl_ext: JSON.stringify(extObj),
+              imgVThreeToFour: poster.imgVThreeToFour,
+              imgurlsrcVThreeToFour: 'capture',
+              img235: poster.img235,
+              imgurlsrc235: 'capture',
+              imgSquare: poster.imgSquare,
+              imgurlsrcSquare: 'capture',
               img_direct: isHoriz ? 0 : 1,
               diagnoseCover: poster.imgurl,
+              frontFieldZoomImgs: {
+                normal: poster.imgurl,
+                '235': poster.img235,
+              },
             };
             store.dispatch({type: 'creationVideo/updateVideo', payload: act});
-            return {ok: true, poster, uid: act.uid || '', vid: act.vid || ''};
+            return {ok: true, poster, act, key: String(act.uid || act.vid || '')};
           } catch (e) {
             return {ok: false, err: String(e)};
           }
@@ -447,34 +477,96 @@ class Runner:
             self.log(f"  (极速直传未生效:{(res or {}).get('err', '')},改走页面裁剪)")
             return False
         poster = res["poster"]
+        act = res.get("act") or {}
+        key = str(res.get("key") or "")
         self.sleep(0.35)
-        verified = self.ev("""((want) => {
-            const p = window.__qe.panel();
-            const cw = p && (p.querySelector('[class*=coverWrapper]') || p.querySelector('[class*=coverRight]'));
+        verified = self.ev("""((want, targetKey) => {
+            const cw = window.__qe.coverEl();
             if (!cw) return false;
             const fk = Object.keys(cw).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
-            let cur = fk ? cw[fk] : null, sv = null;
-            for (let i = 0; i < 20 && cur; i++) {
-                if (cur.memoizedProps && cur.memoizedProps.FormRef && cur.memoizedProps.FormRef.current) {
-                    sv = cur.memoizedProps.FormRef.current.submitValue; break;
-                }
+            let cur = fk ? cw[fk] : null, sv = null, store = null;
+            for (let i = 0; i < 60 && cur; i++) {
+                const pr = cur.memoizedProps;
+                if (!sv && pr && pr.FormRef && pr.FormRef.current) sv = pr.FormRef.current.submitValue;
+                if (!store && pr && pr.value && pr.value.store && typeof pr.value.store.getState === 'function') store = pr.value.store;
+                if (!store && pr && pr.store && typeof pr.store.getState === 'function') store = pr.store;
+                if (sv && store) break;
                 cur = cur.return;
             }
-            if (!sv || !sv.poster) return false;
+            if (!sv || !sv.poster || !store) return false;
             for (const [k, u] of Object.entries(want)) {
                 if (sv.poster[k] !== u) return false;
             }
+            const vl = ((store.getState() || {}).creationVideo || {}).videoInfoList || [];
+            const it = vl.find(x => !x.hide && (x.uid === targetKey || x.vid === targetKey));
+            if (!it) return false;
+            if (it.imgurl !== want.imgurl || it.imgVThreeToFour !== want.imgVThreeToFour ||
+                it.img235 !== want.img235 || it.imgSquare !== want.imgSquare) return false;
+            if (it.imgurlsrc === 'system') return false;
+            const z = it.frontFieldZoomImgs || {};
+            if (z.normal !== want.imgurl || z['235'] !== want.img235) return false;
             const urls = new Set(Object.values(want));
-            const shown = [...p.querySelectorAll('[class*=coverRight] img')].filter(i => window.__qe.vis(i) && urls.has(i.src)).length;
+            const shown = [...cw.querySelectorAll('img')].filter(i => window.__qe.vis(i) && urls.has(i.src)).length;
             return shown >= 4;
-        })(%s)""" % json.dumps(poster))
+        })(%s, %s)""" % (json.dumps(poster), json.dumps(key)))
         if not verified:
             self.log("  (极速直传校验未通过,自动退回页面裁剪)")
             return False
         self._covers_set.add(v.title)
+        if key and act:
+            self.__dict__.setdefault("_fast_acts", {})[key] = act
         self.shot(f"极速封面_{v.title[:8]}")
         self.log("  封面:3:4、9:16、2.35:1、1:1 已按调整位置极速直传 ⚡")
         return True
+
+    def _reverify_fast_covers(self) -> None:
+        """整批摆完后花 ~50ms 复查所有极速直传的视频在 Redux 里的封面状态：
+        若企鹅号后台异步生成的「智能推荐封面」在事后覆写了某条（imgurl / frontFieldZoomImgs / imgurlsrc 漂移），
+        立刻重新写入咱们原本裁好的 4 比例封面，彻底杜绝发成系统推荐有字封面。"""
+        acts = getattr(self, "_fast_acts", None)
+        if not acts or not getattr(self, "page", None):
+            return
+        import json
+        try:
+            fixed = self.ev("""((acts) => {
+                const cw = window.__qe.coverEl();
+                if (!cw) return 0;
+                const fk = Object.keys(cw).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+                let cur = fk ? cw[fk] : null, store = null;
+                for (let i = 0; i < 60 && cur; i++) {
+                    const pr = cur.memoizedProps;
+                    if (pr && pr.value && pr.value.store && typeof pr.value.store.dispatch === 'function') { store = pr.value.store; break; }
+                    if (pr && pr.store && typeof pr.store.dispatch === 'function') { store = pr.store; break; }
+                    cur = cur.return;
+                }
+                if (!store) return 0;
+                const vl = ((store.getState() || {}).creationVideo || {}).videoInfoList || [];
+                let n = 0;
+                for (const [k, act] of Object.entries(acts)) {
+                    const it = vl.find(x => !x.hide && (x.uid === k || x.vid === k));
+                    if (!it) continue;
+                    const z = it.frontFieldZoomImgs || {};
+                    const ok = (
+                        it.imgurl === act.imgurl &&
+                        it.imgVThreeToFour === act.imgVThreeToFour &&
+                        it.img235 === act.img235 &&
+                        it.imgSquare === act.imgSquare &&
+                        it.imgurlsrc === 'capture' &&
+                        z.normal === act.imgurl &&
+                        z['235'] === act.img235
+                    );
+                    if (!ok) {
+                        store.dispatch({type: 'creationVideo/updateVideo', payload: act});
+                        n++;
+                    }
+                }
+                return n;
+            })(%s)""" % json.dumps(acts))
+            if fixed:
+                self.sleep(0.35)
+                self.log(f"  (整批复检发现 {fixed} 条封面被企鹅号后台异步改回推荐封面，已自动纠回自定义封面)")
+        except Exception:
+            pass
 
     def set_cover(self, v):
         if not C.exists(v.cover):
@@ -490,10 +582,10 @@ class Runner:
             self.log("  封面图太小,放大了再传(会有点糊,最好让员工出大一点的图)")
         first = vfile or upfile                             # 竖的比例在前(3:4 先来):有竖图就先传竖图
         r = self.ev("""(() => {
-            const p = window.__qe.panel();
-            const b = [...p.querySelectorAll('button[class*=commonThumb]')].find(e => window.__qe.vis(e));
+            const cw = window.__qe.coverEl() || window.__qe.panel();
+            const b = [...cw.querySelectorAll('button[class*=commonThumb]')].find(e => window.__qe.vis(e));
             if (b) { b.scrollIntoView({block:'center'}); b.click(); return 'ok'; }
-            const rpl = [...p.querySelectorAll('.omui-thumb__action span, [class*=coverRight] button, [class*=coverWrapper] button')].find(
+            const rpl = [...cw.querySelectorAll('.omui-thumb__action span, button')].find(
                 e => /更换|替换|修改|重新/.test((e.innerText||'').trim())
             );
             if (rpl) { rpl.scrollIntoView({block:'center'}); rpl.click(); return 'ok'; }
@@ -640,13 +732,12 @@ class Runner:
         if title and title in self._covers_set:
             return True
         return bool(self.ev("""(() => {
-            const p = window.__qe.panel(); if (!p) return false;
-            const plus = [...p.querySelectorAll('button[class*=commonThumb]')].some(
+            const cw = window.__qe.coverEl(); if (!cw) return false;
+            const plus = [...cw.querySelectorAll('button[class*=commonThumb]')].some(
               e => window.__qe.vis(e) && (e.classList.contains('omui-button--add') || !e.querySelector('img'))
             );
-            if (plus || !(p.innerText || '').includes('3:4')) return false;
-            const cwrap = p.querySelector('[class*=coverRight]') || p;
-            const uniq = new Set([...cwrap.querySelectorAll('img')].filter(i => window.__qe.vis(i) && /^https?:/.test(i.src || '')).map(i => i.src));
+            if (plus || !(cw.innerText || '').includes('3:4')) return false;
+            const uniq = new Set([...cw.querySelectorAll('img')].filter(i => window.__qe.vis(i) && /^https?:/.test(i.src || '')).map(i => i.src));
             // 企鹅号「智能推荐封面图」会把 4 个框全填成同一个 URL(uniq.size <= 1)，这种绝不算已设好！
             return uniq.size >= 2;
         })()"""))
@@ -798,6 +889,7 @@ class Runner:
         else:
             self.go_create()
             self.upload(videos)
+        self._fast_acts = {}
         res = {}
         for v in videos:
             ok, why = self._prepare_one(v)
@@ -810,6 +902,7 @@ class Runner:
                     self.log(f"「{v.title[:24]}」没摆好,再试一次…")
                     res[id(v)] = self._prepare_one(v)
                     on_one(v, *res[id(v)])
+        self._reverify_fast_covers()
         return [(v, *res[id(v)]) for v in videos]
 
     # ---------------- 定时发布:没摆好的关掉(页签 × →「放弃编辑」),不发它 ----------------
