@@ -317,11 +317,11 @@ class Runner:
         raise PrepError("等不到每条视频的小页签出来(等了 120 秒)")
 
     def select_tab(self, title: str):
-        r = self.ev("""((w) => { const e = window.__qe.tabs().find(e => (e.innerText||'').trim() === w); if (!e) return false; e.click(); return true; })(%r)""" % title)
+        # 页签上通常是原来的文件名;若新版随标题框改干净了(set_title),两个都认
+        want = [title] + ([self._shown[title]] if title in getattr(self, "_shown", {}) else [])
+        r = self.ev("""((ws) => { const e = window.__qe.tabs().find(e => ws.includes((e.innerText||'').trim())); if (!e) return false; e.click(); return true; })(%s)""" % _js_list(want))
         if not r:
             raise PrepError("顶上找不到这条的小页签")
-        # 页签上一直是原来的文件名;标题框可能被 set_title 改干净了(2026-10-18 实测),两个都认
-        want = [title] + ([self._shown[title]] if title in getattr(self, "_shown", {}) else [])
         self.wait("((ws) => { const t = window.__qe.titleEl(); return !!t && ws.includes(window.__qe.titleVal(t)); })(%s)" % _js_list(want),
                   15, "切到这条")
 
@@ -546,17 +546,32 @@ class Runner:
                     const it = vl.find(x => !x.hide && (x.uid === k || x.vid === k));
                     if (!it) continue;
                     const z = it.frontFieldZoomImgs || {};
+                    const isHoriz = (Number(it.width) && Number(it.height))
+                        ? Number(it.width) >= Number(it.height)
+                        : (it.layout === 'h');
+                    const sizeKey = isHoriz ? '640360' : '7201280';
+                    const wantDirect = isHoriz ? 0 : 1;
+                    const extObj = {'1': act.imgurl};
+                    extObj[sizeKey] = act.imgurl;
+                    const wantExt = JSON.stringify(extObj);
                     const ok = (
                         it.imgurl === act.imgurl &&
                         it.imgVThreeToFour === act.imgVThreeToFour &&
                         it.img235 === act.img235 &&
                         it.imgSquare === act.imgSquare &&
                         it.imgurlsrc === 'capture' &&
+                        it.img_direct === wantDirect &&
                         z.normal === act.imgurl &&
                         z['235'] === act.img235
                     );
                     if (!ok) {
-                        store.dispatch({type: 'creationVideo/updateVideo', payload: act});
+                        const patch = Object.assign({}, act, {
+                            uid: it.uid || act.uid,
+                            vid: it.vid || act.vid,
+                            img_direct: wantDirect,
+                            imgurl_ext: wantExt,
+                        });
+                        store.dispatch({type: 'creationVideo/updateVideo', payload: patch});
                         n++;
                     }
                 }
@@ -844,13 +859,24 @@ class Runner:
             self.__dict__.setdefault("_shown", {})[orig] = new     # 页签上还是原名,select_tab 要认新标题
 
     def _prepare_one(self, v) -> tuple[bool, str]:
-        """这条:切过去、等传完、封面、自主声明、AI 声明。返回 (成没成, 说明)。"""
+        """这条:切过去、(按需等传完)、封面、自主声明、AI 声明。返回 (成没成, 说明)。"""
         self._chk()
         self.ensure_visible()
         self.log(f"「{v.title[:24]}」")
         try:
+            if getattr(self, "page", None) is not None:
+                try:
+                    if self._click_continue_upload():
+                        self.log("检测到视频超 500M 提示，已自动点「继续上传」")
+                        self.sleep(0.5)
+                except CdpError:
+                    pass
             self.select_tab(v.title)
-            self.wait_uploaded(v.title)
+            if not getattr(self, "_skip_upload_wait", False):
+                self.wait_uploaded(v.title)
+            elif getattr(self, "page", None) is not None:
+                # 边传视频边提前填封面：只等封面区域挂出来即可（一般 <0.2 秒），不傻等视频 100% 传完
+                self.wait("!!window.__qe.coverEl()", 10, "封面区加载")
         except Stop:
             raise
         except (PrepError, CdpError) as e:
@@ -876,11 +902,30 @@ class Runner:
                 self.log(f"  ✘ {what}:{e}")
         if errs:
             return False, ";".join(errs) + "。没弄好的那几步在罐头里手动补一下"
-        self.log("  摆好了")
+        self.log("  封面与声明已先填好（等视频传完）" if getattr(self, "_skip_upload_wait", False) else "  摆好了")
         return True, ""
+
+    def _wait_one_uploaded(self, v) -> tuple[bool, str]:
+        """第 2 轮收尾：切回这条确认视频真正「上传成功」。返回 (成没成, 说明)。"""
+        self._chk()
+        self.ensure_visible()
+        try:
+            self.select_tab(v.title)
+            self.wait_uploaded(v.title)
+            self.log(f"「{v.title[:24]}」视频传完，摆好了")
+            return True, ""
+        except Stop:
+            raise
+        except (PrepError, CdpError) as e:
+            self.shot(f"出错_上传_{v.title[:8]}")
+            self._close_dialog()
+            self.log(f"  ✘ 「{v.title[:24]}」{e}")
+            return False, str(e)
 
     def prepare_batch(self, account: str, videos, on_one=lambda v, ok, why: None, retry: bool = False) -> list[tuple]:
         """把这批摆到「account」的发布页上。每条做完调 on_one(视频, 成没成, 说明)。返回 [(视频, 成没成, 说明)]。
+        2026-12-09 并行加速：真机页面下先趁视频后台上传时一口气把所有条的标题/封面/自主声明提前填好，
+        再统一等所有视频「上传成功」，最后复检全部极速封面（防上传完成瞬间企鹅号推荐封面顶掉）。
         retry = 没摆好的整批弄完以后原地再弄一次(定时发布没人看着,2026-10-17 用户定:再试一次,还不行就跳过)。"""
         self.open_account(account)
         pend = self.pending_videos()
@@ -891,17 +936,40 @@ class Runner:
             self.upload(videos)
         self._fast_acts = {}
         res = {}
-        for v in videos:
-            ok, why = self._prepare_one(v)
-            res[id(v)] = (ok, why)
-            if ok or not retry:
-                on_one(v, ok, why)
+        parallel_fill = getattr(self, "page", None) is not None
+        if parallel_fill:
+            # 第 1 轮：趁视频正在后台上传，提前把每条的标题/封面/自主声明都填好
+            self._skip_upload_wait = True
+            try:
+                for v in videos:
+                    res[id(v)] = self._prepare_one(v)
+            finally:
+                self._skip_upload_wait = False
+            # 第 2 轮：确认每条视频都真正「上传成功」（第 1 轮已填好的条，上传完后才报 on_one 成功）
+            for v in videos:
+                ok1, why1 = res[id(v)]
+                if ok1:
+                    ok2, why2 = self._wait_one_uploaded(v)
+                    res[id(v)] = (ok2, why2)
+                    if ok2 or not retry:
+                        on_one(v, ok2, why2)
+                else:
+                    if not retry:
+                        on_one(v, ok1, why1)
+        else:
+            for v in videos:
+                ok, why = self._prepare_one(v)
+                res[id(v)] = (ok, why)
+                if ok or not retry:
+                    on_one(v, ok, why)
         if retry:
             for v in videos:
                 if not res[id(v)][0]:
                     self.log(f"「{v.title[:24]}」没摆好,再试一次…")
                     res[id(v)] = self._prepare_one(v)
                     on_one(v, *res[id(v)])
+        if parallel_fill and getattr(self, "_fast_acts", None):
+            self.sleep(0.5)
         self._reverify_fast_covers()
         return [(v, *res[id(v)]) for v in videos]
 
@@ -914,8 +982,16 @@ class Runner:
             self.ensure_visible()
             if t not in self.pending_videos():
                 continue
-            # 只有选中的那个页签才显示 ×(.omui-icon-close),没选中的那里是「传完了」的小勾(2026-10-17 实测)→ 先切过去
+            # 只有选中的那个页签才显示 ×(.omui-icon-close),2026-12 新版还要求鼠标悬停到页签上才把绿勾切换成 × → 先切过去、移开再悬停
             self.select_tab(t)
+            self.page.cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 10, "y": 10})
+            self.sleep(0.15)
+            tab_xy = self.ev("""((w) => { const e = window.__qe.tabs().find(e => (e.innerText||'').trim() === w); if (!e) return null;
+                const it = e.parentElement; it.scrollIntoView({block: 'nearest', inline: 'nearest'});
+                const r = it.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })(%r)""" % t)
+            if tab_xy:
+                self.page.cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": tab_xy[0], "y": tab_xy[1]})
+                self.sleep(0.3)
             xy = self.ev("""((w) => { const e = window.__qe.tabs().find(e => (e.innerText||'').trim() === w); if (!e) return null;
                 const it = e.parentElement; it.scrollIntoView({block: 'nearest', inline: 'nearest'});
                 const x = it.querySelector('.omui-icon-close'); if (!x || !window.__qe.vis(x)) return null;
@@ -923,20 +999,22 @@ class Runner:
             if not xy:
                 raise PrepError(f"「{t[:20]}」的小页签上找不到关掉的 ×")
             self.page.cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": xy[0], "y": xy[1]})
-            self.sleep(0.3)
+            self.sleep(0.25)
             self.page.click_xy(xy[0], xy[1])
-            # 罐头弹的框(2026-10-17 实测):标题「放弃编辑」,正文「放弃后不可恢复,是否放弃编辑下面的视频? <标题>」,按钮「确认 / 取消」
-            # (「不可恢复」说的是罐头里编辑到一半的东西,硬盘上的视频文件不动)。认准是这条的「放弃编辑」框才点「确认」
-            self.wait("((w) => { const d = window.__qe.dlg(); const s = d ? (d.innerText || '') : ''; return s.includes('放弃编辑') && s.includes(w); })(%r)" % t,
-                      10, "「放弃编辑」的框")
+            # 兼容旧版(「放弃编辑」+标题+「确认」)与 2026-12 新版(「操作提示」+「当前视频未保存为草稿，是否确认删除？」+「确认/存草稿」)
+            # (都不动硬盘上的视频文件，绝不点「存草稿」)。认准对话框才点「确认」
+            self.wait("((w) => { const d = window.__qe.dlg(); const s = d ? (d.innerText || '') : ''; return (s.includes('放弃编辑') && s.includes(w)) || (s.includes('未保存为草稿') && s.includes('确认删除')); })(%r)" % t,
+                      10, "放弃编辑/删除确认框")
             r = self.ev("""((w) => { const d = window.__qe.dlg(); const s = d.innerText || '';
                 const h = ((d.querySelector('.omui-dialog-header') || {}).innerText || '').trim();
-                if (h !== '放弃编辑' || !s.includes(w)) return 'wrong';
+                const okOld = h === '放弃编辑' && s.includes(w);
+                const okNew = s.includes('未保存为草稿') && s.includes('确认删除');
+                if (!okOld && !okNew) return 'wrong';
                 const b = [...d.querySelectorAll('button')].find(b => window.__qe.vis(b) && (b.innerText||'').trim() === '确认');
                 if (!b) return 'no'; b.click(); return 'ok'; })(%r)""" % t)
             if r != "ok":
                 self._close_dialog()
-                raise PrepError(f"关「{t[:20]}」的「放弃编辑」框不对劲({r}),没点")
+                raise PrepError(f"关「{t[:20]}」的确认框不对劲({r}),没点")
             self.wait("((w) => !window.__qe.tabs().some(e => (e.innerText||'').trim() === w))(%r)" % t, 15, f"「{t[:20]}」的页签关掉")
             self.log(f"  没摆好的「{t[:20]}」关掉了(放弃编辑,没发)")
 

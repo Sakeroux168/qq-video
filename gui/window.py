@@ -2868,7 +2868,7 @@ class MainWindow(QMainWindow):
             self.row_note[v.path] = WAIT_NOTE            # (用户:一直「排队中」以为卡住了,其实在传)
             if v in self.videos:
                 self._fill_row(self.videos.index(v))
-        self.say(f"开始给「{acc}」摆 {len(vids)} 条:先把这 {len(vids)} 条视频一起传到罐头里(网慢的话要几分钟),传完再一条条弄封面…")
+        self.say(f"开始给「{acc}」摆 {len(vids)} 条:视频传上去后马上边传边提前填封面和声明，传完自动复检…")
         self._refresh_buttons()
 
     def stop_batch(self):

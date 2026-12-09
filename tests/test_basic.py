@@ -1756,6 +1756,42 @@ def test_prepare_retry(tmp: Path):
     tries.clear()
     r.prepare_batch("号", vs, retry=False)
     check(tries == {"好": 1, "坏": 1, "第二次好": 1}, "平时(人看着)不重试")
+    # 2026-12-09 并行加速：真机页面(r.page 非空)下第 1 轮先边传边填封面(带 _skip_upload_wait=True)，
+    # 第 2 轮再统一等每条上传完成并触发 on_one，上传失败的项能正确标失败并在 retry=True 时重试
+    rp = object.__new__(Runner)
+    rp.log, rp.stopped = (lambda m: None), (lambda: False)
+    rp.open_account = rp.go_create = lambda *a: None
+    rp.upload = lambda vs: None
+    rp.pending_videos = lambda: []
+    rp.sleep = lambda s: None
+    rp.page = object()
+    order: list[str] = []
+    waits: dict[str, int] = {}
+
+    def p_one(v):
+        skip = bool(getattr(rp, "_skip_upload_wait", False))
+        order.append(f"fill:{v.title}:skip={int(skip)}")
+        return (v.title != "封面坏" or not skip), ("" if v.title != "封面坏" or not skip else "封面:失败")
+
+    def w_one(v):
+        waits[v.title] = waits.get(v.title, 0) + 1
+        order.append(f"wait:{v.title}")
+        return (v.title != "上传坏"), ("" if v.title != "上传坏" else "视频上传失败")
+
+    reverified = []
+    rp._prepare_one = p_one
+    rp._wait_one_uploaded = w_one
+    rp._reverify_fast_covers = lambda: reverified.append(True)
+    pvs = [NS(title="A"), NS(title="上传坏"), NS(title="封面坏")]
+    got2 = []
+    res2 = rp.prepare_batch("号", pvs, on_one=lambda v, ok, why: got2.append((v.title, ok, why)), retry=True)
+    check(order[:3] == ["fill:A:skip=1", "fill:上传坏:skip=1", "fill:封面坏:skip=1"],
+          f"第 1 轮应先不等视频传完把全部封面填好 -> {order}")
+    check(order[3:5] == ["wait:A", "wait:上传坏"], f"第 2 轮只对第 1 轮填好的等上传完成 -> {order}")
+    check(order[5:] == ["fill:上传坏:skip=0", "fill:封面坏:skip=0"], f"retry=True 时失败项完整重试(不跳过等上传) -> {order}")
+    check([(v.title, ok) for v, ok, _ in res2] == [("A", True), ("上传坏", True), ("封面坏", True)]
+          and len(got2) == 3 and len(reverified) == 1,
+          f"并行摆视频结果/回调/整批复检应全部正常 -> res={res2}, got={got2}, rev={reverified}")
     from qe.prepare import FORBID
     check(not FORBID.search("放弃编辑"), "「放弃编辑」能点(不是发布)")
     import datetime as dt
