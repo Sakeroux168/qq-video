@@ -395,7 +395,7 @@ _REC_ALLOW = frozenset({
     "api_result", "api_begin", "try_begin", "mark_moved", "relink",
     "api_finish", "resolve_unsure", "resolve_found", "note_once", "repath",
     "mark_sent", "mark_failed_published", "drop_batch", "mark_unsent", "undo_sent",
-    "unsure_paths", "failed_in_batch", "ready_in_batch", "staged_rows_in_batch", "reconcile_staged",
+    "unsure_paths", "failed_in_batch", "ready_in_batch", "staged_rows_in_batch", "reconcile_staged", "unstage_path",
     "status_of", "blocked",
     "rows", "sent_on", "published_on", "sent_row", "problems_on", "summary",
     "open_batches", "find_for_cover", "search_title", "status_by_id", "movable_ids_for_keys",
@@ -573,7 +573,7 @@ class HostServer:
                             "prepared", "failed", "mark_batch_published", "manual_published", "api_result",
                             "api_begin", "try_begin", "mark_moved", "relink", "api_finish", "resolve_unsure",
                             "resolve_found", "note_once", "repath", "mark_sent", "mark_failed_published",
-                            "drop_batch", "mark_unsent", "undo_sent"
+                            "drop_batch", "unstage_path", "mark_unsent", "undo_sent"
                         ):
                             srv_ref._notify("rec")
                         self._send_json(200, {"ok": True, "result": res, "delta": delta})

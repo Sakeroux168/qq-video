@@ -6883,6 +6883,42 @@ def test_vcheck(tmp: Path):
     finally:
         apiacc.check_accounts, apiacc.unseal, omapi.Client = real
 
+    # 2026-12-09 实时查罐头状态（无钥匙 cl=None、覆盖已发布/审核中/加工中/定时/草稿/发布页待发布 + unstage_path）
+    orig_web, orig_can = verify.web_between, verify._can_web
+    try:
+        verify._can_web = lambda: True
+        fake_web = [
+            {"aid": "A1", "vid": "", "title": "已发布片", "flag": "发布成功", "deleted": False, "time": f"{today} 16:54:00", "img": "", "url": ""},
+            {"aid": "A2", "vid": "", "title": "审核中片", "flag": "审核中", "deleted": False, "time": f"{today} 17:10:00", "img": "", "url": ""},
+            {"aid": "A3", "vid": "", "title": "加工中片", "flag": "加工中", "deleted": False, "time": f"{today} 17:11:00", "img": "", "url": ""},
+            {"aid": "A4", "vid": "", "title": "草稿箱片", "flag": "草稿", "deleted": False, "time": "", "img": "", "url": ""},
+            {"aid": "", "vid": "", "title": "发布页片", "flag": "发布页待发布", "deleted": False, "time": f"{today} 17:12:00", "img": "", "url": ""},
+        ]
+        verify.web_between = lambda *a, **k: list(fake_web)
+        w_items = [
+            {"i": 0, "title": "已发布片", "alts": [], "account": "家长研习空间", "sent_day": "", "staged": True},
+            {"i": 1, "title": "审核中片", "alts": [], "account": "家长研习空间", "sent_day": "", "staged": True},
+            {"i": 2, "title": "加工中片", "alts": [], "account": "家长研习空间", "sent_day": "", "staged": False},
+            {"i": 3, "title": "草稿箱片", "alts": [], "account": "家长研习空间", "sent_day": "", "staged": True},
+            {"i": 4, "title": "发布页片", "alts": [], "account": "家长研习空间", "sent_day": "", "staged": True},
+            {"i": 5, "title": "确实没传", "alts": [], "account": "家长研习空间", "sent_day": "", "staged": True},
+        ]
+        wr = verify.check_videos(None, w_items, today, nick="家长研习空间", open_if_needed=True)
+        check(wr[0]["kind"] == "on" and wr[0]["fix"] == "mark", f"无钥匙通过罐头查已发布 -> {wr[0]}")
+        check(wr[1]["kind"] == "wait" and wr[1]["fix"] == "mark" and "审核中" in wr[1]["text"], f"查出审核中 -> {wr[1]}")
+        check(wr[2]["kind"] == "wait" and wr[2]["fix"] == "mark" and "加工中" in wr[2]["text"], f"查出加工中 -> {wr[2]}")
+        check(wr[3]["kind"] == "bad" and wr[3]["fix"] == "unstage" and "草稿箱" in wr[3]["text"], f"查出草稿(空时间也认) -> {wr[3]}")
+        check(wr[4]["kind"] == "creating" and wr[4]["fix"] == "" and "发布页" in wr[4]["text"], f"查出还在发布页摆着 -> {wr[4]}")
+        check(wr[5]["kind"] == "none" and wr[5]["fix"] == "unstage", f"后台没有且本地摆好:可解开待发 -> {wr[5]}")
+        # unstage_path 只解开摆好，不动已发
+        v_stg = F.Video(path=str(d0 / "stg.mp4"), title="stg", account="家长研习空间", employee="", date="12.9")
+        (d0 / "stg.mp4").write_bytes(b"x")
+        rec.prepared(v_stg, "b-stg")
+        check(rec.status_of(v_stg.path) == "摆好", "先记成摆好")
+        check(rec.unstage_path(v_stg.path) == 1 and rec.status_of(v_stg.path) == "", "unstage_path 解开摆好回到待发")
+    finally:
+        verify.web_between, verify._can_web = orig_web, orig_can
+
 
 def test_outro_cut(tmp: Path):
     """用户 2026-11-16:结尾有求关注头像 / 别人账号 / 二维码 → 全部号都查,剪前给人看,剪掉照样发,原片进「结尾原片」。"""

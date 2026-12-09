@@ -558,6 +558,7 @@ class MainWindow(QMainWindow):
         self.table.customContextMenuRequested.connect(self._table_menu)
         self.table.itemSelectionChanged.connect(self._check_line)
         self.table.itemSelectionChanged.connect(self._crop_button)
+        self.table.itemSelectionChanged.connect(self._update_check_qq_btn)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
@@ -691,6 +692,12 @@ class MainWindow(QMainWindow):
         self.b_dupname.setToolTip("重名的(发过同名 / 同一天有几条同名):AI 照原标题改一个意思相近的新标题,先给你看,点「改」才改。\n"
                                   "确实是重复的视频:点一下那条,按键盘 Delete 删掉(挪进「重复删除」文件夹)。")
         self.b_dupname.clicked.connect(self.edu_dupname)
+        self.b_check_qq = QPushButton("查罐头状态")
+        self.b_check_qq.setToolTip(
+            "去创作罐头实时查选中的视频有没有传上去（不管已发布、审核中、加工中、定时发布、草稿还是还在发布页摆着，都能查出来）。\n"
+            "不选默认查当前这批或列表全部；查完可一键同步「已发 / 解开待发 / 改回还没发」，不发也不删。"
+        )
+        self.b_check_qq.clicked.connect(lambda: self.check_on_qq())
         self.b_crop = QPushButton("打回字幕被裁的")
         self.b_crop.setToolTip("影视号字幕被裁的:视频连封面挪进素材盘的「打回视频\\账号名」文件夹,你再跟同事说重新处理")
         self.b_crop.clicked.connect(self.crop_back)
@@ -699,7 +706,7 @@ class MainWindow(QMainWindow):
         self.b_outro.setToolTip("结尾有求关注 / 别人账号 / 二维码的:先给你看截帧和剪切时间,确认后把那几秒剪掉;原片挪进旁边的「结尾原片」")
         self.b_outro.clicked.connect(self.cut_outro)
         self.b_outro.hide()
-        for b in (self.b_vert, self.b_wm, self.b_blur, self.b_dupname, self.b_crop, self.b_outro, self.b_review, self.b_allok):
+        for b in (self.b_vert, self.b_wm, self.b_blur, self.b_dupname, self.b_check_qq, self.b_crop, self.b_outro, self.b_review, self.b_allok):
             tools.addWidget(b)
             if b is self.b_review:
                 tools.addWidget(help_dot("标黄"))
@@ -2470,26 +2477,66 @@ class MainWindow(QMainWindow):
         self._update_tree_counts()
         return back
 
+    def _update_check_qq_btn(self):
+        """查罐头状态按钮跟着选中走：选了几条就查几条，没选则查当前这批或列表全部。"""
+        if not hasattr(self, "b_check_qq"):
+            return
+        running = bool(self.worker and self.worker.isRunning())
+        sel = sorted({ix.row() for ix in self.table.selectedIndexes() if ix.row() < len(self.videos)})
+        if sel:
+            self.b_check_qq.setText(f"查罐头状态({len(sel)}条)")
+            self.b_check_qq.setEnabled(not running)
+        elif self.batch_id and self.batch_videos:
+            self.b_check_qq.setText(f"查罐头状态(这批{len(self.batch_videos)}条)")
+            self.b_check_qq.setEnabled(not running)
+        elif self.videos:
+            self.b_check_qq.setText(f"查罐头状态(全部{len(self.videos)}条)")
+            self.b_check_qq.setEnabled(not running)
+        else:
+            self.b_check_qq.setText("查罐头状态")
+            self.b_check_qq.setEnabled(False)
+
     def check_on_qq(self, rows: list[int] | None = None):
-        """右键「去企鹅号查选中的」(用户 2026-11-09):只读企鹅号后台,按标题对;对不上的在小窗里人自己勾了再改。"""
+        """「查罐头状态」/ 右键「去企鹅号查选中的」:通过创作罐头实时查选中的视频是否上传（含已发布/审核中/加工中/定时/草稿/发布页待发布）。"""
         from qe import titleclean
         from gui.vcheck_dialog import VCheckDialog
-        rows = rows if rows is not None else sorted({ix.row() for ix in self.table.selectedIndexes()})
-        vids = [self.videos[r] for r in rows if r < len(self.videos)]
+        if rows is not None:
+            vids = [self.videos[r] for r in rows if r < len(self.videos)]
+        else:
+            sel = sorted({ix.row() for ix in self.table.selectedIndexes() if ix.row() < len(self.videos)})
+            if sel:
+                vids = [self.videos[r] for r in sel]
+            elif self.batch_id and self.batch_videos:
+                vids = list(self.batch_videos)
+            else:
+                vids = list(self.videos)
         if not vids:
-            QMessageBox.information(self, "去企鹅号查", "先在列表里选中要查的视频。")
+            QMessageBox.information(self, "查罐头状态", "列表里现在没有视频，先在左边勾上员工。")
             return
         items, today = [], bj_now().strftime("%Y-%m-%d")
         for k, v in enumerate(vids):
             row = self.rec.sent_row(v.path)
+            st = self.rec.status_of(v.path)
             alt = titleclean.clean(v.title)
-            items.append({"i": k, "title": v.title, "alts": [alt] if alt else [], "account": v.account,
-                          "sent_day": (str(row.get("published_at") or "")[:10] or today) if row else ""})
+            items.append({
+                "i": k, "title": v.title, "alts": [alt] if alt else [], "account": v.account,
+                "sent_day": (str(row.get("published_at") or "")[:10] or today) if row else "",
+                "staged": (st == "摆好"),
+            })
         d = VCheckDialog(self.rec, vids, items, today, self)
         d.exec()
         if d.changed:
+            if self.batch_id:
+                try:
+                    left = self.rec.ready_in_batch(self.batch_id)
+                except LanError:
+                    left = 1
+                if left == 0:
+                    self._yellow_stop = False
+                    self.batch_id = ""
             back = self._after_status_change({v.account for v in vids})
-            self.say("去企鹅号查完改了记录" + (f";留到明天的 {back} 条放回来了" if back else ""))
+            self._refresh_buttons()
+            self.say("去罐头查完已同步记录" + (f";留到明天的 {back} 条放回来了" if back else ""))
 
     def preview_cover(self, row: int | None = None):
         """封面预览:看软件选的、拖框改。"""
@@ -2551,6 +2598,7 @@ class MainWindow(QMainWindow):
         self.tree.setEnabled(not running)
         if hasattr(self, "lab_scope"):
             self._update_scope()
+        self._update_check_qq_btn()
         self._edu_hero()
 
     def _edu_hero(self):

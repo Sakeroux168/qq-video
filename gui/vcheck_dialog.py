@@ -29,14 +29,11 @@ class VCheckWorker(QThread):
         for k, (nick, items) in enumerate(self.groups.items()):
             if self.stop:
                 return
-            self.step.emit(f"正在查「{nick}」({k + 1} / {len(self.groups)},要翻几页后台列表,稍等)…")
+            self.step.emit(f"正在通过创作罐头实时查「{nick}」({k + 1} / {len(self.groups)}，含已发布 / 审核中 / 加工中 / 定时 / 草稿)…")
             a = keys.get(nick)
-            if a is None:
-                self.one.emit(nick, [dict(it, kind="err", text=NO_KEY, fix="") for it in items])
-                continue
             try:
-                cl = omapi.Client(a["client_id"], apiacc.unseal(a["secret"]))
-                res = verify.check_videos(cl, items, self.today, stopped=lambda: self.stop, nick=nick)
+                cl = omapi.Client(a["client_id"], apiacc.unseal(a["secret"])) if a else None
+                res = verify.check_videos(cl, items, self.today, stopped=lambda: self.stop, nick=nick, open_if_needed=True)
             except Exception as e:
                 why = omapi.redact(str(e))[:80] if hasattr(omapi, "redact") else str(e)[:80]
                 res = [dict(it, kind="err", text=f"查不了:{why}", fix="") for it in items]
@@ -57,18 +54,20 @@ class VCheckDialog(QDialog):
         if self.batch_id:
             self.setWindowTitle(f"去后台核对这批 · {nicks_s} · 共 {len(vids)} 条")
         else:
-            self.setWindowTitle(f"去企鹅号查 · {nicks_s} · 选中的 {len(vids)} 条")
-        self.resize(980, 560)
+            self.setWindowTitle(f"查罐头状态 · {nicks_s} · 共 {len(vids)} 条")
+        self.resize(1020, 560)
         v = QVBoxLayout(self)
-        self.head = QLabel(f"正在去企鹅号查 {len(vids)} 条（含已发布与定时发布）…" if self.batch_id else f"正在去企鹅号查 {len(vids)} 条…")
+        self.head = QLabel(
+            f"正在通过创作罐头实时查 {len(vids)} 条（含已发布 / 审核中 / 加工中 / 定时 / 草稿）…"
+        )
         self.head.setObjectName("heroBig")
         self.head.setStyleSheet("font-size:18px;")
         self.head.setWordWrap(True)
         v.addWidget(self.head)
         sub = QLabel(
-            "只读企鹅号后台（含已发布 / 定时发布 / 审核中 / 加工中），不发、不删。查完核对无误后，点右下角一键更新本批状态。"
+            "只读企鹅号后台（含已发布 / 定时发布 / 审核中 / 加工中 / 草稿 / 发布页待发布），不发、不删。查完核对无误后，点右下角一键更新本批状态。"
             if self.batch_id else
-            "只是读一下企鹅号后台,不发、不删。按标题对;对不上的能改(要你自己勾上)。"
+            "通过创作罐头实时读企鹅号后台（已发布 / 审核中 / 加工中 / 定时发布 / 草稿 / 发布页待发布），只读不发不删；对不上的可勾选后点右下角同步状态。"
         )
         sub.setObjectName("muted")
         sub.setWordWrap(True)
@@ -104,10 +103,13 @@ class VCheckDialog(QDialog):
         self.b_unsend = QPushButton("改回还没发")
         self.b_unsend.setToolTip("勾上的「软件记已发、企鹅号上没有」的:软件里改回还没发(之后还会摆),不动文件")
         self.b_unsend.clicked.connect(lambda: self.apply("unsend"))
+        self.b_unstage = QPushButton("解开待发")
+        self.b_unstage.setToolTip("勾上的「软件记摆好等发布、企鹅号上没有」的:解开回到待发,之后还能重摆")
+        self.b_unstage.clicked.connect(lambda: self.apply("unstage"))
         self.b_mark = QPushButton("标成已发")
-        self.b_mark.setToolTip("勾上的「软件记没发、企鹅号上其实有」的:记成已发,发布时间用企鹅号上的")
+        self.b_mark.setToolTip("勾上的「软件记没发/摆好、企鹅号上其实已有（含已发布/审核中/加工中/定时）」的:记成已发,时间用企鹅号上的")
         self.b_mark.clicked.connect(lambda: self.apply("mark"))
-        for b in (self.b_unsend, self.b_mark):
+        for b in (self.b_unsend, self.b_unstage, self.b_mark):
             b.setEnabled(False)
             b.setVisible(not bool(self.batch_id))
             h.addWidget(b)
@@ -149,7 +151,7 @@ class VCheckDialog(QDialog):
         cells = [c0, QTableWidgetItem(r["title"]), QTableWidgetItem(soft), QTableWidgetItem(r["text"])]
         cells[3].setToolTip(r["text"])
         cells[1].setToolTip(f"{r['account']} · {r['title']}")
-        color = {"on": "", "wait": "", "bad": "red", "none": "yellow", "err": "yellow"}.get(r.get("kind") or "", "")
+        color = {"on": "", "wait": "", "creating": "yellow", "bad": "red", "none": "yellow", "err": "yellow"}.get(r.get("kind") or "", "")
         if fix and not r.get("done"):
             color = "red" if fix == "unsend" else ("yellow" if fix in ("mark", "unstage") else color)
         for c, it in enumerate(cells):
@@ -178,7 +180,12 @@ class VCheckDialog(QDialog):
 
     def _end(self):
         rs = list(self.rows.values())
-        on = sum(1 for r in rs if r.get("kind") in ("on", "wait"))
+        pub_n = sum(1 for r in rs if r.get("kind") == "on")
+        wait_n = sum(1 for r in rs if r.get("kind") == "wait")
+        on = pub_n + wait_n
+        creating_n = sum(1 for r in rs if r.get("kind") == "creating")
+        none_n = sum(1 for r in rs if r.get("kind") == "none")
+        bad_n = sum(1 for r in rs if r.get("kind") == "bad")
         un = sum(1 for r in rs if r.get("fix") == "unsend")
         mk = sum(1 for r in rs if r.get("fix") == "mark")
         us = sum(1 for r in rs if r.get("fix") == "unstage")
@@ -186,7 +193,14 @@ class VCheckDialog(QDialog):
         if self.batch_id:
             parts = []
             if mk:
-                parts.append(f"{mk} 条企鹅号已发/已定时（将标成已发）")
+                sub_p = []
+                if pub_n:
+                    sub_p.append(f"已发布 {pub_n}")
+                if wait_n:
+                    sub_p.append(f"审核/加工/定时 {wait_n}")
+                parts.append(f"{mk} 条已在企鹅号（{' · '.join(sub_p)}，将标成已发）" if sub_p else f"{mk} 条企鹅号已发/已定时（将标成已发）")
+            if creating_n:
+                parts.append(f"{creating_n} 条还在发布页摆着没点发布")
             if us:
                 parts.append(f"{us} 条企鹅号未发上（将解开待发）")
             if err:
@@ -195,18 +209,31 @@ class VCheckDialog(QDialog):
             self.lab.setText("已按核对结果自动勾选，确认无误后点右下角「按核对结果一键更新」即可。" if (mk or us) else "")
             self._buttons()
             return
-        if not (un or mk or err):
-            self.head.setText(f"对上了:{on} 条企鹅号上有" + (f",{len(rs) - on} 条还没发、企鹅号上也没有" if len(rs) > on else "") + " ✓")
+        detail = []
+        if on:
+            sub_p = []
+            if pub_n:
+                sub_p.append(f"已发布 {pub_n}")
+            if wait_n:
+                sub_p.append(f"审核/加工/定时 {wait_n}")
+            detail.append(f"{on} 条已在企鹅号（{' · '.join(sub_p)}）" if sub_p else f"{on} 条已在企鹅号")
+        if creating_n:
+            detail.append(f"{creating_n} 条在发布页摆着未点发布")
+        if un:
+            detail.append(f"{un} 条软件记已发、后台没有/打回")
+        if bad_n and bad_n > un:
+            detail.append(f"{bad_n - un} 条在草稿/未通过/失败")
+        if none_n and none_n > max(0, un - bad_n):
+            rem_none = none_n - max(0, un - bad_n)
+            if rem_none > 0:
+                detail.append(f"{rem_none} 条后台没有")
+        if err:
+            detail.append(f"{err} 条查不了")
+        if not (un or mk or us or err):
+            self.head.setText("查完了：" + ("，".join(detail) if detail else "全部对上了") + " ✓")
         else:
-            parts = [f"{on} 条企鹅号上有"]
-            if un:
-                parts.append(f"{un} 条软件记已发、企鹅号上没有 / 没发上")
-            if mk:
-                parts.append(f"{mk} 条软件记没发、企鹅号上其实有")
-            if err:
-                parts.append(f"{err} 条查不了")
-            self.head.setText("查完了:" + ",".join(parts))
-        self.lab.setText("对不上的要改就勾上,再点右边的按钮;不确定的先去企鹅号后台看一眼。" if un or mk else "")
+            self.head.setText("查完了：" + "，".join(detail))
+        self.lab.setText("对不上的要同步软件状态，勾上左侧复选框再点右下角按钮即可。" if (un or mk or us) else "")
         self._buttons()
 
     def _checked(self, fix: str) -> list[int]:
@@ -235,10 +262,13 @@ class VCheckDialog(QDialog):
             self.b_reconcile.setText(f"按核对结果一键更新（{'、'.join(parts)}）" if parts else "按核对结果一键更新")
             self.b_reconcile.setEnabled(bool(n_mk or n_us))
             return
-        for fix, b, name in (("unsend", self.b_unsend, "改回还没发"), ("mark", self.b_mark, "标成已发")):
+        for fix, b, name in (("unsend", self.b_unsend, "改回还没发"), ("unstage", self.b_unstage, "解开待发"), ("mark", self.b_mark, "标成已发")):
             n = len(self._checked(fix))
             b.setText(f"{name}(勾上的 {n} 条)" if n else name)
             b.setEnabled(bool(n))
+        # 只在有需要解开的「摆好等发布」条时显示「解开待发」，平时界面清爽
+        has_us = any(r.get("fix") == "unstage" and not r.get("done") for r in self.rows.values())
+        self.b_unstage.setVisible(has_us)
 
     def apply_reconcile(self):
         """批核对一键更新：发上/定时的改已发（用企鹅号发布时间），没发上的解开摆好回到待发。"""
@@ -290,9 +320,12 @@ class VCheckDialog(QDialog):
         ids = self._checked(fix)
         if not ids:
             return
-        what = "改回还没发" if fix == "unsend" else "标成已发"
-        why = ("软件里改回还没发:之后还会摆它们,每天的已发数跟着减。不动文件、不碰企鹅号。" if fix == "unsend" else
-               "记成已发,发布时间用企鹅号上的:之后不会再摆它们。")
+        what = {"unsend": "改回还没发", "unstage": "解开待发", "mark": "标成已发"}[fix]
+        why = (
+            "软件里改回还没发:之后还会摆它们,每天的已发数跟着减。不动文件、不碰企鹅号。" if fix == "unsend" else
+            "解开「摆好等发布」回到待发状态:之后可以重新摆。不动文件、不碰企鹅号。" if fix == "unstage" else
+            "记成已发,发布时间用企鹅号上的:之后不会再摆它们。"
+        )
         if not A.ask(self, what, f"这 {len(ids)} 条{what}?\n\n" + "\n".join(f"· {self.rows[i]['title'][:30]}" for i in ids[:8]) +
                      ("\n…" if len(ids) > 8 else "") + "\n\n" + why, what, "先不", default_no=True):
             return
@@ -301,8 +334,14 @@ class VCheckDialog(QDialog):
             r = self.rows[i]
             if fix == "unsend":
                 self.rec.undo_sent(v.path, "(去企鹅号查了没有,人改回没发)")
-            elif self.rec.status_of(v.path) != "已发":
-                self.rec.manual_published(v, "去企鹅号查到发出去了,人标成已发", at=r.get("at") or "")
+            elif fix == "unstage":
+                if hasattr(self.rec, "unstage_path"):
+                    self.rec.unstage_path(v.path)
+            else:
+                if self.rec.status_of(v.path) == "摆好" and hasattr(self.rec, "unstage_path"):
+                    self.rec.unstage_path(v.path, "(去企鹅号查到已有,转标成已发)")
+                if self.rec.status_of(v.path) != "已发":
+                    self.rec.manual_published(v, "去企鹅号查到发出去了,人标成已发", at=r.get("at") or "")
             r["done"] = what
             self._row(self._order().index(i))
         self.changed = True

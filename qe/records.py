@@ -549,6 +549,21 @@ class Records:
             self.conn.commit()
             return cur.rowcount
 
+    def unstage_path(self, path: str, note: str = "(核对企鹅号未发上,解开待发)") -> int:
+        """把单条「摆好」记录解开作废，回到待发状态（不碰已发记录）。"""
+        pk = pkey(path)
+        if not pk:
+            return 0
+        with _LOCK:
+            self._fill()
+            cur = self.conn.execute(
+                "UPDATE posts SET status='作废', note=COALESCE(note,'') || ?, sync_rev=? "
+                "WHERE status='摆好' AND pkey=?",
+                (note, self._next_rev(), pk),
+            )
+            self.conn.commit()
+            return int(cur.rowcount or 0)
+
     def status_of(self, path: str) -> str:
         """这条视频现在的状态:已发 > 结果不明(接口发了一半 / 没收到回话,不能自动再发) > 摆好 > ''
         (没摆过 / 没摆成 / 没发成 / 作废都算没发)。"""

@@ -14,7 +14,7 @@ PUBLISHED_FLAGS = ("发布成功", "已发布")
 OK_FLAGS = PUBLISHED_FLAGS
 # 只有真正进入企鹅号「已发布」(发布成功 / 已发布)才计入实发条数。
 # 审核中 / 加工中(处理中 / 代号10) / 定时没到点 等单独记在 review，并列入明细提醒（默认不打勾，避免刚发不久误重发）。
-BAD_FLAGS = ("审核不通过", "审核未通过", "未通过", "未发布", "发布失败", "已下线", "已删除")
+BAD_FLAGS = ("审核不通过", "审核未通过", "未通过", "未发布", "发布失败", "已下线", "已删除", "草稿", "发布页待发布")
 
 
 def _published(p: dict) -> bool:
@@ -269,11 +269,83 @@ def _web_flag(a: dict, cl) -> str:
     return "发布成功"
 
 
+def _find_web_tab(nick: str) -> dict | None:
+    """在创作罐头当前打开的网页里找 nick 对应的企鹅号页面。"""
+    if not nick:
+        return None
+    try:
+        from . import cdp
+        ports = cdp.find_ports()
+    except Exception:
+        return None
+    if not ports:
+        return None
+    tabs = []
+    for port in ports:
+        try:
+            for t in cdp.targets(port):
+                url = t.get("url") or ""
+                if "om.qq.com" in url and "/userauth" not in url.lower() and t.get("type") in ("page", "webview"):
+                    tabs.append(t)
+        except Exception:
+            continue
+    nick_js = "(document.querySelector('[class*=usernameText],[class*=userName],[class*=nick],[class*=user-name],[class*=account],[class*=name]')?.innerText || '').trim()"
+    pick_t = None
+    for t in tabs:
+        try:
+            pg = cdp.Page(t, timeout=8)
+        except Exception:
+            continue
+        try:
+            tn = pg.ev(nick_js, timeout=8) or ""
+            if tn.strip().casefold() == nick.strip().casefold():
+                return t
+            if pick_t is None and _same_web_nick(tn, nick):
+                pick_t = t
+        except Exception:
+            continue
+        finally:
+            pg.close()
+    return pick_t
+
+
+def _open_web_tab(nick: str) -> dict | None:
+    """创作罐头开着但还没点开 nick 的页签时，顺手点开它（只读不点发布），再返回该页签。
+    若罐头收在系统托盘里（首页 hidden=True），Electron 不会挂载新页签，直接快速放弃不傻等 30 秒。"""
+    t = _find_web_tab(nick)
+    if t is not None:
+        return t
+    try:
+        from . import cdp, prepare
+        ports = cdp.find_ports()
+        if not ports:
+            return None
+        home_t = next((x for x in cdp.targets(ports[0]) if "czgts.cn" in (x.get("url") or "") and x.get("type") == "page"), None)
+        if home_t:
+            hpg = cdp.Page(home_t, timeout=5)
+            try:
+                if hpg.ev("!!document.hidden", timeout=4):
+                    return None
+            finally:
+                hpg.close()
+        r = prepare.Runner(log=lambda _m: None)
+        try:
+            r.open_account(nick)
+        finally:
+            r.close()
+    except Exception:
+        return None
+    return _find_web_tab(nick)
+
+
 def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_pages: int = 200,
-                include_pending: bool = True) -> list[dict] | None:
+                include_pending: bool = True, open_if_needed: bool = False,
+                include_extra: bool = False) -> list[dict] | None:
     """若创作罐头里正登着 nick 的企鹅号页面,直接只读 /marticle/article/list 拿实时列表(没有接口 1~2 小时延迟);找不到返回 None。
     2026-12-03: 严格按「已发布」(category=published) 查指定日期实发；
-    include_pending=True 时再补读少量 category=processing(加工中) 与 category=auditing(审核中)，用于把卡住的条目明明白白标出来（不计入已发布实发）。"""
+    include_pending=True 时再补读少量 category=processing(加工中) 与 category=auditing(审核中) 与 schedule(定时发布)；
+    2026-12-09: open_if_needed=True 时若罐头里还没点开这个号会自动顺手点开；
+    include_extra=True 时额外补读草稿(draft)、全量(all, 捕未通过/发布失败)以及当前发布页上正摆着没点发布的视频。"""
     if not nick:
         return None
     try:
@@ -284,33 +356,7 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
     if not ports:
         return None
     import json
-    tabs = []
-    for port in ports:
-        try:
-            for t in cdp.targets(port):
-                url = t.get("url") or ""
-                if "om.qq.com" in url and "/userauth" not in url.lower() and t.get("type") in ("page", "webview"):
-                    tabs.append(t)
-        except Exception:
-            continue
-    nick_js = "(document.querySelector('[class*=userName],[class*=nick],[class*=user-name],[class*=account],[class*=name]')?.innerText || '').trim()"
-    pick_t = None
-    for t in tabs:
-        try:
-            pg = cdp.Page(t, timeout=8)
-        except Exception:
-            continue
-        try:
-            tn = pg.ev(nick_js, timeout=8) or ""
-            if tn.strip().casefold() == nick.strip().casefold():
-                pick_t = t
-                break
-            if pick_t is None and _same_web_nick(tn, nick):
-                pick_t = t
-        except Exception:
-            continue
-        finally:
-            pg.close()
+    pick_t = _open_web_tab(nick) if open_if_needed else _find_web_tab(nick)
     if pick_t is None:
         return None
     try:
@@ -338,7 +384,7 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
                 if not items:
                     break
                 for a in items:
-                    pub_t = str(a.get("pub_time") or a.get("date") or "")
+                    pub_t = str(a.get("pub_time") or a.get("update_time") or a.get("create_time") or a.get("date") or "")
                     aid = str(a.get("article_id") or "")
                     vid = str(a.get("vid") or (a.get("video") or {}).get("vid") or (a.get("article_video_info") or {}).get("vid") or "")
                     key = aid or (("v:" + vid) if vid else "")
@@ -366,6 +412,31 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
                 _fetch_cat("auditing", "审核中", pend_cap, required=False)
             if not (stopped and stopped()):
                 _fetch_cat("schedule", "定时发布", pend_cap, required=False)
+        if include_extra and not (stopped and stopped()):
+            extra_cap = min(max_pages, 15)
+            _fetch_cat("draft", "草稿", extra_cap, required=False)
+            if not (stopped and stopped()):
+                # 补查全量(category=all)：把「未通过 / 发布失败」等不在上述分类里的也拉出来（已查过的靠 seen 自动去重）
+                _fetch_cat("all", None, extra_cap, required=False)
+            # 再顺便看一眼这个号如果正好停在「内容发布」页，上面正摆着哪些还没点发布的视频
+            try:
+                cur_path = pg.ev("location.pathname", timeout=5) or ""
+                if "/main/creation/video" in cur_path:
+                    pend_tabs = pg.ev(
+                        "[...document.querySelectorAll('[class^=\"item-\"] > [class^=\"title-\"]')]"
+                        ".filter(e => e.offsetParent !== null).map(e => (e.innerText || '').trim()).filter(Boolean)",
+                        timeout=5,
+                    ) or []
+                    from .config import bj_now
+                    now_s = bj_now().strftime("%Y-%m-%d %H:%M:%S")
+                    for pt in pend_tabs:
+                        out.append({
+                            "aid": "", "vid": "", "title": str(pt),
+                            "flag": "发布页待发布", "deleted": False,
+                            "time": now_s, "img": "", "url": "",
+                        })
+            except Exception:
+                pass
         return out
     except Exception:
         return None
@@ -762,11 +833,13 @@ def _same_title(keys: list[str], t: str) -> bool:
     return any(k and (pk == k or (min(len(k), len(pk)) >= 8 and (k.startswith(pk) or pk.startswith(k)))) for k in keys)
 
 
-def check_videos(cl, items: list[dict], today: str, stopped=None, nick: str = "") -> list[dict]:
-    """罐头页右键「去企鹅号查选中的」(用户 2026-11-09「去企鹅号查 选中的视频有没有发上去」)。一个号调一次,cl 是这个号的。
-    items:[{title, alts:[摆的时候改成的标题…], sent_day:"2026-11-09"(软件记的发布日子)或 ""(软件记没发)}]。
+def check_videos(cl, items: list[dict], today: str, stopped=None, nick: str = "",
+                 open_if_needed: bool = False) -> list[dict]:
+    """查选中的视频有没有上传到创作罐头 / 企鹅号后台（不管已发布、加工中、审核中、定时发布、草稿、还是正摆在发布页没点发布）。
+    一个号调一次；cl 可以为 None（只要创作罐头开着就能直接实时查，不强求只查钥匙）。
+    items:[{title, alts:[摆的时候改成的标题…], sent_day:"2026-11-09"(软件记的发布日子)或 ""(软件记没发), staged:bool}]。
     已发的读发布那天和前后一天,没发的读最近 3 天(定时发到以后的也算);这些日子的后台列表只翻一遍,按标题对。
-    每条返回 dict(item, kind=on / wait / bad / none, text=大白话, found=企鹅号上那篇, fix=unsend / mark / "", at=企鹅号上的发布时间)。
+    每条返回 dict(item, kind=on / wait / creating / bad / none / err, text=大白话, found=企鹅号上那篇, fix=unsend / mark / unstage / "", at=企鹅号上的发布时间)。
     fix 只是「能改」:不自动改,窗口里人自己勾。"""
     wins = []
     for it in items:
@@ -774,39 +847,52 @@ def check_videos(cl, items: list[dict], today: str, stopped=None, nick: str = ""
         wins.append((_shift(d, -1), _shift(d, 1)) if d else (_shift(today, -2), _shift(today, 7)))
     s = min(w[0] for w in wins) if items else today
     e = max(w[1] for w in wins) if items else today
-    web = web_between(nick, s, e, cl=cl, stopped=stopped) if (items and nick and _can_web()) else None
+    web = (web_between(nick, s, e, cl=cl, stopped=stopped, open_if_needed=open_if_needed, include_extra=True)
+           if (items and nick and _can_web()) else None)
+    if web is None and cl is None and items:
+        return [dict(it, found=None, kind="err", fix="", at="",
+                     text="没连上创作罐头，且这个号还没取钥匙（请先打开创作罐头并登录这个号，或去设置取只查钥匙）") for it in items]
     plat = web if web is not None else (platform_between(cl, s, e, stopped=stopped) if items else [])
     out = []
     for it, (a, b) in zip(items, wins):
         keys = [_tkey(t) for t in [it.get("title")] + list(it.get("alts") or []) if t]
         cands = [p for p in plat if _same_title(keys, p["title"])]
-        inwin = [p for p in cands if a <= p["time"][:10] <= b]
+        inwin = [p for p in cands if not p.get("time") or (a <= p["time"][:10] <= b)]
         on = [p for p in inwin if _on(p)]
+        # 优先认「已发布 / 审核中 / 加工中 / 定时发布」，其次再看「草稿 / 发布页待发布 / 未通过」
         pick = (on or inwin or [None])[0]
         sent = bool(it.get("sent_day"))
         r = dict(it, found=pick, fix="", at="")
         if pick is None:
             r["kind"] = "none"
-            r["text"] = f"企鹅号上 {a[5:]}~{min(b, today)[5:]} 没找到这个标题(在罐头里改过标题发的会对不上,看一眼)"
+            scope = "已发布/审核中/加工中/定时/草稿/发布页均未找到" if web is not None else "接口列表没查到(打开创作罐头可查审核中/加工中)"
+            r["text"] = f"企鹅号上 {a[5:]}~{min(b, today)[5:]} 没找到这个标题（{scope}）"
             if cands:
                 r["text"] += f";别的日子有 {len(cands)} 条同标题的({cands[0]['time'][5:16]})"
         elif _on(pick):
             when = pick["time"][5:16]
             if _wait(pick):
                 r["kind"] = "wait"
-                r["text"] = f"企鹅号上有,还没进入「已发布」:{_wait_label(pick['flag'])}({when})"
+                r["text"] = f"企鹅号上有：{_wait_label(pick['flag'])}（{when}，还没进入「已发布」）"
             else:
                 r["kind"] = "on"
-                r["text"] = f"企鹅号上有:{pick['flag']} {when}"
+                r["text"] = f"企鹅号上有：{pick['flag']}（{when}）"
             if len(on) > 1:
-                r["text"] += f";同标题的有 {len(on)} 条(发重了?)"
+                r["text"] += f"；同标题的有 {len(on)} 条(发重了?)"
             r["at"] = pick["time"]
+        elif pick.get("flag") == "发布页待发布":
+            r["kind"] = "creating"
+            r["text"] = "正在创作罐头「发布页」摆着（还没点发布）"
+        elif pick.get("flag") == "草稿":
+            r["kind"] = "bad"
+            when = (pick.get("time") or "")[5:16]
+            r["text"] = f"在企鹅号「草稿箱」里（还没发布{('，' + when) if when else ''}）"
         else:
             r["kind"] = "bad"
             kind = _bad_kind(pick)
             r["text"] = {"删了": "在企鹅号上被删了", "没发上": f"企鹅号上是「{pick['flag']}」—— 没发上",
                          "打回": f"被审核打回了(企鹅号上是「{pick['flag']}」)"}.get(kind, "企鹅号上这条的状态认不出,看一眼")
-        if sent and r["kind"] in ("bad", "none"):
+        if sent and r["kind"] in ("bad", "none", "creating"):
             r["fix"] = "unsend"
         elif not sent and r["kind"] in ("on", "wait"):
             r["fix"] = "mark"
