@@ -1393,8 +1393,13 @@ class ApiTab(QWidget):
 
     def _remember_check(self, v):
         sig = self._sig(v.path)
-        if sig and v.checks:
-            self.cache[pkey(v.path)] = (sig, dict(v.checks))
+        if not (sig and v.checks):
+            return
+        # 2026-12-09:绝不缓存 bad_read(读不出来)结果，避免共享盘瞬间抖动一次后点刷新也一直卡在「视频读不出来」
+        if v.checks.get("bad_read"):
+            self.cache.pop(pkey(v.path), None)
+            return
+        self.cache[pkey(v.path)] = (sig, dict(v.checks))
 
     def load(self):
         self._show_prev()

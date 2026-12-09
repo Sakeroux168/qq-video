@@ -1055,7 +1055,13 @@ def _publish_batch(
                     s = str(sub_msg or "").strip()
                     if not s:
                         return
-                    if "处理" in s or "vid" in s.lower():
+                    if "排队" in s:
+                        _emit_task({
+                            "op": "update", "id": _tid, "stage": "排队上传", "tone": "warn",
+                            "metric": "等上传通道", "pct": None, "wait_max": 0,
+                        }, deps)
+                        _upd_acc(_nk, status="running", stage="排队上传", detail=f"排队等通道：《{_v.title[:20]}》")
+                    elif "处理" in s or "vid" in s.lower():
                         _emit_task({
                             "op": "update", "id": _tid, "stage": "等平台", "tone": "warn",
                             "metric": "0s / 90s", "pct": 0, "wait_max": 90,

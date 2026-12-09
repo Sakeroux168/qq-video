@@ -70,13 +70,27 @@ def ffmpeg_path() -> str:
 
 
 def probe(path: str, ffmpeg: str = "") -> dict:
-    """{"w", "h", "rot", "dur", "has_audio", "fps", "kbps"};读不出来 w=h=0。转过 90 度的(手机竖着拍、存成横的)按转过以后算。"""
+    """{"w", "h", "rot", "dur", "has_audio", "fps", "kbps"};读不出来 w=h=0。转过 90 度的(手机竖着拍、存成横的)按转过以后算。
+    2026-12-09:共享盘 X: 并发扫描偶尔瞬间抖动/超时导致读出 w=0，非空真文件自动隔 0.4s 重试 1 次。"""
     ff = ffmpeg or ffmpeg_path()
-    try:
-        p = subprocess.run([ff, "-hide_banner", "-i", path], capture_output=True, timeout=30, creationflags=_NOWIN)
-        txt = (p.stderr or b"").decode("utf-8", "replace")
-    except (OSError, subprocess.SubprocessError):
-        txt = ""
+    txt = ""
+    for attempt in range(2):
+        try:
+            p = subprocess.run([ff, "-hide_banner", "-i", path], capture_output=True, timeout=30, creationflags=_NOWIN)
+            txt = (p.stderr or b"").decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
+            txt = ""
+        if re.search(r"Stream #\S+.*?Video:.*?(\d{2,5})x(\d{2,5})", txt):
+            break
+        if attempt == 0:
+            try:
+                if os.path.isfile(path) and os.path.getsize(path) > 0:
+                    import time as _t
+                    _t.sleep(0.4)
+                    continue
+            except OSError:
+                pass
+        break
     w = h = rot = 0
     dur = 0.0
     fps = 0.0
