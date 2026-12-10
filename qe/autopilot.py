@@ -1756,6 +1756,8 @@ def _run_impl(
 
             try:
                 v_kw: dict[str, Any] = {"stop": stopped, "keep_orig": False}
+                if _fn_accepts(to_vert_fn, "out_subdir"):
+                    v_kw["out_subdir"] = vertical.VERT_DIR
                 if _fn_accepts(to_vert_fn, "on_progress"):
                     v_kw["on_progress"] = _on_v_prog
                 if _fn_accepts(to_vert_fn, "total_dur"):

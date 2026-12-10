@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 
 ORIG_DIR = "横屏原片"
+VERT_DIR = "竖屏"
 CQ_MIN, CQ_MAX, DEFAULT_CQ = 21, 24, 24
 CQ_CHOICES = [
     (21, "CQ 21 — 最清晰（最接近原片，体积较大）"),
@@ -283,20 +284,56 @@ def parse_ffmpeg_progress_line(line: str) -> float | None:
     return None
 
 
+def paired_orig(path: str) -> str:
+    """若 path 位于「竖屏」子文件夹内，去上一级目录找同名横屏原片；找不到返回 ""。"""
+    p = Path(path)
+    if p.parent.name != VERT_DIR:
+        return ""
+    parent = p.parent.parent
+    if not parent.is_dir():
+        return ""
+    from .folders import VIDEO_EXTS
+    stem_l = p.stem.casefold()
+    stem_s = p.stem.strip().casefold()
+    fallback = ""
+    try:
+        for name in os.listdir(parent):
+            st, ext = os.path.splitext(name)
+            if ext.lower() not in VIDEO_EXTS:
+                continue
+            full = parent / name
+            if not full.is_file():
+                continue
+            if st.casefold() == stem_l:
+                return str(full)
+            if not fallback and st.strip().casefold() == stem_s:
+                fallback = str(full)
+    except OSError:
+        return ""
+    return fallback
+
+
 def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True,
-                on_progress=None, total_dur: float = 0.0, cq: int | None = None) -> tuple[str, str]:
-    """转成竖屏,原片挪进「横屏原片」(keep_orig=False:原片删掉)。返回 (竖屏的位置, 原片的新位置;删了就是 "")。
+                on_progress=None, total_dur: float = 0.0, cq: int | None = None,
+                out_subdir: str = "") -> tuple[str, str]:
+    """转成竖屏：
+    - out_subdir 非空（如 '竖屏'）：原片留在原目录不动，转好的放进同目录 out_subdir 子文件夹，同名封面一并复制一份过去；
+      返回 (竖屏的新位置, 原片位置)。若原片本身已在 out_subdir 里，则原地替换防套娃。
+    - out_subdir 为空（兼容旧调用）：keep_orig=True 原片挪进「横屏原片」，keep_orig=False 原片删掉。
     on_progress(done_sec, total_sec):可选实时编码时长回调；cq: 21~24（缺省自动读设置里的 vertical_cq）。
     出错一律抛 RuntimeError,原片放回原处、临时文件删掉(2026-10-15 审查:OSError 时会留下 _处理中_ 文件)。"""
     ff = ffmpeg or ffmpeg_path()
     if not ff:
         raise RuntimeError("找不到 ffmpeg.exe")
     src = Path(path)
+    sub = (out_subdir or "").strip()
+    if sub and src.parent.name == sub:
+        sub = ""
     # 临时文件名只带进程号和随机串(不拼原文件名:NAS Linux 单文件名上限 255 字节,长中文标题再加前缀会报 WinError 123)
     dst_tmp = src.with_name(f"_处理中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")
     work_tmp = _pick_work_tmp(src, dst_tmp)
     try:
-        return _convert(src, work_tmp, dst_tmp, ff, stop, keep_orig, on_progress=on_progress, total_dur=total_dur, cq=cq)
+        return _convert(src, work_tmp, dst_tmp, ff, stop, keep_orig, on_progress=on_progress, total_dur=total_dur, cq=cq, out_subdir=sub)
     except RuntimeError:
         raise
     except OSError as e:
@@ -308,7 +345,8 @@ def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True,
 
 
 def _convert(src: Path, work_tmp: Path, dst_tmp: Path, ff: str, stop, keep_orig: bool = True,
-             on_progress=None, total_dur: float = 0.0, cq: int | None = None) -> tuple[str, str]:
+             on_progress=None, total_dur: float = 0.0, cq: int | None = None,
+             out_subdir: str = "") -> tuple[str, str]:
     import time
     err = ""
     use_prog = on_progress is not None
@@ -394,6 +432,23 @@ def _convert(src: Path, work_tmp: Path, dst_tmp: Path, ff: str, stop, keep_orig:
         shutil.copyfile(str(work_tmp), str(dst_tmp))
         work_tmp.unlink(missing_ok=True)
     tmp = dst_tmp
+    if out_subdir:
+        vdir = src.parent / out_subdir
+        if vdir.exists() and not vdir.is_dir():
+            raise RuntimeError(f"转竖屏失败:文件夹里有个叫「{out_subdir}」的文件挡着,竖屏视频没地方放")
+        vdir.mkdir(exist_ok=True)
+        out = vdir / f"{src.stem}.mp4"
+        os.replace(tmp, out)
+        # 原片留在原目录不动；若有同名封面图，顺手复制一份到「竖屏」里，发视频时直接配得上
+        try:
+            from .apicover import find_all
+            for cov in find_all(str(src)):
+                c_dst = vdir / (src.stem + Path(cov).suffix)
+                if not c_dst.exists():
+                    shutil.copy2(cov, str(c_dst))
+        except Exception:
+            pass
+        return str(out), str(src)
     if not keep_orig:
         return _replace_orig(src, tmp)
     odir = src.parent / ORIG_DIR

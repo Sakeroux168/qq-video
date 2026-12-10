@@ -406,7 +406,8 @@ class ApiTab(QWidget):
         self.b_check.add("查口播广告", lambda: self.run_ads(),
                          "把视频里说的话转成文字,找「点击下方链接」「扫码」「得物」这类广告词,标出第几秒。转过的不再转")
         self.b_vert = QPushButton("转标准竖屏")
-        self.b_vert.setToolTip("横屏、偏方(3:4 / 正方形)的转成标准竖屏 1080×1920:上下黑边、中间原画面。\n转好以后原来的横屏视频直接删掉(转失败的不动)。")
+        self.b_vert.setToolTip("横屏、偏方(3:4 / 正方形)的转成标准竖屏 1080×1920:上下黑边、中间原画面。\n"
+                               "原片保留在原目录，转好的放进同目录「竖屏」文件夹里发布；发完后原片与竖屏一起挪到归档。")
         self.b_vert.clicked.connect(lambda: self.run_vertical())
         self.b_blur = MenuButton("去水印 / 广告")
         self.b_blur.setToolTip("查到的水印糊掉、查到的口播广告剪掉。原片都留着(「水印原片」「广告原片」),不删。")
@@ -3153,7 +3154,7 @@ class ApiTab(QWidget):
         rows = self._idle_rows(raw, "横屏转竖屏")
         if not rows:
             return
-        if not ask(self, "横屏转竖屏", f"{self._who(rows)}转成标准竖屏(1080×1920)?横屏、偏方(3:4 / 正方形)的都转。\n\n转好的用原来的名字放回去,原来的横屏视频直接删掉(转失败的不动)。", "转", "先不"):
+        if not ask(self, "横屏转竖屏", f"{self._who(rows)}转成标准竖屏(1080×1920)?横屏、偏方(3:4 / 正方形)的都转。\n\n原片保留在原目录不动，转好的放进同目录「竖屏」文件夹里发；发完后原片和竖屏一起挪到归档(转失败的不动)。", "转", "先不"):
             return
         target_vs = [self.videos[i] for i in rows]
         ff = vertical.ffmpeg_path()
@@ -3165,9 +3166,10 @@ class ApiTab(QWidget):
             emit(v, "转竖屏中…")
             try:
                 new, _orig = vertical.to_vertical(
-                    v.path, ff, stop=stopped, keep_orig=False,
+                    v.path, ff, stop=stopped, keep_orig=True,
                     cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
-                )   # 用户 2026-10-20:原片不要了
+                    out_subdir=vertical.VERT_DIR,
+                )   # 用户 2026-12-10:保留原片，转好放同目录「竖屏」文件夹里发，发完一并归档
             except Exception as e:
                 if stopped() or str(e) == "停下了":
                     emit(v, "停下了,没转")
@@ -3543,7 +3545,13 @@ class ApiTab(QWidget):
         for i in rows:
             v = self.videos[i]
             try:
+                orig = vertical.paired_orig(v.path)
                 dupname.trash(v.path)
+                if orig and os.path.isfile(orig):
+                    try:
+                        dupname.trash(orig)
+                    except OSError:
+                        pass
                 n += 1
             except OSError as e:
                 self.say(f"「{v.title[:24]}」删不掉:{e.strerror or e}")

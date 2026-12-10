@@ -10482,6 +10482,57 @@ def test_vertical_gpu_and_ssd_staging(tmp: Path):
         bad = int((mad > 12.0).sum())
         check(len(a_out) == len(a_gt) and bad == 0, f"逐帧零丢帧/零跳帧 -> frames={len(a_out)}/{len(a_gt)}, bad={bad}, maxMAD={mad.max():.2f}")
 
+        # 5) 保留原片 + 转好放同目录「竖屏」子文件夹 + 扫描认竖屏隐藏原片 + 改名联动 + 发完双归档 + 拎回双还原 + 仅作废记录
+        from qe import apisrc, records as R, topic, verify
+        sdir = tmp / "keep_vert_day"
+        sdir.mkdir()
+        orig_v = sdir / "横屏原片测试.mp4"
+        orig_c = sdir / "横屏原片测试.jpg"
+        subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=1",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", str(orig_v)], check=True)
+        orig_c.write_bytes(b"\xff\xd8\xff\xe0origcover")
+        v_out, v_orig = V.to_vertical(str(orig_v), ffmpeg=ff, keep_orig=True, out_subdir=V.VERT_DIR)
+        check(Path(v_orig) == orig_v and orig_v.is_file() and orig_c.is_file(), "转竖屏后原片与原封面原封不动留在原目录")
+        check(Path(v_out) == sdir / "竖屏" / "横屏原片测试.mp4" and Path(v_out).is_file()
+              and (sdir / "竖屏" / "横屏原片测试.jpg").is_file(), f"转好的竖屏与封面副本放进「竖屏」子目录 -> {v_out}")
+        scanned = apisrc._videos_in(str(sdir), "PUBG突围君", "12.10")
+        check(len(scanned) == 1 and Path(scanned[0].path) == Path(v_out) and scanned[0].folder == str(sdir),
+              f"扫描目录优先认「竖屏」版并隐藏外面原片，不重复列两条 -> {scanned}")
+        # 改名联动：改竖屏版名字时外面配对原片同步改名
+        moves = topic.rename_with_sidecars(v_out, "改名后的竖屏")
+        v_renamed = sdir / "竖屏" / "改名后的竖屏.mp4"
+        o_renamed = sdir / "改名后的竖屏.mp4"
+        check(v_renamed.is_file() and o_renamed.is_file() and not orig_v.exists() and len(moves) >= 2,
+              f"改竖屏名时配对原片同步改名 -> moves={len(moves)}")
+        # 发完归档：竖屏进 归档\竖屏\，原片进 归档\，源目录清空
+        arc = tmp / "keep_vert_arc"
+        archived = apisrc.move_published(str(v_renamed), str(arc))
+        check(Path(archived) == arc / "竖屏" / "改名后的竖屏.mp4" and Path(archived).is_file()
+              and (arc / "竖屏" / "改名后的竖屏.jpg").is_file()
+              and (arc / "改名后的竖屏.mp4").is_file() and (arc / "改名后的竖屏.jpg").is_file()
+              and not (sdir / "竖屏").exists() and not o_renamed.exists(),
+              f"发完后竖屏进归档「竖屏\\」、原片进归档顶层、源目录不残留 -> arc={list(arc.rglob('*'))}")
+        # 拎回重发：竖屏与原片双双还原
+        rec_v = R.Records(tmp / "keep_vert.sqlite")
+        av_obj = apisrc.ApiVideo(path=str(v_renamed), title="改名后的竖屏", account="PUBG突围君", date="12.10", folder=str(sdir))
+        rec_v.api_result(av_obj, "已发", "article_id=A1")
+        row_v = rec_v.rows(account="PUBG突围君")[0]
+        rec_v.mark_moved(row_v["id"], archived)
+        row_v = rec_v.rows(account="PUBG突围君")[0]
+        check(verify.pull_back(rec_v, row_v) == "" and v_renamed.is_file() and o_renamed.is_file(),
+              "拎回重发把竖屏版和原片一并还原回原目录")
+        # 仅作废记录(不挪文件)：释放今日额度且不动归档文件
+        archived2 = apisrc.move_published(str(v_renamed), str(arc))
+        rec_v.api_result(av_obj, "已发", "article_id=A2")
+        rid2 = [r["id"] for r in rec_v.rows(account="PUBG突围君") if r["status"] == "已发"][0]
+        rec_v.mark_moved(rid2, archived2)
+        check(rec_v.void_sent_by_id(rid2) == 1 and Path(archived2).is_file() and not v_renamed.exists()
+              and not rec_v.sent_title_meta(["PUBG突围君"]),
+              "void_sent_by_id 仅作废记录释放额度、解除重名、不挪回归档文件")
+
 
 def test_fast_cover_and_async_thumb(tmp: Path):
     """路子B极速封面预裁 + 教育页异步缩略图不卡顿回归测试。"""

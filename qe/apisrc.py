@@ -163,15 +163,39 @@ def videos(roots, date: str, known=None, picked=None) -> list[ApiVideo]:
 
 
 def _videos_in(d: str, nick: str, date: str) -> list[ApiVideo]:
+    from .vertical import VERT_DIR
     try:
         names = sorted(os.listdir(d), key=natural_key)
     except OSError:
         return []
+    # 若同目录存在「竖屏」子文件夹，发视频时优先认「竖屏\」里的转好版，自动隐藏外面对应的横屏原片
+    vmap: dict[str, tuple[str, str]] = {}      # stem.strip().casefold() -> (full_path, stem)
+    vdir = os.path.join(d, VERT_DIR)
+    if os.path.basename(d.rstrip("\\/")) != VERT_DIR and os.path.isdir(vdir):
+        try:
+            for vn in sorted(os.listdir(vdir), key=natural_key):
+                vstem, vext = os.path.splitext(vn)
+                vp = os.path.join(vdir, vn)
+                if vext.lower() in VIDEO_EXTS and not vn.startswith("_处理中_") and os.path.isfile(vp):
+                    vmap.setdefault(vstem.strip().casefold(), (vp, vstem))
+        except OSError:
+            pass
     out = []
+    used_v: set[str] = set()
     for n in names:
         stem, ext = os.path.splitext(n)
-        if ext.lower() in VIDEO_EXTS and not n.startswith("_处理中_") and os.path.isfile(os.path.join(d, n)):
-            out.append(ApiVideo(path=os.path.join(d, n), title=stem, account=nick, date=date, folder=d))
+        full = os.path.join(d, n)
+        if ext.lower() in VIDEO_EXTS and not n.startswith("_处理中_") and os.path.isfile(full):
+            k = stem.strip().casefold()
+            if k in vmap:
+                vp, vstem = vmap[k]
+                used_v.add(k)
+                out.append(ApiVideo(path=vp, title=vstem, account=nick, date=date, folder=d))
+            else:
+                out.append(ApiVideo(path=full, title=stem, account=nick, date=date, folder=d))
+    for k, (vp, vstem) in vmap.items():
+        if k not in used_v:
+            out.append(ApiVideo(path=vp, title=vstem, account=nick, date=date, folder=d))
     return out
 
 
@@ -204,10 +228,7 @@ def game_folder(acc: dict) -> str:
     return re.sub(r'[<>:"/\\|?*]', "", name) or "其它"
 
 
-def move_published(path: str, dest_dir: str) -> str:
-    """发完把视频挪到「X月发布视频 / 企鹅号 / 企鹅号软件发布 / 日期 / 游戏名」,所有同名封面跟着挪(含末尾空格差异)。
-    重名加 (2)(封面跟视频用同一个新名字)。返回视频的新位置。
-    走 fsops.safe_move_file:被占着就报错留在原处,不会原处和归档各一份;封面挪不动不算失败(视频已经挪了)。"""
+def _move_one_with_covers(path: str, dest_dir: str) -> str:
     from .apicover import find_all
     from .fsops import safe_move_file, unique
     os.makedirs(dest_dir, exist_ok=True)
@@ -220,3 +241,30 @@ def move_published(path: str, dest_dir: str) -> str:
         except Exception:
             pass
     return new
+
+
+def move_published(path: str, dest_dir: str) -> str:
+    """发完把视频挪到「X月发布视频 / 企鹅号 / 企鹅号软件发布 / 日期 / 游戏名」,所有同名封面跟着挪(含末尾空格差异)。
+    2026-12-10:若发的是「竖屏」子文件夹里转好的竖屏版，则：
+    - 竖屏版（连封面）挪进 dest_dir\\竖屏\\；
+    - 上一级目录对应的横屏原片（连封面）一并挪进 dest_dir\\；
+    - 原「竖屏」子文件夹挪空后自动删掉空壳。
+    重名加 (2)(封面跟视频用同一个新名字)。返回视频的新位置。
+    走 fsops.safe_move_file:被占着就报错留在原处,不会原处和归档各一份;封面挪不动不算失败(视频已经挪了)。"""
+    from .vertical import VERT_DIR, paired_orig
+    src_dir = os.path.dirname(path)
+    if os.path.basename(src_dir) == VERT_DIR:
+        orig = paired_orig(path)
+        new = _move_one_with_covers(path, os.path.join(dest_dir, VERT_DIR))
+        if orig and os.path.isfile(orig):
+            try:
+                _move_one_with_covers(orig, dest_dir)
+            except Exception:
+                pass
+        try:
+            if os.path.isdir(src_dir) and not os.listdir(src_dir):
+                os.rmdir(src_dir)
+        except OSError:
+            pass
+        return new
+    return _move_one_with_covers(path, dest_dir)

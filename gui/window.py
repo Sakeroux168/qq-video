@@ -260,7 +260,7 @@ class VertWorker(QThread):
                 self.one.emit(i, "")
                 return
             try:
-                new, _orig = vertical.to_vertical(v.path, ff, stop=lambda: self.stop, keep_orig=False)
+                new, _orig = vertical.to_vertical(v.path, ff, stop=lambda: self.stop, keep_orig=True, out_subdir=vertical.VERT_DIR)
             except Exception as e:
                 self.one.emit(i, f"失败:{e}")
                 return
@@ -633,7 +633,7 @@ class MainWindow(QMainWindow):
         self.b_move.clicked.connect(self.move_day)
         self.b_vert = QPushButton("转标准竖屏")
         self.b_vert.setToolTip("勾上的员工的视频里,横屏 / 偏方(3:4、正方形)的转成标准竖屏 1080×1920:上下黑边、中间原画面。\n"
-                               "先一条条看是不是横的,竖的不动;转好以后原来的横屏视频删掉(和 16 个号一样)。封面不动。")
+                               "先一条条看是不是横的,竖的不动;原片保留在原目录,转好的放进同目录「竖屏」文件夹里发布。封面不动。")
         self.b_vert.clicked.connect(self.run_vertical)
         self.vert_worker = None
         self.b_wm = QPushButton("查水印")
@@ -848,7 +848,11 @@ class MainWindow(QMainWindow):
         self.b_rec_back.setToolTip("选中的「已发」其实没发上(去企鹅号后台看了 / 核对出来的):视频连封面挪进今天的文件夹,记录改成没发成,\n"
                                    "之后在「16 个号」页刷新、再发就行。选好几条一起改。")
         self.b_rec_back.clicked.connect(self.rec_unsend)
-        for b in (self.b_rec_retry, self.b_rec_sent, self.b_rec_unsent, self.b_rec_back):
+        self.b_rec_void = QPushButton("仅作废记录(不挪文件)")
+        self.b_rec_void.setToolTip("你已经去企鹅号后台删了旧视频、准备用新视频重发:只把选中的「已发」记录标成作废，不从归档挪回旧视频。\n"
+                                   "空出今天规定条数名额、解除发过同名、以后去企鹅号核对也不再报丢失。")
+        self.b_rec_void.clicked.connect(self.rec_void_only)
+        for b in (self.b_rec_retry, self.b_rec_sent, self.b_rec_unsent, self.b_rec_back, self.b_rec_void):
             ra.addWidget(b)
         rv2.addLayout(ra)
         self._rec_sel()
@@ -3577,6 +3581,8 @@ class MainWindow(QMainWindow):
         self.b_rec_sent.setVisible(bad)
         self.b_rec_unsent.setVisible(unsure)
         self.b_rec_back.setVisible(bool(r) and r["status"] == "已发")
+        if hasattr(self, "b_rec_void"):
+            self.b_rec_void.setVisible(bool(r) and r["status"] == "已发")
 
     def rec_mark(self, sent: bool):
         r = self._rec_cur()
@@ -3645,6 +3651,32 @@ class MainWindow(QMainWindow):
                  (f";补发的 {room} 条今天另外加了额度" if room else ""))
         if notes:
             QMessageBox.information(self, "改回没发", "\n".join(notes))
+        if not self.api_tab.busy():
+            self.api_tab.load()
+        self.refresh_records()
+
+    def rec_void_only(self):
+        """选中的「已发」仅作废记录（不从归档挪回旧视频）：空出今日额度、解除重名、核对不再报丢失。"""
+        recs = getattr(self, "_rec_rows", [])
+        rows = [recs[i] for i in sorted({ix.row() for ix in self.t_rec.selectedIndexes()}) if i < len(recs) and recs[i]["status"] == "已发"]
+        if not rows:
+            return
+        if self.api_tab.busy() and not getattr(self.api_tab, "_quiet", False):
+            QMessageBox.information(self, "数据记录", "16 个号那边正在发,发完再改。")
+            return
+        if not self._ask("仅作废记录", f"把这 {len(rows)} 条「已发」记录标成作废（不挪回归档里的旧视频）?\n\n" +
+                         "\n".join(f"· {r['title'][:30]}" for r in rows[:8]) + ("\n…" if len(rows) > 8 else "") +
+                         "\n\n只清软件记录、不动任何视频文件：今天规定条数名额会释放、同名不再拦截、核对不再报丢失。",
+                         "确认作废", "先不", default_no=True):
+            return
+        n = 0
+        try:
+            for r in rows:
+                n += int(self.rec.void_sent_by_id(r["id"]) or 0)
+        except LanError as e:
+            QMessageBox.warning(self, "连不上主机", str(e))
+            return
+        self.say(f"数据记录:已作废 {n} 条记录（未挪回归档文件）")
         if not self.api_tab.busy():
             self.api_tab.load()
         self.refresh_records()

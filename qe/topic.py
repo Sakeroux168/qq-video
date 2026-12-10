@@ -230,6 +230,30 @@ def rename_with_sidecars(path: str, new_stem: str) -> list[tuple[str, str]]:
                     moves.append((src, dst))
                 except OSError:
                     pass                              # 封面被占着:视频已经改了,封面先不跟(撤销照样能撤视频)
+    # 2026-12-10:若改名的是「竖屏\」里的转好版，上一级目录里配对的横屏原片(及封面)同步改名，保持配对不断链
+    from .vertical import VERT_DIR, paired_orig
+    if os.path.basename(d) == VERT_DIR:
+        orig = paired_orig(path)
+        if orig and os.path.isfile(orig):
+            od, obase = os.path.split(orig)
+            ostem, oext = os.path.splitext(obase)
+            otgt = os.path.join(od, final_stem + oext)
+            if not os.path.exists(otgt):
+                try:
+                    os.rename(orig, otgt)
+                    moves.append((orig, otgt))
+                    for n in os.listdir(od):
+                        s2, e2 = os.path.splitext(n)
+                        if s2 == ostem and e2.lower() in (".jpg", ".jpeg", ".png", ".webp", ".txt"):
+                            cs, cd = os.path.join(od, n), os.path.join(od, final_stem + e2)
+                            if not os.path.exists(cd):
+                                try:
+                                    os.rename(cs, cd)
+                                    moves.append((cs, cd))
+                                except OSError:
+                                    pass
+                except OSError:
+                    pass
     return moves
 
 

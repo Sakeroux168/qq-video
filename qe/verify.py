@@ -952,6 +952,24 @@ def pull_back(rec, row: dict) -> str:
                     move_noclobber(cover, dst_dir)
                 else:
                     os.replace(cover, cwant)
+            # 2026-12-10:若拎回的是归档「竖屏\」里的转好版，归档上一级对应的横屏原片一并拎回原目录上一级
+            from .vertical import VERT_DIR, paired_orig
+            if os.path.basename(os.path.dirname(src)) == VERT_DIR and os.path.basename(dst_dir) == VERT_DIR:
+                orig_src = paired_orig(src)
+                orig_dst_dir = os.path.dirname(dst_dir)
+                if orig_src and os.path.isfile(orig_src) and orig_dst_dir:
+                    try:
+                        os.makedirs(orig_dst_dir, exist_ok=True)
+                        ocov = find(orig_src)
+                        owant = os.path.join(orig_dst_dir, os.path.basename(orig_src))
+                        if os.path.exists(owant):
+                            move_noclobber(orig_src, orig_dst_dir)
+                        else:
+                            os.replace(orig_src, owant)
+                        if ocov:
+                            move_noclobber(ocov, orig_dst_dir)
+                    except OSError:
+                        pass
     except OSError as e:
         return f"挪不回去:{e.strerror or e}"
     rec.mark_unsent(row["id"], f"(去企鹅号核对:{row.get('why') or '企鹅号上没有'},拎回来重发)")

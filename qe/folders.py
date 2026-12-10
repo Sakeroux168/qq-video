@@ -544,6 +544,31 @@ def scan_account(acc_dir: str, account: str, date: str, report: list | None = No
         except OSError:
             v.skip = "软件打不开这个文件(路径太长?),让员工把文件夹名 / 文件名改短"
         out.append(v)
+    # 2026-12-10:若某目录保留了横屏原片、且在同目录「竖屏\」里有同名转好版，列表只认「竖屏\」那份（继承封面，不重复列原片）
+    vert_by_orig: dict[tuple[str, str], Video] = {}
+    for v in out:
+        pdir = os.path.dirname(v.path)
+        if os.path.basename(pdir) == "竖屏":
+            parent_dir = os.path.normcase(os.path.dirname(pdir))
+            stem_k = os.path.splitext(os.path.basename(v.path))[0].strip().casefold()
+            vert_by_orig[(parent_dir, stem_k)] = v
+    if vert_by_orig:
+        kept = []
+        for v in out:
+            pdir = os.path.dirname(v.path)
+            if os.path.basename(pdir) != "竖屏":
+                k = (os.path.normcase(pdir), os.path.splitext(os.path.basename(v.path))[0].strip().casefold())
+                vv = vert_by_orig.get(k)
+                if vv is not None:
+                    if not vv.png and v.png:
+                        vv.png = v.png
+                    if not vv.vpng and v.vpng:
+                        vv.vpng = v.vpng
+                    if not vv.jpg and v.jpg:
+                        vv.jpg = v.jpg
+                    continue
+            kept.append(v)
+        out = kept
     out.sort(key=lambda v: (v.employee, v.title, v.path))
     return out
 

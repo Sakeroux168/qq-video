@@ -627,6 +627,22 @@ class Records:
         if before:
             self._emit_shared("unsent", {"row": before, "status": "没发成", "note": note})
 
+    def void_sent_by_id(self, rid: int, note: str = "(后台已删重发,仅作废记录不挪文件)") -> int:
+        """把一条「已发」记录标成「作废」且不挪回归档文件：空出今日额度、解除发过同名、核对不再报丢失。"""
+        before = self._row_by_id(rid)
+        with _LOCK:
+            cur = self.conn.execute(
+                "UPDATE posts SET status='作废', "
+                "note=CASE WHEN COALESCE(note,'')='' THEN ? ELSE note || ';' || ? END, sync_rev=? "
+                "WHERE id=? AND status='已发'",
+                (note, note, self._next_rev(), rid),
+            )
+            self.conn.commit()
+            n = int(cur.rowcount or 0)
+        if n and before:
+            self._emit_shared("unsent", {"row": before, "status": "作废", "note": note})
+        return n
+
     def undo_sent(self, path: str, note: str = "(人改回没发:按错了,其实没发)") -> int:
         """罐头页右键「不算已发」(用户 2026-11-09:按错了标成已发,其实没发):这条的「已发」记录作废,
         之后算还没发、能再摆,每天的已发数跟着少。记录不删(备注写着改过),不挪文件。返回改了几笔。"""
