@@ -157,7 +157,9 @@ def _target_max_kbps(info: dict | None, cq: int | None = None) -> int:
 
 
 def _gpu_full_mode(ff: str) -> str:
-    """探测 ffmpeg + 当前显卡驱动是否支持全 GPU 零拷贝管线（返回 'pad' / 'overlay' / ''），按路径缓存一次。"""
+    """探测 ffmpeg + 当前显卡驱动是否支持单流 GPU 加速管线（返回 'pad' / 'scale_pad' / ''），按路径缓存一次。
+    2026-12-10 彻底禁用 overlay_cuda（color 黑底 + overlay_cuda 双流 framesync 在实机 30/60fps 视频上会抽帧/跳帧 3%~9%）；
+    改用单流直通的 pad_cuda 或 scale_cuda+hwdownload+pad，严格 1:1 保留每一帧与原始 PTS。"""
     key = os.path.normcase(os.path.abspath(ff)) if ff else ""
     if not key:
         return ""
@@ -170,21 +172,19 @@ def _gpu_full_mode(ff: str) -> str:
         ftxt = (pf.stdout or b"").decode("utf-8", "replace")
         has_scale = "scale_cuda" in ftxt
         has_pad = "pad_cuda" in ftxt
-        has_ov = "overlay_cuda" in ftxt
-        if has_scale and (has_pad or has_ov):
-            cand = "pad" if has_pad else "overlay"
+        if has_scale:
+            cand = "pad" if has_pad else "scale_pad"
             if cand == "pad":
                 tcmd = [ff, "-hide_banner", "-loglevel", "error", "-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu",
                         "-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.1:r=30",
                         "-vf", "format=nv12,hwupload_cuda,scale_cuda=360:-2:interp_algo=bicubic,pad_cuda=360:640:(ow-iw)/2:(oh-ih)/2:black",
                         "-c:v", "h264_nvenc", "-preset", "p3", "-f", "null", "-"]
             else:
-                fc = ("color=c=black:s=360x640:d=0.1:r=30,format=nv12,hwupload_cuda[bg];"
-                      "[0:v]format=nv12,hwupload_cuda,scale_cuda=360:-2:interp_algo=bicubic:format=nv12[fg];"
-                      "[bg][fg]overlay_cuda=x=(W-w)/2:y=(H-h)/2:shortest=1[vout]")
+                vf = ("format=nv12,hwupload_cuda,scale_cuda=360:-2:interp_algo=bicubic:format=nv12,"
+                      "hwdownload,format=nv12,pad=360:640:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
                 tcmd = [ff, "-hide_banner", "-loglevel", "error", "-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu",
                         "-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.1:r=30",
-                        "-filter_complex", fc, "-map", "[vout]",
+                        "-vf", vf,
                         "-c:v", "h264_nvenc", "-preset", "p3", "-f", "null", "-"]
             pt = subprocess.run(tcmd, capture_output=True, timeout=15, creationflags=_NOWIN)
             if pt.returncode == 0:
@@ -241,15 +241,15 @@ def _cmd(ff: str, src: str, dst: str, nvenc: bool | str, progress: bool = False,
             "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
             "-c:a", "copy", "-movflags", "+faststart", *prog, dst,
         ]
-    if nvenc == "gpu_overlay":
-        fps_s = f"{fps:.3f}".rstrip("0").rstrip(".") if (10.0 <= float(fps or 0) <= 120.0) else "30"
-        fc = (f"color=c=black:s=1080x1920:r={fps_s},format=nv12,hwupload_cuda[bg];"
-              f"[0:v]scale_cuda=1080:-2:interp_algo=bicubic:format=nv12[fg];"
-              f"[bg][fg]overlay_cuda=x=(W-w)/2:y=(H-h)/2:shortest=1[vout]")
+    if nvenc == "gpu_scale_pad":
+        # 2026-12-10 单流直通管线：CUDA 硬件解码 + scale_cuda 缩放 → hwdownload + pad 补黑边 → NVENC 编码。
+        # 无独立黑底时钟与双流 framesync，严格 1:1 保留每一帧与原始时间戳（30/60fps/变帧率实测 0 丢帧）。
+        vf = ("scale_cuda=1080:-2:interp_algo=bicubic:format=nv12,"
+              "hwdownload,format=nv12,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
         return [
             ff, "-hide_banner", "-loglevel", "error", "-y",
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src,
-            "-filter_complex", fc, "-map", "[vout]", "-map", "0:a?",
+            "-vf", vf,
             "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
             "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
             "-c:a", "copy", "-movflags", "+faststart", *prog, dst,
@@ -324,11 +324,11 @@ def _convert(src: Path, work_tmp: Path, dst_tmp: Path, ff: str, stop, keep_orig:
     rot_val = int(info.get("rot") or 0)
     sw, sh = int(info.get("w") or 0), int(info.get("h") or 0)
 
-    # 3 级编码管线：全 GPU 零拷贝(NVDEC+scale_cuda+overlay/pad_cuda+NVENC) → GPU 编码(NVENC) → CPU 兜底(libx264)
+    # 3 级编码管线：单流 GPU 加速(NVDEC+scale_cuda+pad+NVENC) → CPU 滤镜+NVENC → CPU 兜底(libx264)
     modes: list[bool | str] = []
     gmode = _gpu_full_mode(ff)
     if gmode and rot_val == 0 and (sw <= 0 or sh <= 0 or (sw * 1920 >= sh * 1080)):
-        modes.append("gpu_pad" if gmode == "pad" else "gpu_overlay")
+        modes.append("gpu_pad" if gmode == "pad" else "gpu_scale_pad")
     modes.extend([True, False])
 
     for nvenc in modes:

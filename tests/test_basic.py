@@ -10447,28 +10447,40 @@ def test_vertical_gpu_and_ssd_staging(tmp: Path):
     picked = V._pick_work_tmp(other_src, other_dst)
     check(picked != other_dst and picked.name.startswith("qe_vert_"), f"X 盘自动走本机 SSD 中转 -> {picked}")
 
-    # 3) gpu_overlay 命令含 scale_cuda + overlay_cuda + CQ 24 + 保留音轨(-map 0:a?) + 精确帧率
-    cmd_ov = V._cmd("ffmpeg.exe", "in.mp4", "out.mp4", "gpu_overlay", max_kbps=4500, fps=60.0)
-    cmd_s = " ".join(cmd_ov)
+    # 3) gpu_scale_pad 单流直通命令含 scale_cuda + hwdownload + pad + CQ 24，绝不使用会抽帧的 overlay_cuda
+    cmd_sp = V._cmd("ffmpeg.exe", "in.mp4", "out.mp4", "gpu_scale_pad", max_kbps=4500, fps=60.0)
+    cmd_s = " ".join(cmd_sp)
     check("-hwaccel_output_format cuda" in cmd_s and "scale_cuda=1080:-2" in cmd_s
-          and "overlay_cuda=" in cmd_s and "r=60" in cmd_s and "-map 0:a?" in cmd_s
+          and "hwdownload,format=nv12,pad=1080:1920" in cmd_s and "overlay_cuda" not in cmd_s
           and "-cq 24" in cmd_s and "-maxrate 4500k" in cmd_s,
-          f"gpu_overlay 命令完整 -> {cmd_s[:160]}")
+          f"gpu_scale_pad 单流命令完整且无 overlay_cuda -> {cmd_s[:180]}")
 
-    # 4) 端到端真转一条 60fps 横屏视频，验证 1080x1920 + 60fps + 音频保留
+    # 4) 端到端真转一条 60fps 横屏视频，验证 1080x1920 + 60fps + 音频保留 + 逐帧零丢帧(与 libx264 基准一致)
     ff = V.ffmpeg_path()
     if ff:
         import subprocess
+        import numpy as np
         src = tmp / "v60_test.mp4"
         subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-y",
                         "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60:duration=2",
                         "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
                         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
                         "-c:a", "aac", str(src)], check=True)
+        gt = tmp / "v60_gt.mp4"
+        subprocess.run(V._cmd(ff, str(src), str(gt), False, max_kbps=5500, fps=60.0, cq=24), check=True)
         out_p, _ = V.to_vertical(str(src), ffmpeg=ff, keep_orig=False)
         inf = V.probe(out_p, ffmpeg=ff)
         check(inf["w"] == 1080 and inf["h"] == 1920 and inf["has_audio"] is True and abs(inf["fps"] - 60.0) < 2.0,
               f"端到端转竖屏 1080x1920 60fps 含音频 -> {inf}")
+        def _mid(p):
+            raw = subprocess.check_output([ff, "-hide_banner", "-loglevel", "error", "-i", str(p),
+                                           "-vf", "scale=90:160", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            n = len(raw) // (90 * 160)
+            return np.frombuffer(raw[:n * 90 * 160], dtype=np.uint8).reshape(n, 160, 90)[:, 55:105, :].astype(np.int16)
+        a_out, a_gt = _mid(out_p), _mid(gt)
+        mad = np.abs(a_out[:min(len(a_out), len(a_gt))] - a_gt[:min(len(a_out), len(a_gt))]).mean(axis=(1, 2))
+        bad = int((mad > 12.0).sum())
+        check(len(a_out) == len(a_gt) and bad == 0, f"逐帧零丢帧/零跳帧 -> frames={len(a_out)}/{len(a_gt)}, bad={bad}, maxMAD={mad.max():.2f}")
 
 
 def test_fast_cover_and_async_thumb(tmp: Path):
@@ -10529,7 +10541,7 @@ def test_vertical_cq_and_auto_dup_rename(tmp: Path):
           and V._target_max_kbps({"kbps": 10000}, cq=24) == 4500
           and V._target_max_kbps({"kbps": 10000, "fps": 60}, cq=22) == 6500,
           "CQ 21~24 码率上限分层精准")
-    c21 = " ".join(V._cmd("ff", "a.mp4", "b.mp4", "gpu_overlay", max_kbps=6000, fps=30, cq=21))
+    c21 = " ".join(V._cmd("ff", "a.mp4", "b.mp4", "gpu_scale_pad", max_kbps=6000, fps=30, cq=21))
     c22 = " ".join(V._cmd("ff", "a.mp4", "b.mp4", True, max_kbps=5500, fps=30, cq=22))
     c23_cpu = " ".join(V._cmd("ff", "a.mp4", "b.mp4", False, max_kbps=5000, fps=30, cq=23))
     check("-cq 21" in c21 and "-cq 22" in c22 and "-crf 22" in c23_cpu,
