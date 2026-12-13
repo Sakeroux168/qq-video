@@ -114,46 +114,120 @@ def shape(obj, depth: int = 0) -> str:
     return type(obj).__name__
 
 
-def try_read(port: int) -> tuple[str, list[dict], str]:
-    """在已打开的企鹅号页面里读一次钥匙列表。返回 (状态, 钥匙列表, 回话结构)。
-    状态:「没页面」/「没登录」/「读到了」/「读不到」。"""
-    pages = [t for t in _pages(port) if "om.qq.com" in (t.get("url") or "")]
-    if not pages:
-        return "没页面", [], ""
+def _read_target(t: dict) -> tuple[str, list[dict], str, str]:
+    """在一个企鹅号页面里读一次钥匙列表。返回 (状态, 钥匙列表, 回话结构, 给人看的大白话说明)。"""
+    path = ""
+    try:
+        from urllib.parse import urlparse
+        path = urlparse(t.get("url") or "").path or "/"
+    except Exception:
+        path = ""
     p = None
     try:
-        p = Page(pages[0], timeout=10)
+        p = Page(t, timeout=10)
         js = ("fetch(%s, {credentials: 'include'}).then(r => r.text()).catch(e => 'ERR ' + e)" % json.dumps(OAUTH_LIST))
         txt = p.ev(js, timeout=20) or ""
     except Exception:                                # 审查 2026-10-26:CdpError 以外的(按了 F12、连接被重置)也当没页面接着等,别把线程弄死
-        return "没页面", [], ""
+        return "没页面", [], "", "连不上那个浏览器页面(是不是把浏览器关了?)"
     finally:
         if p:
             p.close()
     if txt.startswith("ERR"):
-        return "没登录", [], ""
+        return "没登录", [], "", "读钥匙的请求失败(网络不通?)"
     try:
         data = json.loads(txt)
     except ValueError:
-        return "没登录", [], ""                       # 没登录时一般回登录页 html
+        return "没登录", [], "", f"还停在登录 / 验证页({path}):请在刚打开的浏览器里扫码、完成验证"   # 没登录时一般回登录页 html
     keys = extract(data)
     if keys:
-        return "读到了", keys, shape(data)
-    if isinstance(data, dict) and str(data.get("response", {}).get("code", data.get("code", ""))) not in ("0", ""):
-        return "没登录", [], shape(data)
-    return "读不到", [], shape(data)
+        return "读到了", keys, shape(data), ""
+    resp = data.get("response", {}) if isinstance(data, dict) else {}
+    code = str(resp.get("code", data.get("code", "")) if isinstance(data, dict) else "")
+    if isinstance(data, dict) and code not in ("0", ""):
+        msg = str(resp.get("msg") or data.get("msg") or "")[:40]
+        return "没登录", [], shape(data), f"已经进了后台({path}),但钥匙接口回话 code={code}「{msg}」—— 可能还在选号 / 资料没填完 / 这个号没开「接口发布」"
+    return "读不到", [], shape(data), ""
 
 
-def wait_keys(port: int, stopped=None, timeout: float = 600, on_tick=None) -> tuple[str, list[dict], str]:
-    """等人扫码登录,登录好了就读钥匙。返回 (状态, 钥匙列表, 回话结构)。"""
+LAST: dict[str, str] = {"detail": ""}              # 最近一次读钥匙看到的情况(给登录窗口上写「现在卡在哪」,不再只给一条空转的进度条)
+
+
+def try_read(port: int) -> tuple[str, list[dict], str]:
+    """在已打开的企鹅号页面里读一次钥匙列表(遍历所有 om.qq.com 页签,优先读已经离开登录页的那个)。
+    返回 (状态, 钥匙列表, 回话结构)。状态:「没页面」/「没登录」/「读到了」/「读不到」。具体卡在哪存在 LAST["detail"]。"""
+    pages = [t for t in _pages(port) if "om.qq.com" in (t.get("url") or "")]
+    if not pages:
+        LAST["detail"] = "浏览器里还没打开企鹅号页面"
+        return "没页面", [], ""
+    # 优先检查已经离开 /userAuth 登录页的页签（防止扫码后新开了后台页签，旧登录页还占着 pages[0]）
+    pages.sort(key=lambda t: ("/userauth" in (t.get("url") or "").lower()))
+    last_res = ("没登录", [], "")
+    last_detail = ""
+    for t in pages:
+        st, keys, shp, detail = _read_target(t)
+        if st in ("读到了", "读不到"):
+            LAST["detail"] = detail
+            return st, keys, shp
+        if not last_detail or st != "没页面":
+            last_res = (st, keys, shp)
+            last_detail = detail
+    LAST["detail"] = last_detail
+    return last_res
+
+
+def guantou_try_read(nick: str) -> tuple[str, list[dict], str]:
+    """同一个号如果已经在创作罐头里登录着新账号,直接从罐头里的企鹅号页面读钥匙(不用再在专用浏览器里扫码)。
+    只认页面上显示的号名和 nick 对得上的那一个。没开 / 没对上返回 ("没页面", [], "")。"""
+    if not nick:
+        return "没页面", [], ""
+    try:
+        from . import cdp
+        ports = cdp.find_ports()
+    except Exception:
+        return "没页面", [], ""
+    for port in ports:
+        try:
+            targets = cdp.targets(port)
+        except Exception:
+            continue
+        for t in targets:
+            if t.get("type") not in ("page", "webview") or "om.qq.com" not in (t.get("url") or "") \
+                    or "/userauth" in (t.get("url") or "").lower():
+                continue
+            pg = None
+            try:
+                pg = cdp.Page(t, timeout=6)
+                who = (pg.ev("(document.querySelector('[class*=usernameText]')||{}).innerText||''", timeout=6) or "").strip()
+            except Exception:
+                continue
+            finally:
+                if pg:
+                    pg.close()
+            if who and (who == nick or nick in who or who in nick):
+                st, keys, shp, _detail = _read_target(t)
+                if st == "读到了":
+                    return st, keys, shp
+    return "没页面", [], ""
+
+
+def wait_keys(port: int, stopped=None, timeout: float = 600, on_tick=None, nick: str = "") -> tuple[str, list[dict], str]:
+    """等人扫码登录,登录好了就读钥匙。返回 (状态, 钥匙列表, 回话结构)。
+    给了 nick 时也顺手看一眼创作罐头里这个号是不是已经登录了新账号(两边哪边先读到用哪边)。"""
     end = time.time() + timeout
     last = ("没页面", [], "")
+    n = 0
     while time.time() < end:
         if stopped and stopped():
             return "停下了", [], ""
         last = try_read(port)
         if last[0] in ("读到了", "读不到"):
             return last
+        if nick and n % 3 == 0:                      # 罐头那边每 9 秒看一次就够了(要连好几个页面,别太勤)
+            g = guantou_try_read(nick)
+            if g[0] == "读到了":
+                LAST["detail"] = "从创作罐头里已登录的这个号读到了"
+                return g
+        n += 1
         if on_tick:
             on_tick(last[0])
         time.sleep(3)

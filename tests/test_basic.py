@@ -6061,7 +6061,7 @@ def test_key_guards(tmp: Path):
     real = (omlogin.launch, omlogin.wait_keys, QInputDialog.getItem, QMessageBox.warning, QMessageBox.information, T.ask)
     warned = []
     omlogin.launch = lambda nick: (P(), 1)
-    omlogin.wait_keys = lambda port, stopped=None: ("读到了", [scanned["k"]], "")
+    omlogin.wait_keys = lambda port, stopped=None, **_k: ("读到了", [scanned["k"]], "")
     QMessageBox.warning = staticmethod(lambda *a, **k: warned.append(a[2]))
     QMessageBox.information = staticmethod(lambda *a, **k: None)
     T.ask = lambda *a, **k: True
@@ -6083,7 +6083,7 @@ def test_key_guards(tmp: Path):
         check(apiacc.qfind("家长小天地") and apiacc.qfind("家长小天地")["client_id"] == "CID_XTD", "扫对了:照常存")
         # 一个账号下两个没名字的号:选第二个就是第二个
         two = [{"name": "", "client_id": "CID_A1", "secret": "a", "media_id": ""}, {"name": "", "client_id": "CID_B2", "secret": "b", "media_id": ""}]
-        omlogin.wait_keys = lambda port, stopped=None: ("读到了", two, "")
+        omlogin.wait_keys = lambda port, stopped=None, **_k: ("读到了", two, "")
         answers = iter(["PUBG突围君", None])
 
         def pick(parent, title, text, items, *a, **k):
@@ -10678,6 +10678,50 @@ def test_vertical_cq_and_auto_dup_rename(tmp: Path):
     rec.close()
 
 
+def test_dup_release_and_login_detail(tmp: Path):
+    """2026-12-12:① 「发过相同视频」人看过可以放行(号+标题,去空格标点);② 登录取钥匙卡住时能说清楚卡在哪。"""
+    print("\n[重复视频人工放行 + 登录取钥匙显示当前状态]")
+    from qe import dupok, omlogin
+    acc, title = "放行测试号", "放行测试标题 #某某"
+    dupok.release(acc, title, False)
+    check(not dupok.ok(acc, title), "没放行过:还是拦")
+    dupok.release(acc, title, True)
+    check(dupok.ok(acc, title) and dupok.ok(acc, " 放行测试标题#某某 ") and not dupok.ok("别的号", title),
+          "放行了:号+标题(去空格标点)认得出,别的号不受影响")
+    dupok.release(acc, title, False)
+    check(not dupok.ok(acc, title), "可以再取消放行")
+
+    class FakePage:
+        txt = ""
+
+        def __init__(self, t, timeout=0):
+            pass
+
+        def ev(self, js, timeout=0):
+            return FakePage.txt
+
+        def close(self):
+            pass
+    real = omlogin.Page
+    omlogin.Page = FakePage
+    try:
+        tg = {"url": "https://om.qq.com/userAuth/index"}
+        FakePage.txt = "<html>登录页</html>"
+        st, keys, _s, why = omlogin._read_target(tg)
+        check(st == "没登录" and not keys and "扫码" in why and "/userAuth/index" in why, f"还在登录页:说清楚要扫码 / 过验证 -> {why}")
+        FakePage.txt = '{"response":{"code":-3,"msg":"请先选择账号"}}'
+        st, keys, _s, why = omlogin._read_target({"url": "https://om.qq.com/main"})
+        check(st == "没登录" and "code=-3" in why and "请先选择账号" in why, f"已进后台但接口报错:把 code 和原话写出来 -> {why}")
+        FakePage.txt = '{"response":{"code":0,"msg":"成功"},"data":[]}'
+        st, keys, _s, why = omlogin._read_target({"url": "https://om.qq.com/main"})
+        check(st == "读不到" and not keys, "登录了但没有钥匙行:读不到(弹提示)而不是空转")
+        FakePage.txt = '{"response":{"code":0},"data":[{"mediaID":"1","clientID":"a","clientSecret":"b","nick":"光"}]}'
+        st, keys, _s, why = omlogin._read_target({"url": "https://om.qq.com/main"})
+        check(st == "读到了" and keys and keys[0]["client_id"] == "a", "读到钥匙")
+    finally:
+        omlogin.Page = real
+
+
 def test_content_fp_dup_guard(tmp: Path):
     """视频文件内容指纹防重(2026-12-08):
     1) 真正的分集 (1)/(2) 内容不同 → 正常全部放行；
@@ -10897,6 +10941,7 @@ if __name__ == "__main__":
     test_fast_cover_and_async_thumb(tmp)
     test_vertical_cq_and_auto_dup_rename(tmp)
     test_content_fp_dup_guard(tmp)
+    test_dup_release_and_login_detail(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

@@ -277,6 +277,14 @@ class ApiTab(QWidget):
         self._auto = ""                           # 定时发布:"" / "等检查"(到点了,等自动检查做完)/ "发"(正在发)
         self._blocked: dict[str, int] = {}        # 这天可能整批放错了的号(像别的游戏的条数),人确认前整批不发
         self._dups: dict[int, str] = {}           # 重复的(发过同名的 / 同一天同名的):不发
+        self._dup_ref: dict[int, str] = {}        # 内容指纹重复的那条“和谁一样”(放行确认框里给人看)
+        self._cdup_cache_key = None               # (videos对象/未发路径列表/历史指纹版本号) → 避免 _update_sum 反复扫共享盘卡死 UI
+        self._cdup_cache: dict[int, tuple[str, str]] = {}
+        self._dirty_groups: set[str] = set()      # 后台逐条检查/发布时攒 150ms 统一刷新分组与汇总，避免 400+ 条把主线程卡死
+        self._grp_timer = QTimer(self)
+        self._grp_timer.setSingleShot(True)
+        self._grp_timer.setInterval(150)
+        self._grp_timer.timeout.connect(self._flush_dirty_groups)
         self._sent_keys: dict = {}
         from qe import gamecheck, longcheck
         gamecheck.configure(st)
@@ -287,7 +295,6 @@ class ApiTab(QWidget):
         self._notice0 = bool(((self.st.get("sched_notice") or {}).get("api") or {}).get("msg"))   # 打开时就有的才弹(含刚错过的)
         self._sched_changed()
         self.reload_dates()
-        from PySide6.QtCore import QTimer
         QTimer.singleShot(1500, self._pop_notice)     # 上次定时没开始 / 没发成:打开软件弹一次
 
     # ---------------- 界面 ----------------
@@ -807,6 +814,48 @@ class ApiTab(QWidget):
             QMessageBox.information(self, "改回没发", "\n".join(notes))
         self._refresh_accounts(nicks)
 
+    def _today_sent_ids(self, nick: str) -> list[dict]:
+        """这个号今天(北京时间)记着的「已发」(接口发的),给「清除今天的已发记录」用。"""
+        day = bj_now().strftime("%Y-%m-%d")
+        try:
+            rows = self.rec.rows(account=nick)
+        except Exception:
+            return []
+        return [r for r in rows if r.get("status") == "已发" and r.get("employee") == "接口"
+                and str(r.get("published_at") or "").startswith(day)]
+
+    def _today_sent_count(self, nick: str) -> int:
+        return len(self._today_sent_ids(nick))
+
+    def void_today_sent(self, nick: str):
+        """清除这个号今天的「已发」记录(用户 2026-12-12:同事把国漫趣谈的视频放进国漫解说馆发出去了,后台删完以后软件还显示
+        50 条发完了,没地方清)。只作废软件记录、不碰任何视频文件、不碰企鹅号:今天的规定条数名额空出来、
+        不再拦「发过同名」、「去企鹅号核对」也不会再报丢失。"""
+        if self.busy(nick):
+            return
+        rows = self._today_sent_ids(nick)
+        if not rows:
+            QMessageBox.information(self, "清除已发记录", f"「{nick}」今天没有记成已发的。")
+            return
+        names = "\n".join(f"· {r['title'][:30]}" for r in rows[:6]) + ("\n…" if len(rows) > 6 else "")
+        if not ask(self, "清除已发记录",
+                   f"把「{nick}」今天记着的 {len(rows)} 条「已发」记录全部清掉?\n\n{names}\n\n"
+                   "只清软件里的记录,不动任何视频文件、不碰企鹅号:\n"
+                   "· 今天的规定条数名额会空出来;\n"
+                   "· 这些标题不再被当成「发过同名」;\n"
+                   "· 「去企鹅号核对」不会再报它们丢失。\n\n"
+                   "(请先确认你已经在企鹅号后台把它们删了。放错号的视频还在归档里,没有挪走。)",
+                   "清除", "先不", default_no=True):
+            return
+        n = 0
+        try:
+            for r in rows:
+                n += int(self.rec.void_sent_by_id(r["id"], "(后台已删,人手动清除今天的已发记录,仅作废记录不挪文件)") or 0)
+        except Exception as e:
+            QMessageBox.warning(self, "清除已发记录", f"清除到一半出错:{e}")
+        self.say(f"「{nick}」今天的已发记录清掉了 {n} 条(没动视频文件)")
+        self._refresh_accounts({nick})
+
     def verify_one(self, nick: str):
         """去企鹅号核对这一个号今天的(只读);没发上的能拎回来重发。"""
         from gui.verify_dialog import VerifyDialog
@@ -1201,9 +1250,23 @@ class ApiTab(QWidget):
                 continue
             first[k] = i
         # 第二层：按文件内容指纹（大小预筛 + 头中尾各64KB哈希）拦截一模一样的副本（保留真正的 (2)/(3) 集数）
-        entries = [(i, v.account, v.path, v.title) for i, v in enumerate(self.videos) if not self._sent(i) and i not in out]
-        cdups = find_content_dups(entries, getattr(self, "_sent_fps", None))
+        # 2026-12-13 性能修复：结果按未发文件列表缓存，避免 _build_tree / _reorder / 后台检查每条回调反复扫共享盘 X: 导致大批量切日期卡死！
+        sent_fps = getattr(self, "_sent_fps", None)
+        unsent_sig = tuple((i, v.account, v.path) for i, v in enumerate(self.videos) if not self._sent(i))
+        ckey = (id(self.videos), unsent_sig, id(sent_fps), len(sent_fps) if isinstance(sent_fps, dict) else 0)
+        if getattr(self, "_cdup_cache_key", None) != ckey:
+            entries = [(i, v.account, v.path, v.title) for i, v in enumerate(self.videos) if not self._sent(i)]
+            self._cdup_cache = find_content_dups(entries, sent_fps)
+            self._cdup_cache_key = ckey
+        cdups = self._cdup_cache
+        from qe import dupok
+        self._dup_ref = {}
         for i, (ckind, _cref) in cdups.items():
+            if i in out or self._sent(i):
+                continue
+            if dupok.ok(self.videos[i].account, self.videos[i].title):    # 人看过确认不是重复的:放行
+                continue
+            self._dup_ref[i] = _cref
             out[i] = "发过相同视频" if ckind == "history" else "同批重复视频"
         self._dups = out
 
@@ -1573,54 +1636,59 @@ class ApiTab(QWidget):
 
     def _build_tree(self):
         self._id_row = {id(v): i for i, v in enumerate(self.videos)}
+        self.tree.setUpdatesEnabled(False)
         self.tree.blockSignals(True)
-        self.tree.clear()
-        self.items, self.groups = {}, {}
-        bold = QFont()
-        bold.setBold(True)
+        try:
+            self.tree.clear()
+            self.items, self.groups = {}, {}
+            bold = QFont()
+            bold.setBold(True)
 
-        def group(nick):
-            g = QTreeWidgetItem([nick])
-            g.setData(0, ROW, -1)
-            g.setData(0, NICK, nick)
-            for c in range(len(COLS)):
-                g.setFont(c, bold)
-            self.tree.addTopLevelItem(g)
-            self.groups[nick] = g
-            return g
-        for i, v in enumerate(self.videos):
-            g = self.groups.get(v.account) or group(v.account)
-            it = QTreeWidgetItem([v.title])
-            it.setData(0, ROW, i)
-            g.addChild(it)
-            self.items[i] = it
-            self._fill(i, group=False)
-        if self.day():                     # 这天没找到视频的号也列出来(灰的),一眼看出少了谁
-            for nick in apiacc.nicks():
-                if nick not in self.groups:
-                    g = group(nick)
-            for nick, g in self.groups.items():
-                if not g.childCount():
-                    gone = self.archived.get(nick, 0)
-                    if gone:
-                        g.setText(0, f"{nick}  这天已发 {gone} 条(发完挪走了)")
-                        g.setText(3, self._quota_text(nick) or f"已发 {gone}")
-                        g.setToolTip(0, "这天的视频都发出去了,已经挪到「企鹅号软件发布」里")
+            def group(nick):
+                g = QTreeWidgetItem([nick])
+                g.setData(0, ROW, -1)
+                g.setData(0, NICK, nick)
+                for c in range(len(COLS)):
+                    g.setFont(c, bold)
+                self.tree.addTopLevelItem(g)
+                self.groups[nick] = g
+                return g
+            for i, v in enumerate(self.videos):
+                g = self.groups.get(v.account) or group(v.account)
+                it = QTreeWidgetItem([v.title])
+                it.setData(0, ROW, i)
+                g.addChild(it)
+                self.items[i] = it
+                self._fill(i, group=False)
+            if self.day():                     # 这天没找到视频的号也列出来(灰的),一眼看出少了谁
+                for nick in apiacc.nicks():
+                    if nick not in self.groups:
+                        g = group(nick)
+                for nick, g in self.groups.items():
+                    if not g.childCount():
+                        gone = self.archived.get(nick, 0)
+                        if gone:
+                            g.setText(0, f"{nick}  这天已发 {gone} 条(发完挪走了)")
+                            g.setText(3, self._quota_text(nick) or f"已发 {gone}")
+                            g.setToolTip(0, "这天的视频都发出去了,已经挪到「企鹅号软件发布」里")
+                            for c in range(len(COLS)):
+                                g.setBackground(c, GREEN)
+                            continue
+                        g.setText(0, f"{nick}  这天没找到视频")
+                        g.setToolTip(0, "这个号这天没有日期文件夹 / 文件夹里没视频。员工放错地方了?可以右键「给这个号选文件夹」")
                         for c in range(len(COLS)):
-                            g.setBackground(c, GREEN)
-                        continue
-                    g.setText(0, f"{nick}  这天没找到视频")
-                    g.setToolTip(0, "这个号这天没有日期文件夹 / 文件夹里没视频。员工放错地方了?可以右键「给这个号选文件夹」")
-                    for c in range(len(COLS)):
-                        g.setForeground(c, QBrush(GREY))
-                    g.setFont(0, QFont())
-        for nick, g in self.groups.items():
-            if g.childCount():
-                g.setExpanded(nick in self.open_accounts)
-                self._fill_group(nick)
-            self._attach_import_btn(g, nick)
-        self.tree.blockSignals(False)
-        self._reorder()
+                            g.setForeground(c, QBrush(GREY))
+                        g.setFont(0, QFont())
+            for nick, g in self.groups.items():
+                if g.childCount():
+                    g.setExpanded(nick in self.open_accounts)
+                    self._fill_group(nick, update_sum=False)
+                self._attach_import_btn(g, nick)
+        finally:
+            self.tree.blockSignals(False)
+            self.tree.setUpdatesEnabled(True)
+        self._reorder(update_sum=False)
+        self._update_sum()
         self._apply_filter()
         self._busy(self.busy())
 
@@ -1661,7 +1729,7 @@ class ApiTab(QWidget):
             return True
         return self._is_today() and self._full_today(nick)
 
-    def _reorder(self):
+    def _reorder(self, update_sum: bool = True):
         """发完的号沉到下面、收起来、名字后面写「发完了」(用户 2026-10-23:abcde 里 abd 发完了 → c e a b d)。
         没发完的照原来的顺序在上面。"""
         if not self.groups:
@@ -1669,26 +1737,32 @@ class ApiTab(QWidget):
         cur = [self.tree.topLevelItem(k) for k in range(self.tree.topLevelItemCount())]
         done = {g.data(0, NICK): self._done(g.data(0, NICK)) for g in cur}
         want = [g for g in cur if not done[g.data(0, NICK)]] + [g for g in cur if done[g.data(0, NICK)]]
+        self.tree.setUpdatesEnabled(False)
         self.tree.blockSignals(True)
-        if want != cur:
-            opened = {g.data(0, NICK) for g in cur if g.isExpanded()}
-            sel = self.selected_rows()
-            for g in cur:
-                self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(g))
+        try:
+            if want != cur:
+                opened = {g.data(0, NICK) for g in cur if g.isExpanded()}
+                sel = self.selected_rows()
+                for g in cur:
+                    self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(g))
+                for g in want:
+                    self.tree.addTopLevelItem(g)
+                    g.setExpanded(g.data(0, NICK) in opened and not done[g.data(0, NICK)])
+                    self._attach_import_btn(g, str(g.data(0, NICK) or ""))
+                for i in sel:
+                    if i in self.items:
+                        self.items[i].setSelected(True)
             for g in want:
-                self.tree.addTopLevelItem(g)
-                g.setExpanded(g.data(0, NICK) in opened and not done[g.data(0, NICK)])
-                self._attach_import_btn(g, str(g.data(0, NICK) or ""))
-            for i in sel:
-                if i in self.items:
-                    self.items[i].setSelected(True)
-        for g in want:
-            nick = g.data(0, NICK)
-            if g.childCount():
-                self._fill_group(nick)                   # 名字后面写「· 发完了」
-                if done[nick]:
-                    g.setExpanded(False)
-        self.tree.blockSignals(False)
+                nick = g.data(0, NICK)
+                if g.childCount():
+                    self._fill_group(nick, update_sum=False)     # 名字后面写「· 发完了」
+                    if done[nick]:
+                        g.setExpanded(False)
+        finally:
+            self.tree.blockSignals(False)
+            self.tree.setUpdatesEnabled(True)
+        if update_sum:
+            self._update_sum()
 
     def _remember(self, it: QTreeWidgetItem, on: bool):
         if it.data(0, ROW) == -1:
@@ -1799,6 +1873,9 @@ class ApiTab(QWidget):
             if not outro.get("blurred") and not outro.get("ok"):
                 tip_html += "<br>误报:右键「结尾没问题,这条能发」"
             it.setToolTip(2, tip_html)
+        if i in self._dups and self._dups[i] in ("发过相同视频", "同批重复视频"):
+            ref = (self._dup_ref or {}).get(i, "")
+            it.setToolTip(2, f"{self._dups[i]}" + (f"：和《{ref}》视频内容完全一致" if ref else "") + "\n看过确认不是重复的可右键「看过了,不是重复的,放行」")
         bg = GREEN if st.startswith("已发") else ORANGE if st == "结果不明" else RED if st.startswith(FAILED) \
             else YELLOW if probs else None
         for col in range(len(COLS)):
@@ -1807,7 +1884,7 @@ class ApiTab(QWidget):
             self._fill_group(v.account)
             self._apply_filter(only=it)
 
-    def _fill_group(self, nick: str):
+    def _fill_group(self, nick: str, update_sum: bool = True):
         g = self.groups.get(nick)
         if g is None or not g.childCount():
             return
@@ -1846,7 +1923,8 @@ class ApiTab(QWidget):
         col = GREEN if n and sent == n else ORANGE if unsure else YELLOW if bad or fail else None
         for c in range(len(COLS)):
             g.setBackground(c, col if col else QColor(0, 0, 0, 0))
-        self._update_sum()
+        if update_sum:
+            self._update_sum()
 
     def _qday(self) -> str:
         """看的这天是哪天(2026-10-25);没选 / 认不出 → 今天。"""
@@ -2180,6 +2258,10 @@ class ApiTab(QWidget):
             if i != -1 and self.state.get(i, "").startswith("已发") or (i != -1 and self.rec.sent_row(self.videos[i].path)):
                 m.addAction("改回没发(拎回来重发)…", lambda: self.unsend_rows(sel or [i])).setEnabled(sel_ok)
                 m.addSeparator()
+            dup_rows = [r for r in (sel or ([i] if i != -1 else [])) if self._dups.get(r) in ("发过相同视频", "同批重复视频")]
+            if dup_rows:
+                m.addAction(f"看过了,不是重复的,放行(选中 {len(dup_rows)} 条)", lambda: self.release_dup_file(dup_rows)).setEnabled(not acc_busy)
+                m.addSeparator()
             if i != -1:
                 from qe import apicover
                 if apicover.find(self.videos[i].path):
@@ -2307,6 +2389,9 @@ class ApiTab(QWidget):
             ma = m.addMenu(f"「{nick}」这个号")
             ma.addAction(f"只检查「{nick}」的 {len(mine)} 条", lambda: self.run_check(mine)).setEnabled(not acc_busy)
             ma.addAction(f"去企鹅号核对「{nick}」今天发了几条…", lambda: self.verify_one(nick)).setEnabled(not acc_busy)
+            n_today = self._today_sent_count(nick)
+            ma.addAction(f"清除「{nick}」今天的已发记录(后台已删了要重发)…" + (f" 现在记着 {n_today} 条" if n_today else ""),
+                         lambda: self.void_today_sent(nick)).setEnabled(not acc_busy and n_today > 0)
             ma.addAction(f"给「{nick}」换个文件夹…", lambda: self.pick_folder(nick)).setEnabled(not acc_busy)
             if nick in self.picked(self.day()):
                 ma.addAction(f"「{nick}」不用手选的文件夹了(自动找)", lambda: self.unpick(nick)).setEnabled(not acc_busy)
@@ -2774,7 +2859,8 @@ class ApiTab(QWidget):
             self.job = j
         j.start()
         for n in accs:
-            self._fill_group(n)
+            self._fill_group(n, update_sum=False)
+        self._update_sum()
         self._busy_ui()
         return True
 
@@ -2782,6 +2868,21 @@ class ApiTab(QWidget):
         """信号是不是从换日期 / 整表重刷前的旧任务来的:是就不理,免得刷到新列表的别的行上。"""
         j = job or self.sender()
         return isinstance(j, Job) and j.gen != self._gen
+
+    def _schedule_sum(self, nick: str = ""):
+        if nick:
+            self._dirty_groups.add(nick)
+        if not self._grp_timer.isActive():
+            self._grp_timer.start()
+
+    def _flush_dirty_groups(self):
+        if self._grp_timer.isActive():
+            self._grp_timer.stop()
+        dirty = list(self._dirty_groups)
+        self._dirty_groups.clear()
+        for n in dirty:
+            self._fill_group(n, update_sum=False)
+        self._update_sum()
 
     def _on_row(self, job: Job, obj, t: str):
         if self._stale(job):
@@ -2792,7 +2893,7 @@ class ApiTab(QWidget):
                     self.lab_scope.setText(t)
                 if job.kind == "pub":
                     self._pub_progress(t)
-                self._update_sum()
+                self._schedule_sum()
                 return
             if obj < 0:
                 self.say(t)
@@ -2817,7 +2918,9 @@ class ApiTab(QWidget):
             self.state[i] = t
             # 不再跟着滚到正在发的那条(用户 2026-10-18:发布的时候列表一直往回跳,没法上下翻看别的);进度看下面那行绿字
         if i in self.items:
-            self._fill(i)
+            self._fill(i, group=False)
+            self._apply_filter(only=self.items[i])
+            self._schedule_sum(self.videos[i].account)
 
     def _on_done(self, job: Job, msg: str):
         job.settled = True
@@ -2829,6 +2932,8 @@ class ApiTab(QWidget):
         if self._stale(job):
             self._busy_ui()
             return
+        if self._dirty_groups or self._grp_timer.isActive():
+            self._flush_dirty_groups()
         if msg:
             self.say(msg)
         if job.kind == "topic":
@@ -3373,6 +3478,31 @@ class ApiTab(QWidget):
             titledate.store().set(v.account, v.title, ok)
             self._fill(r)
         self.say(f"{len(rows)} 条标题日期标成" + ("「没问题,能发」" if ok else "「过期了,先不发」"))
+        self._update_sum()
+        self._update_scope()
+
+    def release_dup_file(self, rows: list[int]):
+        """「发过相同视频 / 同批重复视频」人看过确认不是重复的 → 放行(记住这个号 + 标题,以后不再按内容指纹拦)。"""
+        from qe import dupok
+        rows = [r for r in rows if 0 <= r < len(self.videos) and self._dups.get(r) in ("发过相同视频", "同批重复视频")]
+        if not rows:
+            return
+        lines = []
+        for r in rows[:6]:
+            v = self.videos[r]
+            ref = (self._dup_ref or {}).get(r, "")
+            lines.append(f"· {v.title[:28]}" + (f"  ← 和《{ref[:24]}》是同一个视频" if ref else ""))
+        if not ask(self, "放行", f"这 {len(rows)} 条被认成「和已发的视频内容一模一样」,你看过确实不是重复的 / 就要再发一次?\n\n"
+                   + "\n".join(lines) + ("\n…" if len(rows) > 6 else "") +
+                   "\n\n放行后这几条就能发了(注意:如果真是同一个视频改了标题再发,企鹅号可能会当作搬运重复)。", "放行", "先不", default_no=True):
+            return
+        for r in rows:
+            v = self.videos[r]
+            dupok.release(v.account, v.title, True)
+        self._refresh_dups()
+        for r in rows:
+            self._fill(r)
+        self.say(f"{len(rows)} 条「发过相同视频」看过了,放行能发")
         self._update_sum()
         self._update_scope()
 
@@ -4584,18 +4714,26 @@ class ApiTab(QWidget):
 
         class T(QThread):
             def run(self_):
-                res["r"] = omlogin.wait_keys(port, stopped=lambda: res.get("stop", False))
+                res["r"] = omlogin.wait_keys(port, stopped=lambda: res.get("stop", False), nick=nick)
         t = T(self)
-        dlg = QProgressDialog(f"在刚打开的浏览器里登录「{nick}」的企鹅号(扫码)。\n登录好了软件会自己读钥匙,不用点别的。\n"
-                              "(这个浏览器只给这个号用,登录一次以后再取就不用扫码了)", "不弄了", 0, 0, parent)
+        base_text = (f"在刚打开的浏览器里登录「{nick}」的企鹅号(扫码,遇到拖动验证也在那里过)。\n登录好了软件会自己读钥匙,不用点别的。\n"
+                     "(这个浏览器只给这个号用,登录一次以后再取就不用扫码了;创作罐头里如果已经登录了这个号,也会自动读到)")
+        omlogin.LAST["detail"] = "正在等浏览器打开…"
+        dlg = QProgressDialog(base_text, "取消", 0, 0, parent)
         dlg.setWindowTitle("登录取钥匙")
         dlg.setMinimumDuration(0)
         dlg.setValue(0)
+        dlg.setMinimumWidth(520)
         dlg.canceled.connect(lambda: res.__setitem__("stop", True))
         dlg.show()
         t.start()
+        shown = ""
         while not t.wait(200):
             QApplication.processEvents()
+            cur = omlogin.LAST.get("detail", "")
+            if cur != shown:                           # 现在卡在哪写在窗口上,不再只是一条空转的进度条
+                shown = cur
+                dlg.setLabelText(base_text + (f"\n\n现在:{cur}" if cur else ""))
         dlg.close()
         try:
             proc.terminate()                         # 关掉这个专用浏览器(登录还记着,下次不用再扫)

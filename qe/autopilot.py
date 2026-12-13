@@ -26,6 +26,7 @@ from . import (
 )
 from .config import BJ, bj_now, bj_str, data_dir
 from .lansync import LanError
+from . import dupok
 from .records import find_content_dups, pkey
 
 CHECK_LABELS = [
@@ -1556,6 +1557,8 @@ def _run_impl(
         _emit_task({"op": "done", "id": tid_chk, "account": v.account, "title": v.title, "summary": "检查完"}, deps)
         _emit_task({"op": "phase", "stage_idx": 2, "label": "发前检查", "done": idx, "total": len(cand_vs), "unit": "条"}, deps)
         cdup = content_dups.get(id(v))
+        if cdup and dupok.ok(v.account, v.title):         # 人看过确认不是重复的(右键「看过了,不是重复的,放行」)
+            cdup = None
         if cdup:
             ckind, cref = cdup
             if ckind == "history":
