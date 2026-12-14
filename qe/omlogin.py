@@ -50,14 +50,70 @@ def profile_dir(nick: str) -> str:
     return str(d)
 
 
-def launch(nick: str):
-    """开一个这个号专用的浏览器,打开企鹅号首页让人登录。返回 (进程, 调试端口)。"""
+def close_browser(proc):
+    """把开出来的专用浏览器连子进程一起关掉(Windows 上 Edge 子进程会锁着登录目录,只调 terminate 清不掉)。"""
+    if proc is None:
+        return
+    try:
+        pid = getattr(proc, "pid", None)
+        if os.name == "nt" and pid:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=_NOWIN, timeout=5)
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        pass
+
+
+def clear_profile(nick: str) -> bool:
+    """清掉这个号专用浏览器里存着的旧登录状态(换号 / 重新扫码用)。"""
+    d = profile_dir(nick)
+    for _ in range(4):
+        try:
+            shutil.rmtree(d)
+            os.makedirs(d, exist_ok=True)
+            return True
+        except OSError:
+            time.sleep(0.35)
+    ok = False
+    for rel in (os.path.join("Default", "Network", "Cookies"),
+                os.path.join("Default", "Network", "Cookies-journal"),
+                os.path.join("Default", "Cookies"),
+                os.path.join("Default", "Cookies-journal"),
+                os.path.join("Default", "Local Storage"),
+                os.path.join("Default", "Session Storage")):
+        p = os.path.join(d, rel)
+        try:
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+                ok = True
+            elif os.path.isfile(p):
+                os.remove(p)
+                ok = True
+        except OSError:
+            pass
+    return ok
+
+
+def launch(nick: str, fresh: bool = False):
+    """开一个这个号专用的浏览器,打开企鹅号首页让人登录。fresh=True 时先清掉旧登录并直达扫码登录页。返回 (进程, 调试端口)。"""
     exe = browser_path()
     if not exe:
         raise RuntimeError("这台电脑上没找到 Edge / Chrome 浏览器")
+    if fresh:
+        clear_profile(nick)
+    url = "https://om.qq.com/userAuth/index" if fresh else LOGIN_URL
     port = _free_port()
     proc = subprocess.Popen([exe, f"--remote-debugging-port={port}", f"--user-data-dir={profile_dir(nick)}",
-                             "--no-first-run", "--no-default-browser-check", "--new-window", LOGIN_URL],
+                             "--no-first-run", "--no-default-browser-check", "--new-window", url],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NOWIN)
     return proc, port
 
@@ -210,9 +266,9 @@ def guantou_try_read(nick: str) -> tuple[str, list[dict], str]:
     return "没页面", [], ""
 
 
-def wait_keys(port: int, stopped=None, timeout: float = 600, on_tick=None, nick: str = "") -> tuple[str, list[dict], str]:
+def wait_keys(port: int, stopped=None, timeout: float = 600, on_tick=None, nick: str = "", allow_guantou: bool = True) -> tuple[str, list[dict], str]:
     """等人扫码登录,登录好了就读钥匙。返回 (状态, 钥匙列表, 回话结构)。
-    给了 nick 时也顺手看一眼创作罐头里这个号是不是已经登录了新账号(两边哪边先读到用哪边)。"""
+    给了 nick 且 allow_guantou=True 时也顺手看一眼创作罐头里这个号是不是已经登录了(换号重新扫码时关掉,防止又读回罐头里的旧号)。"""
     end = time.time() + timeout
     last = ("没页面", [], "")
     n = 0
@@ -222,7 +278,7 @@ def wait_keys(port: int, stopped=None, timeout: float = 600, on_tick=None, nick:
         last = try_read(port)
         if last[0] in ("读到了", "读不到"):
             return last
-        if nick and n % 3 == 0:                      # 罐头那边每 9 秒看一次就够了(要连好几个页面,别太勤)
+        if nick and allow_guantou and n % 3 == 0:      # 罐头那边每 9 秒看一次就够了(要连好几个页面,别太勤)
             g = guantou_try_read(nick)
             if g[0] == "读到了":
                 LAST["detail"] = "从创作罐头里已登录的这个号读到了"

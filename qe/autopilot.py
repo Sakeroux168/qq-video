@@ -769,6 +769,14 @@ def _check_video_issues(
     if c.get("platform"):
         reasons.append("标题含别的平台名(" + "/".join(c["platform"]) + ")")
 
+    wr = titleclean.warn_remark_problem(v.title)
+    if wr:
+        reasons.append(wr)
+
+    ad = titleclean.ad_problem(v.account, v.title)
+    if ad:
+        reasons.append(ad)
+
     td = titledate.problem(v.account, v.title)
     if td:
         reasons.append(td)

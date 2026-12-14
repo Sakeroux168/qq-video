@@ -2180,9 +2180,10 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _title_block(v) -> str:
-        """这条先不摆:标题有广告词 / 标题日期过期 / 超 10 分钟(2026-11-26)/ 字幕被裁 / 结尾求关注。"""
+        """这条先不摆:标题带问题备注 / 有广告词 / 标题日期过期 / 超 10 分钟(2026-11-26)/ 字幕被裁 / 结尾求关注。"""
         from qe import longcheck, titleclean, titledate, wmstore
-        return titleclean.ad_problem(v.account, v.title) or titledate.problem(v.account, v.title) or \
+        return titleclean.warn_remark_problem(v.title) or titleclean.ad_problem(v.account, v.title) or \
+            titledate.problem(v.account, v.title) or \
             longcheck.problem(v.account, v.title, getattr(v, "dur", 0)) or \
             (cropcheck.TEXT if wmstore.blocks(getattr(v, "crop", None)) else "") or \
             (outrocheck.TEXT if wmstore.blocks(getattr(v, "outro", None)) else "")

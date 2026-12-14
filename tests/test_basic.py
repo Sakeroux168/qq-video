@@ -10722,6 +10722,114 @@ def test_dup_release_and_login_detail(tmp: Path):
         omlogin.Page = real
 
 
+def test_warn_remark_and_fresh_rescan(tmp: Path):
+    """2026-12-14:
+    1) 同事标的问题括号备注((移动水印)/(后面有水印)/（水印太大）/(综艺logo)/(视频调性一般)/（制作格式）/(标题需要换)/（无标题）/(重复))
+       硬拦不发,且「整理标题」绝不自动删掉就放行;正常标题和「去水印教程」不误杀;
+    2) 「登录取钥匙」读到和现在一样的旧钥匙时,提供「清空旧登录,重新扫码」,清掉旧会话直达扫码页并关掉罐头回读。"""
+    print("\n[同事问题备注硬拦((移动水印)等) + 登录取钥匙支持清空旧登录重新扫码]")
+    from types import SimpleNamespace as NS
+    from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
+    from qe import apiacc, autopilot as AP, checks, omlogin, titleclean as TC
+    from qe.config import Settings
+    from qe.records import Records
+    from gui import api_tab as T
+    from gui.window import MainWindow
+
+    for bad_t in (
+        "(移动水印)我的哥是有搞笑天赋在的哈哈哈#成毅",
+        "（移动水印）我的哥是有搞笑天赋在的哈哈哈#成毅",
+        "(后面有水印)已经抽象都不知天地为何物了 #杨洋",
+        "（水印太大）调戏一个余超中 #余承恩",
+        "(综艺logo)#颜安 依旧是抽象宗门",
+        "(视频调性一般)我39发的 #黄子弘凡",
+        "（制作格式）诡异的像AI #严浩翔",
+        "(标题需要换)骚",
+        "（无标题）#赵露思",
+        "(重复)这个视频怎么有1个小时 #刘宇",
+        "正常视频标题(有水印) #成毅",
+    ):
+        check(bool(TC.warn_remark(bad_t)) and bool(TC.warn_remark_problem(bad_t)),
+              f"问题备注必拦:「{bad_t[:22]}」-> {TC.warn_remark(bad_t)!r}")
+    check(TC.clean("(移动水印)我的哥是有搞笑天赋在的哈哈哈#成毅") is None,
+          "整理标题绝不自动删掉(移动水印)放行")
+    for ok_t in (
+        "（暴力出弯）保姆级教学 #QQ飞车",
+        "【牧神记】秦牧戏耍大尊！ #牧神记动画",
+        "（去水印教程）手机免费一键消除方法",
+        "【ID-魔界人男团】 无限觉醒",
+    ):
+        check(not TC.warn_remark(ok_t), f"正常标题不误杀:「{ok_t}」-> {TC.warn_remark(ok_t)!r}")
+
+    v_bad = NS(account="娱乐情报局W", title="(移动水印)我的哥是有搞笑天赋在的哈哈哈#成毅", path="a.mp4",
+               checks={"w": 1080, "h": 1920, "tags": ["成毅"], "platform": [], "dur": 80.0, "has_audio": True})
+    check(any("移动水印" in p for p in checks.problems(v_bad)), f"16个号 checks.problems 硬拦 -> {checks.problems(v_bad)}")
+    check("移动水印" in MainWindow._title_block(v_bad), f"教育号 _title_block 硬拦 -> {MainWindow._title_block(v_bad)}")
+    _c, ap_reasons, _nv, _op = AP._check_video_issues(
+        v_bad, Settings(tmp / "st_wr.json"),
+        {"long_check": False, "sharp_check": False, "crop_check": False, "outro_check": False, "audio_check": False},
+        "", [], {"check_one_fn": lambda v, w, f: dict(v.checks)}, None,
+    )
+    check(any("移动水印" in r for r in ap_reasons), f"AI 全自动 _check_video_issues 硬拦 -> {ap_reasons}")
+
+    # 登录取钥匙:第一次读到和现在一样的旧钥匙 -> 点「清空旧登录,重新扫码」-> 第二次 fresh=True & allow_guantou=False 换上新钥匙
+    app = QApplication.instance() or QApplication([])
+    old_data_env = os.environ.get("QE_DATA_DIR")
+    os.environ["QE_DATA_DIR"] = str(tmp / "d_re")
+    st = Settings(tmp / "st_re.json")
+    st["api_roots"] = [str(tmp / "none")]
+    rec = Records(tmp / "rec_re.sqlite")
+    tab = T.ApiTab(st, rec, lambda m: None)
+    real = (omlogin.launch, omlogin.wait_keys, omlogin.close_browser, QInputDialog.getItem, QMessageBox.information, T.ask)
+    calls = []
+    try:
+        apiacc.save([{"nick": "光与夜心动剧场l", "source_name": "光与夜心动剧场", "source_id": "",
+                      "client_id": "OLD_CID", "secret": apiacc.seal("OLD_SEC"), "category": 1604, "enabled": True}])
+
+        class FakeProc:
+            pid = None
+            def terminate(self): pass
+            def wait(self, timeout=None): pass
+
+        def fake_launch(nick, fresh=False):
+            calls.append(("launch", nick, fresh))
+            return FakeProc(), 1
+
+        def fake_wait(port, stopped=None, nick="", allow_guantou=True, **_k):
+            calls.append(("wait", nick, allow_guantou))
+            if allow_guantou:
+                return "读到了", [{"client_id": "OLD_CID", "secret": "OLD_SEC", "name": "光与夜心动剧场l", "media_id": "1"}], ""
+            return "读到了", [{"client_id": "NEW_CID", "secret": "NEW_SEC", "name": "光与夜心动剧场l", "media_id": "2"}], ""
+
+        omlogin.launch = fake_launch
+        omlogin.wait_keys = fake_wait
+        omlogin.close_browser = lambda p: None
+        QInputDialog.getItem = staticmethod(lambda *a, **k: ("光与夜心动剧场l", True))
+        QMessageBox.information = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Ok)
+        asked = []
+
+        def fake_ask(parent, title, msg, yes="是", no="否"):
+            asked.append((yes, no))
+            return True
+        T.ask = fake_ask
+
+        tab.relogin_key()
+        got = apiacc.find("光与夜心动剧场l")
+        check(("launch", "光与夜心动剧场l", False) in calls and ("launch", "光与夜心动剧场l", True) in calls,
+              f"先正常读,读到旧钥匙后选清空重扫触发 fresh=True -> {calls}")
+        check(("wait", "光与夜心动剧场l", True) in calls and ("wait", "光与夜心动剧场l", False) in calls,
+              f"重扫那轮关掉罐头回读(allow_guantou=False) -> {calls}")
+        check(any("清空旧登录" in y for y, _ in asked) and got["client_id"] == "NEW_CID" and apiacc.unseal(got["secret"]) == "NEW_SEC",
+              f"弹窗提供「清空旧登录,重新扫码」并成功换上新钥匙 -> asked={asked}, cid={got['client_id']}")
+    finally:
+        omlogin.launch, omlogin.wait_keys, omlogin.close_browser, QInputDialog.getItem, QMessageBox.information, T.ask = real
+        if old_data_env is None:
+            os.environ.pop("QE_DATA_DIR", None)
+        else:
+            os.environ["QE_DATA_DIR"] = old_data_env
+        tab.stop()
+
+
 def test_content_fp_dup_guard(tmp: Path):
     """视频文件内容指纹防重(2026-12-08):
     1) 真正的分集 (1)/(2) 内容不同 → 正常全部放行；
@@ -10942,6 +11050,7 @@ if __name__ == "__main__":
     test_vertical_cq_and_auto_dup_rename(tmp)
     test_content_fp_dup_guard(tmp)
     test_dup_release_and_login_detail(tmp)
+    test_warn_remark_and_fresh_rescan(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

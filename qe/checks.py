@@ -74,6 +74,9 @@ def problems(v) -> list[str]:
     ad = titleclean.ad_problem(getattr(v, "account", ""), v.title)
     if ad:
         out.append(ad)
+    wr = titleclean.warn_remark_problem(v.title)
+    if wr:
+        out.append(wr)
     from . import titledate                          # 标题写的日期不是今天 / 昨天(用户 2026-11-03)
     td = titledate.problem(getattr(v, "account", ""), v.title)
     if td:

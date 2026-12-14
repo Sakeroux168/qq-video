@@ -4705,96 +4705,103 @@ class ApiTab(QWidget):
         query = pick.endswith(EDU_TAG)
         nick = pick[:-len(EDU_TAG)] if query else pick
         acc = (apiacc.qfind(nick) if query else apiacc.find(nick)) or {}
-        try:
-            proc, port = omlogin.launch(nick)
-        except Exception as e:
-            QMessageBox.warning(parent, "登录取钥匙", f"浏览器打不开:{e}")
-            return
-        res = {}
-
-        class T(QThread):
-            def run(self_):
-                res["r"] = omlogin.wait_keys(port, stopped=lambda: res.get("stop", False), nick=nick)
-        t = T(self)
-        base_text = (f"在刚打开的浏览器里登录「{nick}」的企鹅号(扫码,遇到拖动验证也在那里过)。\n登录好了软件会自己读钥匙,不用点别的。\n"
-                     "(这个浏览器只给这个号用,登录一次以后再取就不用扫码了;创作罐头里如果已经登录了这个号,也会自动读到)")
-        omlogin.LAST["detail"] = "正在等浏览器打开…"
-        dlg = QProgressDialog(base_text, "取消", 0, 0, parent)
-        dlg.setWindowTitle("登录取钥匙")
-        dlg.setMinimumDuration(0)
-        dlg.setValue(0)
-        dlg.setMinimumWidth(520)
-        dlg.canceled.connect(lambda: res.__setitem__("stop", True))
-        dlg.show()
-        t.start()
-        shown = ""
-        while not t.wait(200):
-            QApplication.processEvents()
-            cur = omlogin.LAST.get("detail", "")
-            if cur != shown:                           # 现在卡在哪写在窗口上,不再只是一条空转的进度条
-                shown = cur
-                dlg.setLabelText(base_text + (f"\n\n现在:{cur}" if cur else ""))
-        dlg.close()
-        try:
-            proc.terminate()                         # 关掉这个专用浏览器(登录还记着,下次不用再扫)
-        except Exception:
-            pass
-        status, keys, shp = res.get("r", ("停下了", [], ""))
-        if status in ("停下了", "超时"):
-            self.say(f"登录取钥匙「{nick}」:{status},钥匙没动")
-            return
-        if status != "读到了":
-            self.say(f"登录取钥匙「{nick}」:登录了,但没读到钥匙。回话样子:{shp[:300]}")
-            QMessageBox.warning(parent, "登录取钥匙", "登录好了,但没读到这个号的接口钥匙(可能企鹅号后台还没开「接口发布」权限)。\n"
-                                                   "现在的钥匙没动。把日志里那句发给做软件的人看看。")
-            return
-        k = omlogin.match(keys, nick, str(acc.get("source_id") or ""), str(acc.get("client_id") or ""))
-        if k is None:                               # 审查 2026-10-26:没名字的几行一模一样,按文字找永远是第一个 → 加序号、按位置取
-            labels = [f"{j + 1}. {x.get('name') or '没名字'}(号 ID {x.get('media_id') or '?'},钥匙尾号 {str(x.get('client_id') or '')[-4:]})"
-                      for j, x in enumerate(keys)]
-            pick, ok = QInputDialog.getItem(parent, "登录取钥匙", f"这个账号下有 {len(keys)} 个号,哪个是「{nick}」?", labels, 0, False)
-            if not ok:
+        fresh = False
+        while True:
+            try:
+                proc, port = omlogin.launch(nick, fresh=True) if fresh else omlogin.launch(nick)
+            except Exception as e:
+                QMessageBox.warning(parent, "登录取钥匙", f"浏览器打不开:{e}")
                 return
-            k = keys[labels.index(pick)]
-        # 硬拦(审查 2026-10-26):扫错了号 / 16 个号和教育号的钥匙串了 → 不换,钥匙不动。
-        # 不拦的话:选 PUBG 扫成教育号,点「换上」以后 PUBG 的视频全用接口发进教育号;反过来核对全错
-        edu_names = {n for g in P.plan(self.st) if g.get("cat") in P.CZGT_CATS for n in (g.get("accounts") or {})}
-        edu_names |= {a["nick"] for a in apiacc.qload()}
-        other = str(k.get("name") or "").strip()
-        why = ""
-        if not omlogin.name_ok(k, nick):
-            why = f"扫码登录的是「{other}」,不是「{nick}」。"
-        elif query and any(a.get("client_id") == k["client_id"] for a in apiacc.load()):
-            why = "读到的是 16 个号里某个号的钥匙,不是教育号的。"
-        elif not query and (any(a.get("client_id") == k["client_id"] for a in apiacc.qload()) or (other and other in edu_names)):
-            why = "读到的是教育号的钥匙(教育号只在罐头里发,绝不能用接口发)。"
-        if why:
-            self.say(f"登录取钥匙「{nick}」:{why}钥匙没动")
-            QMessageBox.warning(parent, "登录取钥匙", why + "\n\n钥匙没动。\n\n"
-                                f"在刚才打开的那个浏览器里退出登录,用「{nick}」的号重新扫码,再点一次「登录取钥匙…」。")
+            res = {}
+
+            class T(QThread):
+                def run(self_):
+                    res["r"] = omlogin.wait_keys(port, stopped=lambda: res.get("stop", False),
+                                                 nick=nick, allow_guantou=not fresh)
+            t = T(self)
+            base_text = (f"在刚打开的浏览器里登录「{nick}」的企鹅号(扫码,遇到拖动验证也在那里过)。\n登录好了软件会自己读钥匙,不用点别的。\n"
+                         + ("(已清掉这个号的旧登录状态,请直接扫码登录新号)" if fresh else
+                            "(这个浏览器只给这个号用,登录一次以后再取就不用扫码了;创作罐头里如果已经登录了这个号,也会自动读到)"))
+            omlogin.LAST["detail"] = "正在等浏览器打开…"
+            dlg = QProgressDialog(base_text, "取消", 0, 0, parent)
+            dlg.setWindowTitle("登录取钥匙")
+            dlg.setMinimumDuration(0)
+            dlg.setValue(0)
+            dlg.setMinimumWidth(520)
+            dlg.canceled.connect(lambda: res.__setitem__("stop", True))
+            dlg.show()
+            t.start()
+            shown = ""
+            while not t.wait(200):
+                QApplication.processEvents()
+                cur = omlogin.LAST.get("detail", "")
+                if cur != shown:                           # 现在卡在哪写在窗口上,不再只是一条空转的进度条
+                    shown = cur
+                    dlg.setLabelText(base_text + (f"\n\n现在:{cur}" if cur else ""))
+            dlg.close()
+            omlogin.close_browser(proc)                    # 关掉这个专用浏览器(连子进程一起关,清旧登录时不会占锁)
+            status, keys, shp = res.get("r", ("停下了", [], ""))
+            if status in ("停下了", "超时"):
+                self.say(f"登录取钥匙「{nick}」:{status},钥匙没动")
+                return
+            if status != "读到了":
+                self.say(f"登录取钥匙「{nick}」:登录了,但没读到钥匙。回话样子:{shp[:300]}")
+                QMessageBox.warning(parent, "登录取钥匙", "登录好了,但没读到这个号的接口钥匙(可能企鹅号后台还没开「接口发布」权限)。\n"
+                                                       "现在的钥匙没动。把日志里那句发给做软件的人看看。")
+                return
+            k = omlogin.match(keys, nick, str(acc.get("source_id") or ""), str(acc.get("client_id") or ""))
+            if k is None:                               # 审查 2026-10-26:没名字的几行一模一样,按文字找永远是第一个 → 加序号、按位置取
+                labels = [f"{j + 1}. {x.get('name') or '没名字'}(号 ID {x.get('media_id') or '?'},钥匙尾号 {str(x.get('client_id') or '')[-4:]})"
+                          for j, x in enumerate(keys)]
+                pick, ok = QInputDialog.getItem(parent, "登录取钥匙", f"这个账号下有 {len(keys)} 个号,哪个是「{nick}」?", labels, 0, False)
+                if not ok:
+                    return
+                k = keys[labels.index(pick)]
+            # 硬拦(审查 2026-10-26):扫错了号 / 16 个号和教育号的钥匙串了 → 不换,钥匙不动。
+            # 不拦的话:选 PUBG 扫成教育号,点「换上」以后 PUBG 的视频全用接口发进教育号;反过来核对全错
+            edu_names = {n for g in P.plan(self.st) if g.get("cat") in P.CZGT_CATS for n in (g.get("accounts") or {})}
+            edu_names |= {a["nick"] for a in apiacc.qload()}
+            other = str(k.get("name") or "").strip()
+            why = ""
+            if not omlogin.name_ok(k, nick):
+                why = f"扫码登录的是「{other}」,不是「{nick}」。"
+            elif query and any(a.get("client_id") == k["client_id"] for a in apiacc.load()):
+                why = "读到的是 16 个号里某个号的钥匙,不是教育号的。"
+            elif not query and (any(a.get("client_id") == k["client_id"] for a in apiacc.qload()) or (other and other in edu_names)):
+                why = "读到的是教育号的钥匙(教育号只在罐头里发,绝不能用接口发)。"
+            if why:
+                omlogin.clear_profile(nick)
+                self.say(f"登录取钥匙「{nick}」:{why}钥匙没动")
+                QMessageBox.warning(parent, "登录取钥匙", why + "\n\n钥匙没动。\n\n"
+                                    f"在刚才打开的那个浏览器里退出登录,用「{nick}」的号重新扫码,再点一次「登录取钥匙…」。")
+                return
+            try:
+                same = k["client_id"] == acc.get("client_id") and k["secret"] == apiacc.unseal(acc.get("secret") or "")
+            except Exception:
+                same = False
+            if query:                                   # 教育号:只查不发,直接存(不进发布名单)
+                if not same:
+                    apiacc.set_qkey(nick, k["client_id"], k["secret"])
+                self.say(f"登录取钥匙「{nick}」(教育号,只查不发):" + ("和原来的一样" if same else "存好了"))
+                QMessageBox.information(parent, "登录取钥匙", f"「{nick}」的钥匙存好了(只查不发)。\n\n"
+                                        "以后「去企鹅号核对」会连它一起查。视频照旧在创作罐头里发,软件不会用接口发它。")
+                return
+            if same:
+                if ask(parent, "登录取钥匙",
+                       f"「{nick}」的钥匙读到了,和现在用的一样。\n\n"
+                       "(多半是专用浏览器里还登着原来的旧号。如果是换了新号、要重新扫码换钥匙,点下面「清空旧登录,重新扫码」)",
+                       "清空旧登录,重新扫码", "不用换了"):
+                    fresh = True
+                    continue
+                self.say(f"登录取钥匙「{nick}」:读到了,和现在的一样")
+                return
+            if not ask(parent, "登录取钥匙", f"读到「{k.get('name') or nick}」的新钥匙了,和现在用的不一样。\n\n换上吗?(换了以后这个号就用新钥匙发)",
+                       "换上", "先不换"):
+                return
+            apiacc.set_key(nick, k["client_id"], k["secret"])
+            self.say(f"登录取钥匙「{nick}」:换上新钥匙了")
+            QMessageBox.information(parent, "登录取钥匙", f"「{nick}」换上新钥匙了。之前「密钥不对」没发成的,再点「现在发布」就行。")
             return
-        try:
-            same = k["client_id"] == acc.get("client_id") and k["secret"] == apiacc.unseal(acc.get("secret") or "")
-        except Exception:
-            same = False
-        if query:                                   # 教育号:只查不发,直接存(不进发布名单)
-            if not same:
-                apiacc.set_qkey(nick, k["client_id"], k["secret"])
-            self.say(f"登录取钥匙「{nick}」(教育号,只查不发):" + ("和原来的一样" if same else "存好了"))
-            QMessageBox.information(parent, "登录取钥匙", f"「{nick}」的钥匙存好了(只查不发)。\n\n"
-                                    "以后「去企鹅号核对」会连它一起查。视频照旧在创作罐头里发,软件不会用接口发它。")
-            return
-        if same:
-            QMessageBox.information(parent, "登录取钥匙", f"「{nick}」的钥匙读到了,和现在用的一样,不用换。\n\n"
-                                                       "(如果发布还报「密钥不对」,可能是企鹅号那边的问题,去后台看看这个号的状态)")
-            self.say(f"登录取钥匙「{nick}」:读到了,和现在的一样")
-            return
-        if not ask(parent, "登录取钥匙", f"读到「{k.get('name') or nick}」的新钥匙了,和现在用的不一样。\n\n换上吗?(换了以后这个号就用新钥匙发)",
-                   "换上", "先不换"):
-            return
-        apiacc.set_key(nick, k["client_id"], k["secret"])
-        self.say(f"登录取钥匙「{nick}」:换上新钥匙了")
-        QMessageBox.information(parent, "登录取钥匙", f"「{nick}」换上新钥匙了。之前「密钥不对」没发成的,再点「现在发布」就行。")
 
     def migrate(self):
         db = apiacc.OLD_DB if os.path.isfile(apiacc.OLD_DB) else ""
