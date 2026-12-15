@@ -1985,8 +1985,22 @@ def _run_impl(
             acc_state=acc_state, state_lock=state_lock,
         )
 
-        fast_vs = [v for v in trimmed_vs if id(v) not in needs_vert_ids and id(v) not in outro_plans]
-        heavy_vs = [v for v in trimmed_vs if id(v) in needs_vert_ids or id(v) in outro_plans]
+        # 大文件(>=5MB)优先起跑：防止 200~360MB 巨无霸视频排在最后独自拖尾干等；小于 5MB 的保持原顺序
+        def _big_first_key(v):
+            try:
+                sz = os.path.getsize(v.path)
+            except OSError:
+                sz = 0
+            return (1, sz) if sz >= 5 * 1024 * 1024 else (0, 0)
+
+        fast_vs = sorted(
+            [v for v in trimmed_vs if id(v) not in needs_vert_ids and id(v) not in outro_plans],
+            key=_big_first_key, reverse=True,
+        )
+        heavy_vs = sorted(
+            [v for v in trimmed_vs if id(v) in needs_vert_ids or id(v) in outro_plans],
+            key=_big_first_key, reverse=True,
+        )
 
         if vert_total:
             _emit_task({"op": "phase", "stage_idx": 3, "label": "自动转竖屏", "done": 0, "total": vert_total, "unit": "条"}, deps)

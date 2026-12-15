@@ -341,12 +341,18 @@ class BatchWorker(QThread):
         self.auto_publish = auto_publish or unattended
         self.unattended = unattended              # 定时发布(没人看着):没摆好的再试一次,还不行关掉不发,其它照发
         self.sched_at = sched_at                  # 北京时间:点「全部定时发布」定到这个点(不点「全部发布」)
+        st = getattr(parent, "st", None)
+        self.direct = bool(st.get("edu_fast_direct", True)) if (st is not None and (self.auto_publish or self.unattended) and not self.publish_only) else False
+        self.draft_only = False                   # True = 只存草稿箱测试（绝不发布，也不标成已发）
         self._stop = False
 
     def stop(self):
         self._stop = True
 
     def run(self):
+        if self.direct or self.draft_only:
+            self._run_direct()
+            return
         from qe.prepare import PrepError, Runner, Stop
         r = None
         try:
@@ -399,6 +405,46 @@ class BatchWorker(QThread):
         finally:
             if r:
                 r.close()
+
+    def _run_direct(self):
+        """教育号极速直发/存草稿（qe/edu_direct.py）：本地 0.1 秒裁 4 图 + 并发上传直交网页接口，0 弹窗、0 推荐封面抢跑。"""
+        from qe import edu_direct
+        mode = "draft" if self.draft_only else ("schedule" if self.sched_at else "publish")
+        # 立即自动发时若有未确认的标黄封面，发前直接拦截，绝不带着标黄封面发出
+        if mode == "publish" and not self.unattended:
+            yellow = [v for v in self.videos if getattr(v, "warn", False)]
+            if yellow:
+                self.finished_batch.emit([], "", f"有 {len(yellow)} 条封面标黄(要人看一眼),没自动发布")
+                return
+        try:
+            def _on_one(v, ok, aid_or_err, vid):
+                if ok:
+                    tag = f"DRAFT:{aid_or_err}" if mode == "draft" else f"DIRECT:{aid_or_err}|{vid}"
+                    self.one.emit(v, True, tag)
+                else:
+                    self.one.emit(v, False, str(aid_or_err))
+            raw = edu_direct.run_batch(
+                self.account, self.videos, mode=mode, sched_at=self.sched_at,
+                max_workers=4, on_one=_on_one, log=self.log.emit, stopped=lambda: self._stop,
+            )
+            res = [(v, ok, ("" if ok else str(err))) for v, ok, err, _vid in raw]
+            ok_n = sum(1 for _v, ok, _e in res if ok)
+            if self._stop:
+                self.finished_batch.emit(res, "停下了", "draft" if mode == "draft" else "direct_stop")
+                return
+            if mode == "draft":
+                self.finished_batch.emit(res, "", "draft")
+            elif ok_n > 0:
+                self.finished_batch.emit(res, "", "direct_ok")
+            else:
+                first_err = next((e for _v, ok, e in res if not ok and e), "全部提交失败")
+                self.finished_batch.emit(res, first_err, "none")
+        except edu_direct.DirectStop:
+            self.finished_batch.emit(None, "停下了", "")
+        except edu_direct.DirectError as e:
+            self.finished_batch.emit(None, str(e), "")
+        except Exception as e:
+            self.finished_batch.emit(None, f"{type(e).__name__}: {e}", "")
 
 
 class MainWindow(QMainWindow):
@@ -698,6 +744,12 @@ class MainWindow(QMainWindow):
             "不选默认查当前这批或列表全部；查完可一键同步「已发 / 解开待发 / 改回还没发」，不发也不删。"
         )
         self.b_check_qq.clicked.connect(lambda: self.check_on_qq())
+        self.b_draft = QPushButton("存草稿测试…")
+        self.b_draft.setToolTip(
+            "走极速直发通道把选中的视频（没选则取下一批）直接存进企鹅号草稿箱，0 弹窗、本地 0.1 秒裁 4 张无字封面。\n"
+            "绝不会发布，也不会记成已发，专门用来安心验货。"
+        )
+        self.b_draft.clicked.connect(self.start_draft_test)
         self.b_crop = QPushButton("打回字幕被裁的")
         self.b_crop.setToolTip("影视号字幕被裁的:视频连封面挪进素材盘的「打回视频\\账号名」文件夹,你再跟同事说重新处理")
         self.b_crop.clicked.connect(self.crop_back)
@@ -706,7 +758,7 @@ class MainWindow(QMainWindow):
         self.b_outro.setToolTip("结尾有求关注 / 别人账号 / 二维码的:先给你看截帧和剪切时间,确认后把那几秒剪掉;原片挪进旁边的「结尾原片」")
         self.b_outro.clicked.connect(self.cut_outro)
         self.b_outro.hide()
-        for b in (self.b_vert, self.b_wm, self.b_blur, self.b_dupname, self.b_check_qq, self.b_crop, self.b_outro, self.b_review, self.b_allok):
+        for b in (self.b_vert, self.b_wm, self.b_blur, self.b_dupname, self.b_check_qq, self.b_draft, self.b_crop, self.b_outro, self.b_review, self.b_allok):
             tools.addWidget(b)
             if b is self.b_review:
                 tools.addWidget(help_dot("标黄"))
@@ -2589,7 +2641,7 @@ class MainWindow(QMainWindow):
         self.b_pubgo.setVisible(yellow)
         self.b_stop.setVisible(running)
         # 审查 16:摆的时候 / 摆好等确认时底栏只留要点的,「查水印 / 模糊水印 / 封面都看过了」先藏起来
-        for b in (self.b_wm, self.b_blur, self.b_allok, self.b_review):
+        for b in (self.b_wm, self.b_blur, self.b_allok, self.b_review, self.b_draft):
             b.setVisible(not running and not waiting)
         self.b_recheck.setEnabled(not running and not self.batch_id)
         self.b_go.setEnabled(not running and not self.batch_id)
@@ -2921,7 +2973,56 @@ class MainWindow(QMainWindow):
             self.row_note[v.path] = WAIT_NOTE            # (用户:一直「排队中」以为卡住了,其实在传)
             if v in self.videos:
                 self._fill_row(self.videos.index(v))
-        self.say(f"开始给「{acc}」摆 {len(vids)} 条:视频传上去后马上边传边提前填封面和声明，传完自动复检…")
+        self.say(f"开始给「{acc}」摆 {len(vids)} 条:" + (
+            "极速直发中（大文件优先 + 8MB 分片并发上传 + 0.1 秒本地裁 4 图直交企鹅号）…"
+            if getattr(self.worker, "direct", False) else
+            "视频传上去后马上边传边提前填封面和声明，传完自动复检…"
+        ))
+        self._refresh_buttons()
+
+    def start_draft_test(self):
+        """只存草稿箱测试（走极速直发通道，绝不发布也不记已发）：选了视频只测选中的，没选测下一批。"""
+        if self.worker and self.worker.isRunning() or self.batch_id:
+            QMessageBox.information(self, "存草稿测试", "正在处理上一批，等弄完再试。")
+            return
+        if not self.c_date.currentData():
+            QMessageBox.information(self, "存草稿测试", PICK_DAY + ",再勾上员工。")
+            return
+        sel_rows = sorted({ix.row() for ix in self.table.selectedIndexes()})
+        if sel_rows:
+            vids = [self.videos[r] for r in sel_rows if r < len(self.videos) and self.videos[r].cover and os.path.isfile(self.videos[r].path)]
+            if not vids:
+                QMessageBox.information(self, "存草稿测试", "选中的视频没有可用无字封面(.png)或文件不存在。")
+                return
+            acc = vids[0].account
+            vids = [v for v in vids if v.account == acc]
+        else:
+            acc, vids = self.next_batch()
+            if not vids:
+                QMessageBox.information(self, "存草稿测试", self._nothing_left())
+                return
+        msg = (f"把「{acc}」这 {len(vids)} 条视频走极速通道存进企鹅号【草稿箱】（绝不发布，也不记已发）:\n\n"
+               + "\n".join(f"· {v.title[:32]}" for v in vids[:10])
+               + (f"\n… 共 {len(vids)} 条" if len(vids) > 10 else "")
+               + "\n\n开始存草稿测试吗?")
+        if not self._ask("存草稿测试", msg, "开始存草稿", "先不"):
+            return
+        self.batch_id = ""
+        self.batch_videos = vids
+        self._batch_acc = acc
+        shots = str(data_dir() / "截图" / bj_str()[:10])
+        self.worker = BatchWorker(acc, vids, shots, self, auto_publish=False, unattended=False)
+        self.worker.direct = True
+        self.worker.draft_only = True
+        self.worker.log.connect(self.say)
+        self.worker.one.connect(self._one_done)
+        self.worker.finished_batch.connect(self._batch_done)
+        self.worker.start()
+        for v in vids:
+            self.row_note[v.path] = "极速存草稿中…"
+            if v in self.videos:
+                self._fill_row(self.videos.index(v))
+        self.say(f"开始极速存草稿测试「{acc}」{len(vids)} 条（绝不发布）…")
         self._refresh_buttons()
 
     def stop_batch(self):
@@ -2932,12 +3033,23 @@ class MainWindow(QMainWindow):
 
     def _one_done(self, v, ok, why):
         try:
-            if ok:
+            if ok and str(why).startswith("DRAFT:"):
+                aid = str(why)[6:]
+                self.row_note[v.path] = f"已存草稿({aid})"
+            elif ok and str(why).startswith("DIRECT:"):
+                raw = str(why)[7:]
+                aid, _, vid = raw.partition("|")
+                at = getattr(self, "_sched_at", "") if self._unattended else ""
+                note = f"极速直发 article_id={aid} vid={vid}" + (f"(定时 {at})" if at else "")
+                self.rec.manual_published(v, note=note, at=(f"{at}:00" if at else ""))
+                self.row_note.pop(v.path, None)
+            elif ok:
                 self.rec.prepared(v, self.batch_id)
                 self.row_note.pop(v.path, None)
             else:
-                self.rec.failed(v, self.batch_id, why)
-                self.row_note[v.path] = f"没摆成:{why}"
+                if not getattr(self.worker, "draft_only", False):
+                    self.rec.failed(v, self.batch_id, why)
+                self.row_note[v.path] = f"没成:{why}" if getattr(self.worker, "direct", False) else f"没摆成:{why}"
         except LanError as e:
             self.row_note[v.path] = f"没记上:{e}"
             if self.worker:
@@ -2948,12 +3060,32 @@ class MainWindow(QMainWindow):
 
     def _batch_done(self, res, err, pub=""):
         for v in self.batch_videos:                   # 没轮到摆的(停了 / 出错)不再写「排队中」
-            if self.row_note.get(v.path) == WAIT_NOTE:
+            if self.row_note.get(v.path) in (WAIT_NOTE, "极速存草稿中…"):
                 self.row_note.pop(v.path, None)
                 if v in self.videos:
                     self._fill_row(self.videos.index(v))
         ok = [x for x in (res or []) if x[1]]
         bad = [x for x in (res or []) if not x[1]]
+        if pub == "draft":
+            self.batch_id = ""
+            summary = f"极速存草稿测试完成：成功 {len(ok)} 条" + (f"，失败 {len(bad)} 条" if bad else "")
+            if err:
+                summary += f"（{err}）"
+            self.say(summary)
+            QMessageBox.information(self, "存草稿测试", summary + "\n\n可以去企鹅号后台「草稿箱」核对封面和声明（都没发布，也没记已发）。")
+            self._refresh_buttons()
+            self._update_sum()
+            return
+        if pub == "direct_stop":
+            self.batch_id = ""
+            self.say(f"极速直发已手动停止：已发成 {len(ok)} 条（都已记为已发），未发 {len(bad)} 条留在原地")
+            self._after_batch()
+            if self._unattended:
+                self._sched_finish(f"你点了「停」,定时发布停下了(已定好 {len(ok)} 条)")
+                return
+            self._refresh_buttons()
+            self._update_sum()
+            return
         try:
             ready = self.rec.ready_in_batch(self.batch_id) if self.batch_id else 0
         except LanError as e:
@@ -2963,17 +3095,28 @@ class MainWindow(QMainWindow):
             self.batch_id = ""                         # 一条都没摆上:不用等人确认
         if self._unattended and self._sched_batch_done(ok, bad, ready, err, pub):
             return
-        if pub == "ok":
-            n = self.rec.mark_batch_published(self.batch_id)
-            self.say(f"软件点了「全部发布」:这批 {n} 条发出去了({bj_str()})")
+        if pub in ("ok", "direct_ok"):
+            if pub == "direct_ok":
+                n = len(ok)
+                self.say(f"极速直发完成：这批 {n} 条已发出({bj_str()})" + (f"，另有 {len(bad)} 条失败留在原地" if bad else ""))
+            else:
+                n = self.rec.mark_batch_published(self.batch_id)
+                self.say(f"软件点了「全部发布」:这批 {n} 条发出去了({bj_str()})")
             self.batch_id = ""
             self._after_batch()
+            if bad and pub == "direct_ok":
+                QMessageBox.warning(self, "极速直发部分失败",
+                                    f"这批成功发出 {len(ok)} 条，有 {len(bad)} 条没发成（已安全停下，未发出的留在原地）：\n"
+                                    + "\n".join(f"· {v.title[:24]}:{why}" for v, _o, why in bad[:6])
+                                    + "\n\n如果疑似企鹅号改接口，可在设置里关掉「教育号极速直发」退回网页点按钮。")
+                return
             if self._chain_stop:                       # 摆的时候点了「停」,这批还是发完了:不再接着摆(审查 B5)
                 self.say("你点了「停」,不再接着摆下一批")
             elif self.k_auto.isChecked() and self.next_batch()[1]:
-                self.say("3 秒后摆下一批…(点「停」不再继续)")
+                delay_ms = 500 if pub == "direct_ok" else 3000
+                self.say(("0.5 秒后继续极速直发下一批…" if pub == "direct_ok" else "3 秒后摆下一批…") + "(点「停」不再继续)")
                 from PySide6.QtCore import QTimer
-                QTimer.singleShot(3000, lambda: None if getattr(self, "_chain_stop", False) or not self.k_auto.isChecked()
+                QTimer.singleShot(delay_ms, lambda: None if getattr(self, "_chain_stop", False) or not self.k_auto.isChecked()
                                   else self.start_batch(chained=True))
             elif self.k_auto.isChecked():
                 QMessageBox.information(self, "发完了", self._nothing_left())
@@ -3168,8 +3311,13 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QTimer
         for v, _o, why in bad:                        # 没摆好、已经关掉没发的:这一轮不再拿
             self._sched_skip.add(v.path)
-        if pub in ("ok", "none") and not err:
-            if pub == "ok":
+        if pub in ("ok", "direct_ok", "none") and not err:
+            if pub == "direct_ok":
+                at = getattr(self, "_sched_at", "")
+                n = len(ok)
+                self.say((f"极速直发定时完成：这批 {n} 条已定好,{at}(北京时间)企鹅号自己发" if at else
+                          f"极速直发完成：这批 {n} 条已发出({bj_str()})") + (f";{len(bad)} 条失败留在原地" if bad else ""))
+            elif pub == "ok":
                 at = getattr(self, "_sched_at", "")
                 n = self.rec.mark_batch_published(self.batch_id, at)
                 self.say((f"软件点了「全部定时发布」:这批 {n} 条定好了,{at}(北京时间)企鹅号自己发" if at else
@@ -3182,8 +3330,9 @@ class MainWindow(QMainWindow):
             if self._chain_stop:                       # 摆的时候点了「停」但这批照样定好了:不再接着摆(审查 B5)
                 self._sched_finish("你点了「停」,定时发布停下了")
                 return True
-            self.say("3 秒后摆下一批…(点「停」不再继续)")
-            QTimer.singleShot(3000, self._sched_next)
+            delay_ms = 500 if pub == "direct_ok" else 3000
+            self.say(("0.5 秒后继续下一批…" if pub == "direct_ok" else "3 秒后摆下一批…") + "(点「停」不再继续)")
+            QTimer.singleShot(delay_ms, self._sched_next)
             return True
         if err == "停下了":                            # 人点了停
             self._sched_finish(f"你点了「停」,定时发布停下了" + (f"(罐头里还摆着 {max(len(ok), ready)} 条没发,看一眼)" if ok or ready else ""))
@@ -3837,6 +3986,10 @@ class MainWindow(QMainWindow):
         f.addRow("", prev)
         f.addRow("号和缩写", e_acc)
         f.addRow("一批几条", sp)
+        from PySide6.QtWidgets import QCheckBox as _QCB_EDU
+        k_edu_fast = _QCB_EDU("极速直发（0.1 秒本地裁 4 图 + 直调网页接口，0 弹窗/防推荐封面覆盖；出问题取消勾选退回网页点按钮）")
+        k_edu_fast.setChecked(bool(self.st.get("edu_fast_direct", True)))
+        f.addRow("发布模式", k_edu_fast)
         outer.addWidget(g1)
 
         from PySide6.QtWidgets import QCheckBox
@@ -4269,7 +4422,7 @@ class MainWindow(QMainWindow):
         new_vals = dict(
             material_root=e_root.text().strip() or self.st["material_root"],
             archive_root=arc_get() or self.st["archive_root"], accounts=accs or self.st["accounts"],
-            batch_size=sp.value(), ai_key=e_key.text().strip(),
+            batch_size=sp.value(), edu_fast_direct=k_edu_fast.isChecked(), ai_key=e_key.text().strip(),
             sharp_check=k_sharp.isChecked(),
             crop_check=k_crop.isChecked(), outro_check=k_outro.isChecked(), audio_check=k_audio.isChecked(),
             long_check=k_long.isChecked(), game_ai_check=False,

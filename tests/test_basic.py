@@ -10958,6 +10958,139 @@ def test_autopilot_streaming_pipeline(tmp: Path):
           f"PUBG致命密钥错误准确上报 -> {rep['key_errors']}")
 
 
+def test_edu_direct_and_big_first(tmp: Path):
+    """教育号极速直发(2026-12-15):
+    1) 本地 4 比例裁剪像素精准且严格尊重手动微调(plan['manual'])，无无字封面直接拦；
+    2) build_payload 4封面/自主声明/AI声明/定时时间(≥30分钟)字段完整准确；
+    3) run_batch 大文件优先起跑 + 致命报错熔断停批，不瞎提交后续视频；
+    4) BatchWorker 遵守 edu_fast_direct 开关（开=极速直发，关=退回网页点按钮兜底）。"""
+    print("\n[教育号极速直发(本地裁4图/载荷校验/大文件优先/致命熔断/兜底开关)]")
+    import json
+    from datetime import timedelta
+    from types import SimpleNamespace as NS
+    import cv2, numpy as np
+    from qe import cover as C, edu_direct as ED
+    from qe.config import Settings, bj_now
+    from gui import window as GW
+
+    # 1) 4 比例裁剪 + 手动微调
+    img_p = tmp / "cov.png"
+    arr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    arr[:, :960] = (20, 40, 220)   # 左半红
+    arr[:, 960:] = (220, 40, 20)   # 右半蓝
+    cv2.imencode(".png", arr)[1].tofile(str(img_p))
+
+    v_ok = NS(path=str(tmp / "a.mp4"), title="教育测试视频", account="家长小天地", cover=str(img_p),
+              plan={"manual": {C.rkey(9 / 16): [0.0, 0.5]}})   # 手动拉到最左(红)
+    crops = ED.crop_four_covers(v_ok, is_horiz=False)
+    dims = {}
+    for k, (jpg_b, _ex) in crops.items():
+        im = cv2.imdecode(np.frombuffer(jpg_b, np.uint8), cv2.IMREAD_COLOR)
+        dims[k] = (im.shape[1], im.shape[0])
+    check(dims == {"main": (720, 1280), "v34": (720, 960), "w235": (752, 320), "square": (720, 720)},
+          f"4张封面目标像素精准 -> {dims}")
+    im_main = cv2.imdecode(np.frombuffer(crops["main"][0], np.uint8), cv2.IMREAD_COLOR)
+    check(int(im_main[640, 360, 2]) > 180 and int(im_main[640, 360, 0]) < 60,
+          "9:16 严格按「封面预览」手动拖到最左的位置裁出红色区")
+
+    v_nocov = NS(path=str(tmp / "b.mp4"), title="没封面", account="家长小天地", cover="", plan={})
+    threw = False
+    try:
+        ED.crop_four_covers(v_nocov)
+    except ED.DirectError:
+        threw = True
+    check(threw, "没有无字封面(.png)时直接抛 DirectError 拦截")
+
+    # 2) build_payload + 定时时间校验
+    urls = {"main": "https://inews.gtimg.com/a/0", "v34": "https://inews.gtimg.com/b/0",
+            "w235": "https://inews.gtimg.com/c/0", "square": "https://inews.gtimg.com/d/0"}
+    soon = (bj_now() + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M")
+    bad_sched = False
+    try:
+        ED.build_payload("测试标题", "v123", "00:01:00", urls, sched_at=soon)
+    except ED.DirectError:
+        bad_sched = True
+    check(bad_sched, "定时离现在不足 30 分钟直接拦截")
+
+    later = (bj_now() + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
+    pl = ED.build_payload("测试标题", "v123", "00:01:00", urls, sched_at=later)
+    art0 = pl["articles"][0]
+    ext = json.loads(art0["ext_base"])
+    check(art0["imgurl"] == urls["main"] and ext["plugin_cover"] == urls["w235"]
+          and ext["plugin_cover_square"] == urls["square"] and ext["plugin_cover_vertical"] == urls["v34"]
+          and "无需标注" in art0["self_declare"] and '"aigc_user_statement": 2' in art0["resource_aigc_mark_info"]
+          and art0.get("schedulePublishTime") == later + ":00",
+          "build_payload 四封面/无需标注/非AI声明/定时时间全准确")
+
+    # 3) run_batch 大文件优先 + 致命报错熔断停批
+    p_small = tmp / "small.mp4"
+    p_big = tmp / "big.mp4"
+    p_mid = tmp / "mid.mp4"
+    p_small.write_bytes(b"a" * 100)
+    p_big.write_bytes(b"b" * 50000)
+    p_mid.write_bytes(b"c" * 5000)
+    vs_ord = [
+        NS(path=str(p_small), title="小片", account="家长小天地", cover=str(img_p), plan={}),
+        NS(path=str(p_big), title="大片", account="家长小天地", cover=str(img_p), plan={}),
+        NS(path=str(p_mid), title="中片", account="家长小天地", cover=str(img_p), plan={}),
+    ]
+    up_order = []
+
+    class DummyPage:
+        def close(self): pass
+
+    res_ok = ED.run_batch(
+        "家长小天地", vs_ord, mode="draft", max_workers=1,
+        deps={
+            "find_target_fn": lambda a: {},
+            "open_page_fn": lambda t: DummyPage(),
+            "probe_fn": lambda p: {"w": 1080, "h": 1920, "dur": 30.0},
+            "upload_video_fn": lambda p: (up_order.append(os.path.basename(p)), "VID_" + os.path.basename(p))[1],
+            "upload_covers_fn": lambda pg, cr, ih: dict(urls),
+            "submit_fn": lambda pg, pl_, mode="draft": "AID_" + pl_["videos"][0]["title"],
+        },
+    )
+    check(up_order == ["big.mp4", "mid.mp4", "small.mp4"] and all(x[1] for x in res_ok)
+          and [x[0].title for x in res_ok] == ["小片", "大片", "中片"],
+          f"大文件优先上传且返回结果保持原列表顺序 -> up_order={up_order}")
+
+    # 致命熔断：第 1 条报 fatal=True 后，后续 2 条不再调 submit_fn
+    sub_calls = []
+
+    def fail_fatal(pg, pl_, mode="publish"):
+        sub_calls.append(pl_["videos"][0]["title"])
+        raise ED.DirectError("登录态失效(-10403)", fatal=True)
+
+    res_trip = ED.run_batch(
+        "家长小天地", vs_ord, mode="publish", max_workers=1,
+        deps={
+            "find_target_fn": lambda a: {},
+            "open_page_fn": lambda t: DummyPage(),
+            "probe_fn": lambda p: {"w": 1080, "h": 1920, "dur": 30.0},
+            "upload_video_fn": lambda p: "VID_X",
+            "upload_covers_fn": lambda pg, cr, ih: dict(urls),
+            "submit_fn": fail_fatal,
+        },
+    )
+    check(len(sub_calls) == 1 and all(not x[1] for x in res_trip) and any("熔断" in x[2] for x in res_trip),
+          f"致命报错立即熔断停批，后续视频不再提交 -> sub_calls={sub_calls}")
+
+    # 4) BatchWorker 遵守 edu_fast_direct 兜底开关
+    from PySide6.QtCore import QObject
+    from PySide6.QtWidgets import QApplication
+    _app = QApplication.instance() or QApplication([])
+    st_on = Settings(tmp / "st_ed_on.json")
+    st_off = Settings(tmp / "st_ed_off.json")
+    st_off["edu_fast_direct"] = False
+    p_on, p_off = QObject(), QObject()
+    p_on.st, p_off.st = st_on, st_off
+    bw_on = GW.BatchWorker("家长小天地", [], str(tmp), parent=p_on, auto_publish=True)
+    bw_off = GW.BatchWorker("家长小天地", [], str(tmp), parent=p_off, auto_publish=True)
+    bw_man = GW.BatchWorker("家长小天地", [], str(tmp), parent=p_on, auto_publish=False)
+    check(bw_on.direct is True and bw_off.direct is False and bw_man.direct is False,
+          f"默认开极速直发、关闭开关退回网页点按钮、不勾自动发布仍只摆不发 -> on={bw_on.direct}, off={bw_off.direct}, man={bw_man.direct}")
+
+
 def test_content_fp_dup_guard(tmp: Path):
     """视频文件内容指纹防重(2026-12-08):
     1) 真正的分集 (1)/(2) 内容不同 → 正常全部放行；
@@ -11180,6 +11313,7 @@ if __name__ == "__main__":
     test_dup_release_and_login_detail(tmp)
     test_warn_remark_and_fresh_rescan(tmp)
     test_autopilot_streaming_pipeline(tmp)
+    test_edu_direct_and_big_first(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)
