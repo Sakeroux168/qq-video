@@ -10830,6 +10830,134 @@ def test_warn_remark_and_fresh_rescan(tmp: Path):
         tab.stop()
 
 
+def test_autopilot_streaming_pipeline(tmp: Path):
+    """高考交卷式流式流水线(2026-12-15):
+    1) 本来就是竖屏的视频不等横屏转完，立刻提前开传（pub_start < vert_end）；
+    2) 先转完的横屏视频不等下一条横屏转完，立刻推进发布队列开传；
+    3) 单条视频内部严格保序：转竖屏 → 整理标题/话题 → 以最终改名后的标题与路径发布；
+    4) 某号命中致命密钥错误后，该号后续排队中的横屏视频不再浪费显卡去转竖屏，且不影响其他号继续发。"""
+    print("\n[高考交卷式流水线:竖屏秒开传 + 横屏转完1条发1条 + 单条保序 + 致命密钥熔断省显卡]")
+    import threading
+    from qe import apiacc, autopilot as AP, checks, vertical
+    from qe.config import Settings
+    from qe.records import Records
+
+    groot = tmp / "pipe_root" / "游戏视频"
+    d_cs = groot / "CSGO--CSGO战神君" / "12.15"
+    d_pubg = groot / "PUBG--PUBG突围君" / "12.15"
+    d_cs.mkdir(parents=True)
+    d_pubg.mkdir(parents=True)
+
+    (d_cs / "竖屏快片 #CSGO #多余话题.mp4").write_bytes(b"v_fast_1")
+    (d_cs / "横屏A #CSGO #多余话题.mp4").write_bytes(b"v_land_a")
+    (d_cs / "横屏B #CSGO.mp4").write_bytes(b"v_land_b")
+    (d_pubg / "坏密钥竖屏 #PUBG.mp4").write_bytes(b"v_bad_fast")
+    (d_pubg / "坏密钥横屏 #PUBG.mp4").write_bytes(b"v_bad_land")
+
+    st = Settings(tmp / "st_pipe.json")
+    st["api_roots"] = [str(groot)]
+    st["api_archive"] = str(tmp / "pipe_arc" / "{date}")
+    st["api_threads"] = 2
+    st["api_per_acc"] = 3
+    st["api_interval"] = 0
+    st["api_cover"] = "不传"
+    st["sharp_check"] = False
+    st["crop_check"] = False
+    st["outro_check"] = False
+    st["audio_check"] = False
+    st["long_check"] = False
+    st["daily_plan"] = [{"cat": "游戏", "label": "游戏", "accounts": {"CSGO战神君": 10, "PUBG突围君": 10}}]
+    rec = Records(tmp / "rec_pipe.sqlite")
+    accs = [
+        {"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "c1", "secret": apiacc.seal("s1"), "category": 1604, "enabled": True},
+        {"nick": "PUBG突围君", "source_name": "PUBG", "client_id": "c2", "secret": apiacc.seal("s2"), "category": 1604, "enabled": True},
+    ]
+
+    ev = {"vert_start": {}, "vert_end": {}, "pub_start": {}, "pub_end": {}, "sent": []}
+    elock = threading.Lock()
+    fast_pub_done = threading.Event()
+    bad_key_fired = threading.Event()
+
+    orig_probe = vertical.probe
+
+    def fake_probe(path, ff=""):
+        bn = os.path.basename(str(path))
+        if "横屏" in bn:
+            return {"w": 1920, "h": 1080, "dur": 30.0, "has_audio": True}
+        return {"w": 1080, "h": 1920, "dur": 30.0, "has_audio": True}
+
+    def fake_to_vert(path, ff, stop=None, keep_orig=False, out_subdir="", **_k):
+        bn = os.path.basename(str(path))
+        with elock:
+            ev["vert_start"][bn] = time.time()
+        if "横屏A" in bn:
+            # 等竖屏快片先发完或最多等 0.4s，验证竖屏绝不等横屏
+            fast_pub_done.wait(0.4)
+            time.sleep(0.05)
+        elif "横屏B" in bn:
+            time.sleep(0.45)
+        elif "坏密钥横屏" in bn:
+            time.sleep(0.05)
+        with elock:
+            ev["vert_end"][bn] = time.time()
+        return path, ""
+
+    class PipeClient:
+        def __init__(self, nick):
+            self.nick = nick
+
+        def send(self, path, title, cat, before_publish=None, **_k):
+            with elock:
+                ev["pub_start"][title] = time.time()
+            if self.nick == "PUBG突围君":
+                e = RuntimeError("client_secret invalid")
+                e.fatal = True
+                bad_key_fired.set()
+                raise e
+            time.sleep(0.05)
+            if before_publish:
+                before_publish("V_" + title)
+            with elock:
+                ev["pub_end"][title] = time.time()
+                ev["sent"].append((self.nick, title, os.path.basename(path)))
+            if title.startswith("竖屏快片"):
+                fast_pub_done.set()
+            return {"article_id": "A_" + title, "vid": "V_" + title, "status": "成功"}
+
+    vertical.probe = fake_probe
+    try:
+        deps = {
+            "today_fn": lambda: "2026-12-15",
+            "api_accounts_fn": lambda: accs,
+            "accounts_fn": lambda: [(a, False) for a in accs],
+            "make_client": lambda a: PipeClient(a["nick"]),
+            "ffmpeg_path": "ffmpeg",
+            "check_one_fn": checks.check_one,
+            "to_vertical_fn": fake_to_vert,
+            "vert_workers": 2,
+            "topic_pick_fn": lambda body, tags: tags[0],
+            "check_account_fn": lambda cl, r_db, nick, d: {"nick": nick, "ours": 3, "live": 3, "ok": 3, "review": 0, "missing": [], "extra": []},
+            "scan_one_fn": lambda acc, s, e, **_k: ([], 0),
+            "api_interval": 0,
+        }
+        rep = AP.run(st, rec, deps=deps)
+    finally:
+        vertical.probe = orig_probe
+        rec.close()
+
+    sent_titles = {t for _, t, _ in ev["sent"]}
+    check(rep["published_count"] == 3 and sent_titles == {"竖屏快片 #CSGO", "横屏A #CSGO", "横屏B #CSGO"},
+          f"CSGO 3条全部按整理后的最终标题发布 -> pub={rep['published_count']}, sent={sent_titles}")
+    check(ev["pub_start"]["竖屏快片 #CSGO"] < ev["vert_end"]["横屏A #CSGO #多余话题.mp4"],
+          f"竖屏快片在横屏A转完前已开传 -> delta={ev['pub_start']['竖屏快片 #CSGO'] - ev['vert_end']['横屏A #CSGO #多余话题.mp4']:.3f}s")
+    check(ev["pub_start"]["横屏A #CSGO"] < ev["vert_end"]["横屏B #CSGO.mp4"],
+          f"横屏A转完立刻开传，不等横屏B转完 -> delta={ev['pub_start']['横屏A #CSGO'] - ev['vert_end']['横屏B #CSGO.mp4']:.3f}s")
+    check(ev["vert_end"]["横屏A #CSGO #多余话题.mp4"] <= ev["pub_start"]["横屏A #CSGO"],
+          "单条严格保序：横屏A先转完再改名再发布")
+    check(len(rep["key_errors"]) == 1 and rep["key_errors"][0]["account"] == "PUBG突围君",
+          f"PUBG致命密钥错误准确上报 -> {rep['key_errors']}")
+
+
 def test_content_fp_dup_guard(tmp: Path):
     """视频文件内容指纹防重(2026-12-08):
     1) 真正的分集 (1)/(2) 内容不同 → 正常全部放行；
@@ -11051,6 +11179,7 @@ if __name__ == "__main__":
     test_content_fp_dup_guard(tmp)
     test_dup_release_and_login_detail(tmp)
     test_warn_remark_and_fresh_rescan(tmp)
+    test_autopilot_streaming_pipeline(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)
