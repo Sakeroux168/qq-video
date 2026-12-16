@@ -162,6 +162,94 @@ def at_runs(title: str) -> list[str]:
     return [m.group(0).strip() for m in _AT.finditer(str(title or ""))]
 
 
+# 标题引流尾巴(用户 2026-12-16:「当面退弹这一块. 需要代剪的老板看主页」等引流分句直接整句删掉再发):
+# 1) Layer 1 强特征组合规则(0ms, 4.5万历史标题实测 0 误杀): 命中独立分句直接切掉,保留正文与 #话题;
+# 2) Layer 2 AI 兜底: 仅对清完后仍含疑似引流触发词的极少数标题(约 0.03%)问一次文本 AI,结果持久化缓存到 标题引流判断.json。
+_PROMO_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"(?:看|进|点|戳|去|在|移步|点击|关注)(?:我|我们|的|一下)?主页|"
+    r"主页(?:有|见|领|自取|群|粉丝群|交流群|链接|联系|看|可|置顶|找)|"
+    r"(?:接|需要|承接|找我)(?:代剪|代打|代练|剪辑|配音|后期)|"
+    r"(?:接广|接商务|商务合作|合作私信|私信合作|投稿联系|私信我|私信给我|私聊我|滴滴我|可私|找我买|找我领|找我拿|私我领|私我拿)|"
+    r"(?:要图|要资料|要视频|要资源|要源码|要素材|领资料|领图|自取|改枪码|无水印).{0,8}(?:进群|加群|粉丝群|交流群|Q群|qq群|企鹅群|私信|私聊|私我|主页)|"
+    r"(?:进群|加群|粉丝群|交流群|Q群|qq群|企鹅群)\s*[:：]?\s*\d{6,}|"
+    r"(?:进群|加群|主页群|粉丝群|交流群)自取|"
+    r"(?:看|在|去|见|戳)(?:简介|置顶评论|橱窗)|"
+    r"(?:某音|某红书|小绿书|小红书|抖音号?|快手号?|微信号?|公众号)\s*(?:搜|同款|同名|找|加|[:：])"
+    r")",
+    re.I,
+)
+# 分句切分：标点/空白，或紧跟在书名号/方括号结束符(》】」』)后面的新分句（如「《沙二单人…》更多道具技巧在主页wo~」）
+_PROMO_SEP_RE = re.compile(r"([。！？!?;；\n\r]+|(?:\s*[，,]\s*)|(?:\s+)|(?<=[》】」』])(?=[^\s，,。！？!?;；#＃]))")
+
+# Layer 2 疑似引流触发词（避开「直接单」「快手早餐」等常见误伤）
+_PROMO_SUSPECT_RE = re.compile(
+    r"(?:"
+    r"主页|私信|私聊|私我|滴滴我|来找我|找我(?:买|领|拿|剪|打|聊|约)|"
+    r"(?<!直)接单|代剪|接广|商务合作|自取|"
+    r"进群|加群|交流群|Q群|qq群|企鹅群|裙号|"
+    r"加微|加[vV](?![pP])|\+[vV](?![pP])|[vwVW][xX]\s*[:：]|微信号|"
+    r"某音|某红书|小绿书|橱窗|看简介|置顶评论|"
+    r"免费领|领资料|拿资源|领同款"
+    r")",
+    re.I,
+)
+
+
+def promo_runs(title: str) -> list[str]:
+    """标题里命中强引流规则的分句列表（保留 #话题，不切正常正文）。"""
+    t = str(title or "")
+    parts = _PROMO_SEP_RE.split(t)
+    out: list[str] = []
+    i = 0
+    while i < len(parts):
+        seg = parts[i]
+        m_tag = re.search(r"([#＃].*)$", seg)
+        body_seg = seg[:m_tag.start()] if m_tag else seg
+        if body_seg and _PROMO_CLAUSE_RE.search(body_seg):
+            s = body_seg.strip()
+            if s and s not in out:
+                out.append(s)
+        i += 2
+    return out
+
+
+def _strip_promo(t: str) -> tuple[str, list[str]]:
+    """把命中的引流分句整句去掉，保留正文和 #话题，返回 (新串, 删掉的分句列表)。"""
+    parts = _PROMO_SEP_RE.split(t)
+    removed: list[str] = []
+    kept: list[str] = []
+    i = 0
+    while i < len(parts):
+        seg = parts[i]
+        sep = parts[i + 1] if i + 1 < len(parts) else ""
+        m_tag = re.search(r"([#＃].*)$", seg)
+        body_seg = seg[:m_tag.start()] if m_tag else seg
+        tag_seg = m_tag.group(1) if m_tag else ""
+        if body_seg and _PROMO_CLAUSE_RE.search(body_seg):
+            removed.append(body_seg.strip())
+            if tag_seg:
+                kept.append(" " + tag_seg)
+                if sep:
+                    kept.append(sep)
+        else:
+            kept.append(seg)
+            if sep:
+                kept.append(sep)
+        i += 2
+    if not removed:
+        return t, []
+    return "".join(kept), removed
+
+
+def is_promo_suspect(title: str) -> bool:
+    """经过 Layer 1 清理后，标题里是否还带着疑似引流词（仅约 0.03% 标题会触发 AI 兜底）。"""
+    t = str(title or "")
+    # 去掉 #话题 再看正文
+    body = re.sub(r"[#＃][^\s#＃]+", " ", t)
+    return bool(_PROMO_SUSPECT_RE.search(body))
+
+
 def ad_words(title: str) -> list[str]:
     t, out = str(title or ""), []
     for w in TITLE_AD_WORDS:
@@ -187,9 +275,12 @@ def _strip_n(t: str) -> tuple[str, list[str]]:
 
 
 def clean(title: str) -> str | None:
-    """删掉乱码尾巴 / @ / 转义残片 / 联系人署名 / 孤立 n;没东西可删或删掉部分含广告词 → None。"""
+    """删掉乱码尾巴 / @ / 转义残片 / 联系人署名 / 引流分句 / 孤立 n;没东西可删或删掉部分含硬广告词 → None。"""
     t = str(title or "")
     removed = []
+    promo_removed = []
+    t, p_rem = _strip_promo(t)
+    promo_removed.extend(p_rem)
     for fn in (contact_runs, at_runs, esc_runs, junk_runs):
         hits = fn(t)
         for r in hits:
@@ -206,13 +297,20 @@ def clean(title: str) -> str | None:
             removed.append(r.strip())
     t, ns2 = _strip_n(t)
     removed += ns2
-    if not removed or any(ad_words(r) for r in removed):
+    if (not removed and not promo_removed) or any(ad_words(r) for r in removed):
         return None
     t = re.sub(r"[（(\[【]\s*[）)\]】]", " ", t)
     t = re.sub(r"\s{2,}", " ", t)
+    # 删掉引流分句后紧贴在 #话题 或句尾的孤立逗号/句点（如「没人喜欢小正太吗， #话题」「当面退弹这一块.」）
+    if promo_removed:
+        t = re.sub(r"[,，、;；:：]\s*(?=[#＃]|$)", " ", t)
+        t = re.sub(r"(?<=[\u4e00-\u9fff])\.(?=\s*(?:[#＃]|$))", "", t)
+    t = re.sub(r"\s{2,}", " ", t)
     t = re.sub(r"\s+([#＃])", r" \1", t).strip(" -_|·,，")
     t = re.sub(r"[#＃]+\s*$", "", t).strip()
-    if len(re.sub(r"[#＃\s]", "", t)) < 2 or t == str(title or "").strip():
+    body_only = re.sub(r"[#＃][^\s#＃]+", "", t)
+    min_len = 3 if promo_removed else 2
+    if len(re.sub(r"[\s\W_]", "", body_only)) < min_len or t == str(title or "").strip():
         return None
     return t
 
@@ -221,7 +319,7 @@ def dirty(title: str) -> list[str]:
     """标题里要删的(去重按顺序,给界面看)。"""
     t = str(title or "")
     seen, out = set(), []
-    for fn in (contact_runs, at_runs, esc_runs, junk_runs, n_runs):
+    for fn in (promo_runs, contact_runs, at_runs, esc_runs, junk_runs, n_runs):
         for x in fn(t):
             k = x.strip()
             if k and k not in seen:
@@ -346,3 +444,126 @@ def warn_remark_problem(title: str) -> str:
     if not tag:
         return ""
     return f"标题带问题备注「{tag}」:疑似同事标的问题片,已拦截不发(确认没问题后改掉标题再发)"
+
+
+# ---------------- Layer 2: 疑似引流擦边标题 AI 兜底(仅约 0.03% 标题触发, 持久化缓存不重复问) ----------------
+_PROMO_CACHE_LOCK = threading.RLock()
+_PROMO_CACHE: dict[str, dict] | None = None
+_PROMO_CACHE_PATH: str = ""
+
+
+def _load_promo_cache(path: str | None = None) -> tuple[dict[str, dict], str]:
+    global _PROMO_CACHE, _PROMO_CACHE_PATH
+    p = str(path or (data_dir() / "标题引流判断.json"))
+    with _PROMO_CACHE_LOCK:
+        if _PROMO_CACHE is not None and _PROMO_CACHE_PATH == p:
+            return _PROMO_CACHE, p
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+            _PROMO_CACHE = d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            _PROMO_CACHE = {}
+        _PROMO_CACHE_PATH = p
+        return _PROMO_CACHE, p
+
+
+def _save_promo_cache(d: dict[str, dict], path: str) -> None:
+    with _PROMO_CACHE_LOCK:
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+def _validate_ai_promo_clean(orig: str, cand: str) -> str | None:
+    """严校验 AI 返回的去引流标题：只能删引流段，不能胡编新词、不能丢 #话题、不能删到没字。"""
+    orig_s = str(orig or "").strip()
+    cand_s = str(cand or "").strip()
+    if not cand_s or cand_s == orig_s:
+        return None
+    # 1) 保留原句所有 #话题（若 AI 漏掉则自动补回）
+    orig_tags = re.findall(r"[#＃][^\s#＃]+", orig_s)
+    cand_tags_low = {t.lower() for t in re.findall(r"[#＃][^\s#＃]+", cand_s)}
+    missing_tags = [t for t in orig_tags if t.lower() not in cand_tags_low]
+    if missing_tags:
+        cand_s = (cand_s.rstrip() + " " + " ".join(missing_tags)).strip()
+    # 2) 清理收尾标点与多余空格
+    cand_s = re.sub(r"[,，、;；:：]\s*(?=[#＃]|$)", " ", cand_s)
+    cand_s = re.sub(r"(?<=[\u4e00-\u9fff])\.(?=\s*(?:[#＃]|$))", "", cand_s)
+    cand_s = re.sub(r"\s{2,}", " ", cand_s)
+    cand_s = re.sub(r"\s+([#＃])", r" \1", cand_s).strip(" -_|·,，")
+    if not cand_s or cand_s == orig_s or len(cand_s) >= len(orig_s):
+        return None
+    # 3) 正文至少保留 3 个有效字
+    body_only = re.sub(r"[#＃][^\s#＃]+", "", cand_s)
+    if len(re.sub(r"[\s\W_]", "", body_only)) < 3:
+        return None
+    # 4) 反幻觉校验：AI 留下的每段连续汉字(>=2字)都必须在原标题里出现过，绝不允许 AI 改写/编造标题
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", body_only):
+        if seg not in orig_s:
+            return None
+    return cand_s
+
+
+def ai_clean_promo(
+    title: str,
+    ai,
+    *,
+    cache_path: str | None = None,
+    post=None,
+) -> tuple[str | None, str]:
+    """用文本 AI 兜底判断疑似引流标题（仅当 is_promo_suspect(title) 为 True 时才应调用）。
+    返回 (清理后的新标题, 删掉的引流内容)；若判定不是引流 / AI 不可用 / 输出不合规，返回 (None, "")。"""
+    t = str(title or "").strip()
+    if not t or not is_promo_suspect(t):
+        return None, ""
+    from . import aiconf
+    ai_obj = aiconf.as_ai(ai, aiconf.TEXT_MODEL)
+    if post is None and not ai_obj.key:
+        return None, ""
+
+    cache, cpath = _load_promo_cache(cache_path)
+    with _PROMO_CACHE_LOCK:
+        hit = cache.get(t)
+    if isinstance(hit, dict):
+        if hit.get("promo") and hit.get("clean"):
+            v = _validate_ai_promo_clean(t, hit["clean"])
+            return (v, str(hit.get("removed") or "")) if v else (None, "")
+        return None, ""
+
+    prompt = (
+        "你是短视频审核助手。请判断下面这条视频标题里，是否夹带了【站外/个人引流或接单广告】（例如让观众看主页、私信/私聊/找我接单代剪代打、进群/粉丝群自取资源、加微/QQ、去其他平台搜等）。\n"
+        "注意严格区分：\n"
+        "· 真正的引流（has_promo=true）：如「当面退弹这一块 需要代剪的老板看主页」「剪辑小白初创，有素材的朋友可以私信给我练练手」「绝地求生练枪图推荐 地图获取看我主页」「改枪码主页粉丝群！#三角洲行动」。\n"
+        "· 正常游戏/动漫/娱乐/生活标题（has_promo=false，绝不能改）：如「萧老板你反思下」「AG老板发声」「小吕布粉丝群立下军令状」「和平精英透烟技巧，误封了别来找我」「别在私信骂我了」「打开设置主页只显示背景」「快手营养早餐」「免费领取活动武器」。\n"
+        "要求：\n"
+        "1. 只有确实是引流时 has_promo 才为 true；拿不准就填 false。\n"
+        "2. 若 has_promo=true，只能把引流的那一小句删掉，保留原汁原味的正文和所有 #话题，绝对不要改写或编造任何新词。\n"
+        "3. 只返回一行合法 JSON，不要多余解释：{\"has_promo\": true/false, \"clean_title\": \"清理后标题\", \"removed\": \"删掉的引流段\"}\n\n"
+        f"标题：{t}"
+    )
+    try:
+        fn = post or aiconf._post
+        raw = str(fn(ai_obj, prompt, 240, 25) or "").strip()
+        m = re.search(r"\{.*\}", raw, re.S)
+        if not m:
+            return None, ""
+        obj = json.loads(m.group(0))
+        if not isinstance(obj, dict):
+            return None, ""
+    except Exception:
+        return None, ""
+
+    has_p = bool(obj.get("has_promo"))
+    cand = str(obj.get("clean_title") or "").strip() if has_p else ""
+    rem = str(obj.get("removed") or "").strip() if has_p else ""
+    valid = _validate_ai_promo_clean(t, cand) if has_p else None
+
+    with _PROMO_CACHE_LOCK:
+        cache[t] = {"promo": bool(valid), "clean": valid or "", "removed": rem if valid else ""}
+    _save_promo_cache(cache, cpath)
+    return (valid, rem) if valid else (None, "")

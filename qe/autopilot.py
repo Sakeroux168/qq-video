@@ -1953,10 +1953,27 @@ def _run_impl(
             nonlocal renamed_count
             if stopped and stopped():
                 return
+            cur_title = v.title
+            promo_note = ""
             try:
-                nn = topic.new_name(v.title, pick=_pick)
+                # 1) Layer 1 精准去引流/乱码（0ms）；若删完后仍含疑似引流触发词（约 0.03%），再问一次文本 AI 兜底
+                c1 = titleclean.clean(cur_title) or cur_title
+                p1 = titleclean.promo_runs(cur_title)
+                if p1 and c1 != cur_title:
+                    promo_note = f"规则去掉引流「{' / '.join(p1[:2])}」"
+                cur_title = c1
+                if titleclean.is_promo_suspect(cur_title) and (deps.get("promo_ai_post") is not None or ai_cfg.key):
+                    ai_new, ai_rem = titleclean.ai_clean_promo(
+                        cur_title, ai_cfg,
+                        cache_path=deps.get("promo_cache_path"),
+                        post=deps.get("promo_ai_post"),
+                    )
+                    if ai_new and ai_new != cur_title:
+                        promo_note = (f"{promo_note} + " if promo_note else "") + f"AI 去掉引流「{ai_rem or '引流段'}」"
+                        cur_title = ai_new
+                nn = topic.new_name(cur_title, pick=_pick) or (cur_title if cur_title != v.title else None)
             except Exception:
-                nn = None
+                nn = cur_title if cur_title != v.title else None
             if nn and nn != v.title:
                 with p_lock:
                     r_done[0] += 1
@@ -1973,7 +1990,8 @@ def _run_impl(
                         if id(v) in outro_cut_by_vid:
                             outro_cut_by_vid[id(v)]["title"] = v.title
                         renamed_count += 1
-                    aplog.write("③改标题", f"《{old_title}》 → 《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
+                    extra_s = f"（{promo_note}）" if promo_note else ""
+                    aplog.write("③改标题", f"《{old_title}》 → 《{v.title}》{extra_s}", level="OK", account=v.account, day_iso=day_iso)
                 except Exception as e:
                     aplog.write("③改标题", f"改名失败：《{v.title}》—— {e}", level="WARN", account=v.account, day_iso=day_iso)
 

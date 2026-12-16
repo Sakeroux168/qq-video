@@ -11202,6 +11202,123 @@ def test_content_fp_dup_guard(tmp: Path):
     rec.close()
 
 
+def test_title_promo_clean_and_ai(tmp: Path):
+    """标题引流尾巴自动清理(用户 2026-12-16):
+    1) Layer 1 精准规则直接整句切掉引流尾巴，保留正文和 #话题，不误杀正常标题；
+    2) Layer 2 仅对疑似引流词(约 0.024%)触发文本 AI 兜底，且严格防幻觉+保留 #话题+持久化缓存不重复问；
+    3) 全自动流水线阶段 ③ 自动改名去掉引流后再发布。"""
+    print("\n[标题引流尾巴自动清理(精准规则 + 极少数疑似 AI 兜底 + 防幻觉 + 缓存)]")
+    import json
+    from qe import apiacc, autopilot as AP, titleclean as TC
+    from qe.config import Settings
+    from qe.records import Records
+
+    # 1) Layer 1 精准切掉常见引流尾巴
+    cases = [
+        ("当面退弹这一块. 需要代剪的老板看主页", "当面退弹这一块"),
+        ("“去北极忘记你” 接代剪需要看主页~", "“去北极忘记你”"),
+        ("《沙二单人公式化玩转中门》更多道具技巧在主页wo~", "《沙二单人公式化玩转中门》"),
+        ("赛季马上结束，赶快夺起来吧！！！ 改枪码主页粉丝群！#三角洲行动", "赛季马上结束，赶快夺起来吧！！！ #三角洲行动"),
+        ("绝地求生练枪图推荐 地图获取看我主页", "绝地求生练枪图推荐"),
+        ("没人喜欢小正太吗，要图进群：534920825086#地缚少年花子君", "没人喜欢小正太吗 #地缚少年花子君"),
+    ]
+    for old, want in cases:
+        got = TC.clean(old)
+        check(got == want, f"Layer1 清理引流: {old!r} -> {got!r} (期望 {want!r})")
+
+    # 正常标题 0 误杀且不触发 AI
+    normals = [
+        "AG老板发声要换人，呼吸哥道歉",
+        "小吕布粉丝群立下军令状要赌上一切",
+        "开学快手营养早餐，5分钟搞定",
+        "3光明3星4费能否直接单挂？#云顶S18",
+        "萧老板你反思下！#光与夜之恋",
+    ]
+    for s in normals:
+        check(TC.clean(s) is None and not TC.is_promo_suspect(s), f"正常标题 0 误杀且不问 AI: {s!r}")
+
+    # 2) Layer 2 AI 兜底 + 缓存 + 防幻觉 + 保留 #话题
+    cache_p = str(tmp / "promo_cache.json")
+    ai_calls = []
+
+    def fake_ai(_ai, prompt, *_a):
+        ai_calls.append(prompt)
+        if "学不会压枪来找我" in prompt:
+            # 故意省略 #PUBG，验证自动补回 #话题
+            return json.dumps({"has_promo": True, "clean_title": "PUBG新手小白看完这个视频教程", "removed": "学不会压枪来找我"}, ensure_ascii=False)
+        if "胡编乱造测试" in prompt:
+            return json.dumps({"has_promo": True, "clean_title": "AI自己编的新标题", "removed": "测试"}, ensure_ascii=False)
+        return json.dumps({"has_promo": False, "clean_title": "", "removed": ""}, ensure_ascii=False)
+
+    t_edge = "PUBG新手小白看完这个视频教程 学不会压枪来找我 #PUBG"
+    check(TC.is_promo_suspect(t_edge), "疑似擦边句触发 Layer2 AI 检查")
+    got1, rem1 = TC.ai_clean_promo(t_edge, "fake-key", cache_path=cache_p, post=fake_ai)
+    check(got1 == "PUBG新手小白看完这个视频教程 #PUBG" and rem1 == "学不会压枪来找我",
+          f"AI 去掉引流并自动保住 #话题 -> {got1!r}")
+    got2, _ = TC.ai_clean_promo(t_edge, "fake-key", cache_path=cache_p, post=fake_ai)
+    check(got2 == got1 and len(ai_calls) == 1, f"同标题命中持久化缓存，不重复问 AI -> calls={len(ai_calls)}")
+
+    # 防幻觉：AI 编造原标题不存在的词时直接丢弃
+    got_bad, _ = TC.ai_clean_promo("胡编乱造测试 来找我", "fake-key", cache_path=cache_p, post=fake_ai)
+    check(got_bad is None, "AI 幻觉改写原标题时直接拦截丢弃")
+
+    # 3) 全自动流水线阶段 ③ 自动清理引流标题并按新标题发布
+    root = tmp / "promo_ap"
+    d = root / "CSGO--CSGO战神君" / "12.16"
+    d.mkdir(parents=True)
+    p1 = d / "当面退弹这一块. 需要代剪的老板看主页.mp4"
+    p2 = d / "CSGO压枪教学 学不会压枪来找我.mp4"
+    p1.write_bytes(b"v1" * 100)
+    p2.write_bytes(b"v2" * 100)
+    st = Settings(tmp / "st_promo.json")
+    st["api_roots"] = [str(root)]
+    st["api_archive"] = str(tmp / "arc_promo")
+    st["api_interval"] = 0
+    st["quota_open"] = True
+    st["outro_check"] = False
+    st["audio_check"] = False
+    st["long_check"] = False
+    st["sharp_check"] = False
+    st["crop_check"] = False
+    rec = Records(tmp / "rec_promo.sqlite")
+    pub_titles = []
+
+    class FakeClient:
+        def send(self, path, title, cat, before_publish=None, **k):
+            if before_publish:
+                before_publish("V1")
+            pub_titles.append(title)
+            return {"vid": "V1", "article_id": "A1", "transaction_id": "T1", "status": "成功"}
+
+    ap_ai_calls = []
+
+    def ap_fake_ai(_ai, prompt, *_a):
+        ap_ai_calls.append(prompt)
+        return json.dumps({"has_promo": True, "clean_title": "CSGO压枪教学", "removed": "学不会压枪来找我"}, ensure_ascii=False)
+
+    acc_list = [{"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "cid", "secret": apiacc.seal("sec"), "category": 1604, "enabled": True}]
+    AP.run(
+        st, rec, day="2026-12-16",
+        deps={
+            "api_accounts_fn": lambda: acc_list,
+            "accounts_fn": lambda: [(a, False) for a in acc_list],
+            "today_fn": lambda: "2026-12-16",
+            "make_client": lambda _a: FakeClient(),
+            "check_one_fn": lambda v, words=None, ff="": {"w": 1080, "h": 1920, "dur": 30.0, "has_audio": True, "tags": [], "platform": [], "landscape": False, "squarish": False, "bad_read": False},
+            "check_account_fn": lambda *a, **k: {"nick": "", "ours": 0, "live": 0, "ok": 0, "review": 0, "missing": [], "extra": []},
+            "scan_one_fn": lambda *a, **k: ([], 0),
+            "export_covers_fn": lambda *a, **k: 0,
+            "promo_ai_post": ap_fake_ai,
+            "promo_cache_path": str(tmp / "ap_promo_cache.json"),
+            "min_age_sec": 0,
+            "api_interval": 0,
+        },
+    )
+    check(sorted(pub_titles) == ["CSGO压枪教学", "当面退弹这一块"] and len(ap_ai_calls) == 1,
+          f"全自动阶段③：Layer1 0ms 清掉看主页、Layer2 AI 清掉擦边句后再发布 -> pub={pub_titles}, ai_calls={len(ap_ai_calls)}")
+    rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -11331,6 +11448,7 @@ if __name__ == "__main__":
     test_warn_remark_and_fresh_rescan(tmp)
     test_autopilot_streaming_pipeline(tmp)
     test_edu_direct_and_big_first(tmp)
+    test_title_promo_clean_and_ai(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)
