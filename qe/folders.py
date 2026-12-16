@@ -619,9 +619,35 @@ def emp_dir(acc_dir: str, emp: str) -> str:
     return acc_dir
 
 
+_PURE_DAY_RE = re.compile(r"^\s*0*(\d{1,2})\s*(?:号|日)?(?:\s*([（(][^（）()]*[）)]))?\s*$")
+
+
+def _resolve_archive_month_day(date: str) -> tuple[str, str]:
+    """解析归档月份与目标文件夹名：
+    - 已带月份（如 '12.16' / '12.16(50)'）→ 保持原样；
+    - 纯日期（如 '16' / '16号' / '16(50)'）→ 按当前北京时间自动补月份（如 '12', '12.16'；月初挪月底自动算上个月）；
+    - 认不出日期 → ('', date)。"""
+    m = month_of(date)
+    if m:
+        return m, date
+    dm = _PURE_DAY_RE.match(date or "")
+    if dm:
+        day_i = int(dm.group(1))
+        if 1 <= day_i <= 31:
+            from .config import bj_now
+            now = bj_now()
+            mon = now.month
+            if now.day <= 5 and day_i >= 25:
+                mon = 12 if mon == 1 else mon - 1
+            tail = (dm.group(2) or "").strip()
+            return str(mon), f"{mon}.{day_i}{tail}"
+    return "", date
+
+
 def archive_target(st, date: str) -> str:
-    root = str(st.get("archive_root") or "").replace("{month}", month_of(date) or "?")
-    return os.path.join(root, date)
+    mon, folder = _resolve_archive_month_day(date)
+    root = str(st.get("archive_root") or "").replace("{month}", mon or "?")
+    return os.path.join(root, folder)
 
 
 def move_flat(st, date: str, sent: list, on_file=None) -> tuple[int, list[str]]:
@@ -662,8 +688,9 @@ def move_date(st, date: str, merge: bool = False, on_file=None) -> str:
     一个文件一个文件挪(qe/fsops.move_tree):被占着的留在原处、报出来,不会两边各一份;关掉占用的再点一次接着挪。"""
     from .fsops import MoveError, move_tree
     src = os.path.join(st["material_root"], date)
-    if not month_of(date):
-        raise MoveError(f"「{date}」这个文件夹名认不出月份(要像 10.15 这样),没挪")
+    mon, _folder = _resolve_archive_month_day(date)
+    if not mon:
+        raise MoveError(f"「{date}」这个文件夹名认不出日期(要像 12.16 或 16 这样),没挪")
     if not str(st.get("archive_root") or "").strip():
         raise MoveError("设置里「发完挪到」是空的,先填好再挪")
     dst = archive_target(st, date)

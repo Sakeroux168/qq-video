@@ -87,6 +87,16 @@ def test_folders(tmp: Path):
         check(True, "那边已经有同名日期:先问人(抛 FileExistsError)")
     F.move_date(st, "10.15", merge=True)
     check((Path(dst) / "研习空间/31条/a.第一条 (2).mp4").is_file() and not (root / "10.15").exists(), "合并:同名不覆盖,改名 (2)")
+    # 2026-12-16: 纯日期文件夹(如「16」)自动按当前北京时间补月份归档，不用手动改名
+    from qe.config import bj_now
+    cur_m = bj_now().month
+    (root / "16/小天地").mkdir(parents=True)
+    (root / "16/小天地/纯日期归档.mp4").write_bytes(b"z")
+    dst16 = F.archive_target(st, "16")
+    check(dst16.endswith(os.path.join(f"{cur_m}月发布视频", "企鹅号", "教育", f"{cur_m}.16")),
+          f"纯日期「16」自动补月份 -> {dst16}")
+    F.move_date(st, "16")
+    check((Path(dst16) / "小天地/纯日期归档.mp4").is_file() and not (root / "16").exists(), "纯日期「16」整天直接挪进当月归档")
 
 
 def test_cover_dir(tmp: Path):
