@@ -11089,6 +11089,8 @@ def test_edu_direct_and_big_first(tmp: Path):
     bw_man = GW.BatchWorker("家长小天地", [], str(tmp), parent=p_on, auto_publish=False)
     check(bw_on.direct is True and bw_off.direct is False and bw_man.direct is False,
           f"默认开极速直发、关闭开关退回网页点按钮、不勾自动发布仍只摆不发 -> on={bw_on.direct}, off={bw_off.direct}, man={bw_man.direct}")
+    check(not hasattr(ED, "omapi") and not hasattr(ED, "apiacc"),
+          "edu_direct 绝不引入/混用 OpenAPI 上传通道，全程只走纯正网页 Vup 通道防死卡审核中")
 
 
 def test_content_fp_dup_guard(tmp: Path):

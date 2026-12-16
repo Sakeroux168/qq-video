@@ -425,7 +425,7 @@ class BatchWorker(QThread):
                     self.one.emit(v, False, str(aid_or_err))
             raw = edu_direct.run_batch(
                 self.account, self.videos, mode=mode, sched_at=self.sched_at,
-                max_workers=4, on_one=_on_one, log=self.log.emit, stopped=lambda: self._stop,
+                max_workers=2, on_one=_on_one, log=self.log.emit, stopped=lambda: self._stop,
             )
             res = [(v, ok, ("" if ok else str(err))) for v, ok, err, _vid in raw]
             ok_n = sum(1 for _v, ok, _e in res if ok)

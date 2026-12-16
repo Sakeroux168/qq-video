@@ -1,6 +1,7 @@
-"""教育号极速直发引擎（用户 2026-12-15）：
-在创作罐头已登录的真实企鹅号页面里，直接调企鹅号网页版自己的图片上传与视频发布接口：
-  1. 视频多路并发直传拿 vid（8MB 分片，走教育号已存的只查/上传钥匙，不卡网页）；
+"""教育号极速直发引擎（用户 2026-12-15，2026-12-16 改为纯网页 Vup 通道）：
+在创作罐头已登录的真实企鹅号页面里，直接调企鹅号网页版自己的 Vup 视频上传、图片上传与视频发布接口：
+  1. 视频只走网页版原装 Vup 多线程分片直传（omPrepareUpload -> uploadpart -> finishupload -> omFinishUpload），
+     绝不混用 OpenAPI 上传的 vid（2026-12-16 实测：OpenAPI vid 交网页 batchPublish 永远收不到转码回调，会死卡「审核中 / 0:00:00」）；
   2. 本地 0.1 秒严格按 cover.crop_rect（含去黑边 + 人脸居中 + 2.35:1 躲标题区 + 用户「封面预览」手调位置）
      一次裁好 4 张封面（9:16 主图、3:4、2.35:1、1:1）并并发上传；
   3. 4 张封面全部成功才调网页版接口（存草稿 batchSave / 立即发布 batchPublish / 定时发布 batchPublish+scheduleTime）；
@@ -23,7 +24,7 @@ from typing import Any, Callable
 import cv2
 import requests
 
-from . import apiacc, cdp, cover as C, omapi, titleclean, vertical
+from . import cdp, cover as C, titleclean, vertical
 from .config import BJ, bj_now
 
 _VUP_HOSTS = ("https://videotranspond.3g.qq.com", "https://videotranspondplus.3g.qq.com")
@@ -355,11 +356,14 @@ def _vup_upload_video(
     chunk_sem: threading.Semaphore,
     stopped: Callable[[], bool],
     tripped: threading.Event,
+    sess: requests.Session | None = None,
+    host_loads: dict[str, int] | None = None,
+    host_lock: threading.Lock | None = None,
 ) -> str:
-    """走企鹅号网页版自己的腾讯云 Vup 高速多线程分片通道上传视频，直接拿到 vid：
+    """走企鹅号网页版原装腾讯云 Vup 多线程分片通道上传视频，直接拿到网页版原生 vid：
     1) /marticlepublish/upload/omPrepareUpload（免 OpenAPI 钥匙，只要罐头登着就行）
-    2) 多分片并发直传 videotranspond.3g.qq.com / videotranspondplus.3g.qq.com（边读边算 sha1）
-    3) /v2/upload/finishupload + /marticlepublish/upload/omFinishUpload（秒拿 vid，不用轮询 wait_vid）"""
+    2) 多分片并发直传 videotranspond.3g.qq.com / videotranspondplus.3g.qq.com（按负载动态选节点，边读边算 sha1）
+    3) /v2/upload/finishupload + /marticlepublish/upload/omFinishUpload（秒拿 vid，且会正常触发腾讯云转码与审核回调）"""
     fsize = os.path.getsize(video_path)
     fname = os.path.basename(video_path)
     seq = uuid.uuid4().hex
@@ -402,10 +406,27 @@ def _vup_upload_video(
         "bizId": d.get("bizid") or d.get("bizId") or "",
     }
 
-    sess = requests.Session()
-    sess.trust_env = False
-    adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=12)
-    sess.mount("https://", adapter)
+    own_sess = sess is None
+    if own_sess:
+        sess = requests.Session()
+        sess.trust_env = False
+        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        sess.mount("https://", adapter)
+    if host_loads is None:
+        host_loads = {h: 0 for h in _VUP_HOSTS}
+    if host_lock is None:
+        host_lock = threading.Lock()
+
+    def _pick_host(exclude: str = "") -> str:
+        with host_lock:
+            cands = [h for h in _VUP_HOSTS if h != exclude] or list(_VUP_HOSTS)
+            best = min(cands, key=lambda h: host_loads.get(h, 0))
+            host_loads[best] = host_loads.get(best, 0) + 1
+            return best
+
+    def _free_host(h: str) -> None:
+        with host_lock:
+            host_loads[h] = max(0, host_loads.get(h, 1) - 1)
 
     def _post_chunk(pnum: int, data: bytes) -> dict:
         if stopped() or tripped.is_set():
@@ -423,10 +444,12 @@ def _vup_upload_video(
                 hdrs["Svr-Token"] = auth["svrToken"]
             qs = {"filename": auth["fileId"], "ukey": auth["ukey"], "partnum": pnum}
             last_err = None
+            prev_host = ""
             for attempt in range(3):
                 if stopped() or tripped.is_set():
                     raise DirectStop()
-                host = _VUP_HOSTS[(pnum - 1 + attempt) % len(_VUP_HOSTS)]
+                host = _pick_host(exclude=prev_host if attempt > 0 else "")
+                prev_host = host
                 try:
                     r = sess.post(host + "/v2/upload/uploadpart", params=qs, headers=hdrs, data=data, timeout=120)
                     j = r.json()
@@ -437,12 +460,15 @@ def _vup_upload_video(
                     raise
                 except Exception as e:
                     last_err = DirectError(f"分片 {pnum} 网络异常:{e}")
+                finally:
+                    _free_host(host)
                 time.sleep(0.5 * (attempt + 1))
             raise last_err or DirectError(f"分片 {pnum} 上传失败")
 
     h_sha1 = hashlib.sha1()
     parts_meta: list[dict] = []
-    per_file_workers = 4 if fsize >= 20 * 1024 * 1024 else 2
+    # 对齐企鹅号官方 VUP 参数（FileParallelLimit=2, ChunkParallelLimit=12）：单文件最多 6 路并发分片
+    per_file_workers = 6 if fsize >= 10 * 1024 * 1024 else 3
     try:
         with ThreadPoolExecutor(per_file_workers) as cex:
             with open(video_path, "rb") as f:
@@ -477,11 +503,16 @@ def _vup_upload_video(
             "bizId": auth["bizId"], "fileName": auth["fileId"],
             "uKey": auth["ukey"], "finishParts": parts_meta, "skipAudit": 1,
         }
-        r_fin = sess.post(_VUP_HOSTS[0] + "/v2/upload/finishupload", headers=hdrs_fin, json=body_fin, timeout=30).json()
+        fin_host = _pick_host()
+        try:
+            r_fin = sess.post(fin_host + "/v2/upload/finishupload", headers=hdrs_fin, json=body_fin, timeout=30).json()
+        finally:
+            _free_host(fin_host)
         if r_fin.get("code") != 0:
             raise DirectError(f"Vup 合并分片失败(code={r_fin.get('code')}):{r_fin.get('msg')}")
     finally:
-        sess.close()
+        if own_sess:
+            sess.close()
 
     with cdp_lock:
         if stopped() or tripped.is_set():
@@ -510,14 +541,15 @@ def run_batch(
     *,
     mode: str = "draft",
     sched_at: str = "",
-    max_workers: int = 4,
+    max_workers: int = 2,
     on_one: Callable[[Any, bool, str, str], None] | None = None,
     log: Callable[[str], None] = lambda m: None,
     stopped: Callable[[], bool] = lambda: False,
     deps: dict | None = None,
 ) -> list[tuple[Any, bool, str, str]]:
-    """极速直发/存草稿一批教育号视频（高考模式 + Vup 高速多线程分片 + 大文件优先排前）：
-    不需 OpenAPI 钥匙，多条并发传视频，传完 1 条立刻裁 4 图 + 提交 1 条。
+    """极速直发/存草稿一批教育号视频（高考模式 + 纯正网页 Vup 多线程分片 + 大文件优先排前）：
+    全程只走企鹅号网页版原装 Vup 通道（对齐官方 FileParallelLimit=2 / ChunkParallelLimit=12），
+    绝不混用 OpenAPI 上传的 vid，传完 1 条立刻裁 4 图 + 提交 1 条。
     返回 [(v, ok, article_id_or_error, vid), ...]。
     熔断机制：遇掉登录 / 接口改版(fatal=True) / 连续 2 条提交失败 → 立刻停掉该批剩余视频。"""
     deps = deps or {}
@@ -533,22 +565,12 @@ def run_batch(
     probe_fn = deps.get("probe_fn", vertical.probe)
     crop_fn = deps.get("crop_fn", crop_four_covers)
     upload_video_fn = deps.get("upload_video_fn")
-    make_client = deps.get("make_client")
-
-    # 默认优先用 OpenAPI 8MB 大分片传视频（2026-12-15 20条/1.33GB 实测 5.11 MB/s，比 Vup 2MB 小分片 2.30 MB/s 快 2.2 倍）；
-    # 若该教育号还没取过钥匙，自动无缝兜底走 Vup 网页通道，不报错也不耽误发。
-    if make_client is None and upload_video_fn is None:
-        q = apiacc.qfind(account)
-        if q and q.get("client_id") and q.get("secret"):
-            cl_shared = omapi.Client(q["client_id"], apiacc.unseal(q["secret"]))
-            make_client = lambda: cl_shared
 
     target = find_target_fn(account)
     page = open_page_fn(target)
 
     mode_cn = {"draft": "存草稿", "publish": "立即发布", "schedule": f"定时发布({sched_at})"}[mode]
-    ch_cn = "8MB 分片直传" if (make_client is not None and upload_video_fn is None) else "Vup 网页通道"
-    log(f"「{account}」极速模式开始{mode_cn}（共 {len(videos)} 条，大文件优先 + {ch_cn}）…")
+    log(f"「{account}」极速模式开始{mode_cn}（共 {len(videos)} 条，大文件优先 + 网页 Vup 原装通道）…")
 
     # 按文件大小从大到小排队，防止最后一条大视频独自拖尾干等；结果按原顺序返回
     def _sz(v):
@@ -558,10 +580,14 @@ def run_batch(
             return 0
     order = sorted(range(len(videos)), key=lambda i: _sz(videos[i]), reverse=True)
 
-    upsem = threading.Semaphore(max(1, min(6, int(max_workers or 4))))
-    chunk_sem = threading.Semaphore(8)               # Vup 兜底通道用
+    chunk_sem = threading.Semaphore(12)              # 对齐企鹅号官方 ChunkParallelLimit=12
     cdp_lock = threading.Lock()
     state_lock = threading.Lock()
+    host_lock = threading.Lock()
+    host_loads = {h: 0 for h in _VUP_HOSTS}
+    shared_sess = requests.Session()
+    shared_sess.trust_env = False
+    shared_sess.mount("https://", requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16))
     tripped = threading.Event()
     trip_reason = [""]
     consec_fail = [0]
@@ -588,18 +614,14 @@ def run_batch(
             if stopped() or tripped.is_set():
                 raise DirectStop()
 
-            # 2) 上传视频拿 vid（优先 OpenAPI 8MB 大分片直传；无钥匙自动兜底 Vup）
+            # 2) 上传视频拿 vid（一律走网页版原装 Vup 通道，确保企鹅号转码与审核回调正常）
             if upload_video_fn is not None:
                 vid = upload_video_fn(v.path)
-            elif make_client is not None:
-                cl = make_client()
-                with upsem:
-                    if stopped() or tripped.is_set():
-                        raise DirectStop()
-                    tid = cl.upload(v.path, stop=stopped)
-                vid = cl.wait_vid(tid, stop=stopped)
             else:
-                vid = _vup_upload_video(page, cdp_lock, v.path, chunk_sem, stopped, tripped)
+                vid = _vup_upload_video(
+                    page, cdp_lock, v.path, chunk_sem, stopped, tripped,
+                    sess=shared_sess, host_loads=host_loads, host_lock=host_lock,
+                )
 
             if stopped() or tripped.is_set():
                 raise DirectStop()
@@ -625,7 +647,7 @@ def run_batch(
             results[idx] = (v, True, aid, vid)
             if on_one:
                 on_one(v, True, aid, vid)
-        except (DirectStop, omapi.Stopped):
+        except DirectStop:
             why = f"前条异常已熔断停批:{trip_reason[0]}" if tripped.is_set() else "已停止"
             results[idx] = (v, False, why, vid)
             if on_one:
@@ -647,12 +669,16 @@ def run_batch(
                 on_one(v, False, why, vid)
 
     try:
-        workers = max(1, min(int(max_workers or 4), len(videos)))
+        workers = max(1, min(int(max_workers or 2), 3, len(videos)))
         with ThreadPoolExecutor(workers) as ex:
             futs = [ex.submit(_do_one, i, videos[i]) for i in order]
             for f in futs:
                 f.result()
     finally:
+        try:
+            shared_sess.close()
+        except Exception:
+            pass
         try:
             page.close()
         except Exception:
