@@ -5742,6 +5742,21 @@ def test_find_redo(tmp: Path):
     finally:
         omapi.Client = real
         T.ask = real_ask
+
+    # 2026-12-16: 教育号素材文件夹只写了纯日期「15」(无月份), 归档时进了「12月发布视频\企鹅号\教育\12.15\研习社」→ 靠 published_at 推月份照样精准找到
+    arc1215 = base / "内容查看" / "12月发布视频" / "企鹅号" / "教育" / "12.15" / "研习社"
+    arc1215.mkdir(parents=True)
+    f15 = arc1215 / "纯日期归档重发测试.mp4"
+    f15.write_bytes(b"v15")
+    row15 = {
+        "id": 99999, "date": "15", "account": "家长研习空间", "employee": "没分人",
+        "title": "纯日期归档重发测试", "status": "已发",
+        "path": str(root / "15" / "研习社" / "纯日期归档重发测试.mp4"),
+        "published_at": "2026-12-15 17:04:16", "prepared_at": "", "moved_pkey": None,
+    }
+    got15 = redo.locate(st, row15)
+    check(os.path.normcase(got15) == os.path.normcase(str(f15)),
+          f"纯日期目录「15」归档到「12月/12.15」能靠发布时间自动找回 -> {got15}")
     _ = app
 
 

@@ -84,6 +84,70 @@ def _rel_in_day(st, row: dict) -> str:
     return "" if rel in (".", "") or rel.startswith("..") else rel
 
 
+def _edu_archive_dirs(st, row: dict) -> list[str]:
+    """教育号归档目录候选：兼容原始 date（如 '12.15' / '12.15(50)'）以及纯日名（如 '15' 归档后改叫 '12.15' 或落进 '12月发布视频\\...\\15'）。"""
+    import re
+    date = (row.get("date") or "").strip()
+    arc_tpl = str(st.get("archive_root") or "")
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str):
+        if p and "?" not in p:
+            k = os.path.normcase(os.path.normpath(p))
+            if k not in seen:
+                seen.add(k)
+                out.append(p)
+
+    # 1) date 本身带月份（如 12.15 / 12.15（50））
+    if date and F.month_of(date):
+        _add(F.archive_target(st, date))
+        md = F.day_of(date)
+        if md and md != date:
+            _add(F.archive_target(st, md))
+
+    # 2) 从发布时间 / 摆好时间推算月份（解决素材文件夹叫「15」、归档文件夹叫「12.15」导致 {month} 变成 '?' 的问题）
+    months: list[tuple[int, int]] = []
+    for fld in ("published_at", "prepared_at"):
+        m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", str(row.get(fld) or ""))
+        if m:
+            pair = (int(m.group(2)), int(m.group(3)))
+            if pair not in months:
+                months.append(pair)
+    d_only = re.match(r"^0*(\d{1,2})(?:\D|$)", date) if (date and not F.month_of(date)) else None
+    md_targets: list[tuple[int, str]] = []
+    for mm, dd in months:
+        arc_root = arc_tpl.replace("{month}", str(mm))
+        if d_only:
+            day_i = int(d_only.group(1))
+            if 1 <= day_i <= 31:
+                md_cand = f"{mm}.{day_i}"
+                _add(os.path.join(arc_root, md_cand))
+                md_targets.append((mm, md_cand))
+        md_pub = f"{mm}.{dd}"
+        _add(os.path.join(arc_root, md_pub))
+        md_targets.append((mm, md_pub))
+        if date:
+            _add(os.path.join(arc_root, date))
+
+    # 3) 兜底：若归档日文件夹带了后缀（如「12.15（补）」），扫对应月份目录按 day_of 匹配
+    scanned_roots: set[str] = set()
+    for mm, md_cand in md_targets:
+        arc_root = arc_tpl.replace("{month}", str(mm))
+        rk = os.path.normcase(arc_root)
+        if not arc_root or "?" in arc_root or rk in scanned_roots:
+            continue
+        scanned_roots.add(rk)
+        try:
+            with os.scandir(arc_root) as it:
+                for e in it:
+                    if e.is_dir() and F.day_of(e.name) == md_cand:
+                        _add(e.path)
+        except OSError:
+            pass
+    return out
+
+
 def locate(st, row: dict) -> str:
     """这条视频现在在哪;找不到给 ""。"""
     p = row.get("path") or ""
@@ -95,12 +159,12 @@ def locate(st, row: dict) -> str:
             return q
     if not is_api(row):                                    # 教育号:整天挪去了归档,结构不变
         rel = _rel_in_day(st, row)
-        date = row.get("date") or ""
-        if date:
-            q = os.path.join(F.archive_target(st, date), rel, os.path.basename(p)) if rel else \
-                os.path.join(F.archive_target(st, date), os.path.basename(p))
-            if os.path.isfile(q):
-                return q
+        base = os.path.basename(p)
+        if base:
+            for arc_day in _edu_archive_dirs(st, row):
+                q = os.path.join(arc_day, rel, base) if rel else os.path.join(arc_day, base)
+                if os.path.isfile(q):
+                    return q
     return ""
 
 
