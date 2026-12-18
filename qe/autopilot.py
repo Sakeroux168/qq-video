@@ -705,7 +705,7 @@ def _clean_emptied_dirs(st, pub_dirs: dict[str, dict]) -> list[str]:
             continue
         if os.path.normcase(os.path.dirname(os.path.abspath(d))) in roots:
             continue
-        if not (apisrc.date_key(os.path.basename(d)) or key in picked):
+        if not (apisrc.date_key(os.path.basename(d)) or FI.parse_date_and_remark(os.path.basename(d))[0] or key in picked):
             continue
         try:
             names = os.listdir(d)

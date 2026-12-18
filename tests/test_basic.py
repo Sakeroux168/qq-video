@@ -8607,6 +8607,25 @@ def test_old_folders_and_no_leftovers(tmp: Path):
           f"快捷按钮扫出旧空夹并附带一键清理按钮 -> {rq['actions']}")
     r_act = agent.execute_action(next(a for a in rq["actions"] if a["kind"] == "clean_old_folders"))
     check(not f_extra.exists() and "删除空/残留目录 1 个" in r_act["reply"], f"点一键清理按钮删掉 11.20 -> {r_act['reply']}")
+
+    # 2026-12-18: 未写全「比例」的简写(11.25未改 / 11.26未)及今天已发空的日期夹(无未发视频)默认扫描与清理一并清掉
+    f_short = fps_acc / "11.25未改"
+    f_short.mkdir(parents=True)
+    f_typo = fps_acc / "11.26未"
+    f_typo.mkdir(parents=True)
+    (f_typo / "残图.jpg").write_bytes(b"j")
+    f_today_empty = fps_acc / "11.27未改"
+    (f_today_empty / ".meowload").mkdir(parents=True)
+    sc_def = agent.tool_scan_old_folders(root_filter="游戏")
+    def_names = {x["folder_name"] for x in sc_def["folders"]}
+    check({"11.25未改", "11.26未", "11.27未改"} <= def_names and "11.27" not in def_names,
+          f"默认扫描认出「未改」/「11.26未」和今天已发空夹，绝不碰今天还有视频的 11.27 -> {sorted(def_names)}")
+    cl2 = agent.tool_clean_old_folders(root_filter="游戏")
+    check(not f_short.exists() and not f_typo.exists() and not f_today_empty.exists()
+          and f_today.is_dir() and (f_today / "今天的.mp4").is_file() and cl2["removed_dirs_count"] == 3,
+          f"一键清理把未改/11.26未/今天已空夹全部删干净，今天有视频的 11.27 丝毫未动 -> removed={cl2['removed_dirs_count']}")
+    check(apisrc.date_key("12.18未改") == "12.18" and apisrc.date_key("12.18已改") == "12.18",
+          "apisrc.date_key 认出 12.18未改 / 12.18已改")
     apiacc.save([])
 
 

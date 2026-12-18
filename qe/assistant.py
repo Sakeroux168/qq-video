@@ -792,9 +792,11 @@ class AssistantAgent:
         accounts: list[str] | None = None,
         on_progress: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
-        cutoff = parse_day(before_day, self.deps.get("today_fn")) if (before_day or "").strip() else self._yesterday_iso()
+        explicit_cutoff = bool((before_day or "").strip())
+        today_s = (self.deps.get("today_fn") or plan.today)()
+        cutoff = parse_day(before_day, self.deps.get("today_fn")) if explicit_cutoff else self._yesterday_iso()
         roots = self._filtered_api_roots(root_filter)
-        from . import apiacc
+        from . import apiacc, folder_intent as FI
         known = set(apiacc.nicks()) or None
         acc_map = apisrc.account_folder_list(roots, known) if known else {}
         # 补充未被 known 收录但目录里确实有日期子夹的账号文件夹（防漏）
@@ -834,15 +836,24 @@ class AssistantAgent:
                 alt_nick = apisrc.nick_of_folder(os.path.basename(acc_dir)).casefold()
                 for sub in sorted(apisrc._subdirs(acc_dir)):
                     md = apisrc.date_key(sub)
+                    loose_only = False
                     if not md:
-                        continue
+                        # 兼容同事简写/漏字的日期夹（如「12.17未」）：排除拦截词/忽略词后仅当它已是空夹/残留夹才纳入清理
+                        l_md, l_rem = FI.parse_date_and_remark(sub)
+                        if not l_md or any(w in sub for w in apisrc._BLOCK_DIR_WORDS) or any(w in l_rem for w in FI.WAIT_WORDS):
+                            continue
+                        md = l_md
+                        loose_only = True
                     d_iso = plan.md_to_day(md)
-                    if not d_iso or d_iso > cutoff:
+                    is_today_empty_cand = (not explicit_cutoff) and (d_iso == today_s)
+                    if not d_iso or (d_iso > cutoff and not is_today_empty_cand):
                         continue
                     sp = os.path.join(acc_dir, sub)
                     try:
                         entries = sorted(os.listdir(sp))
                     except OSError as e:
+                        if is_today_empty_cand or loose_only:
+                            continue
                         found_folders.append({
                             "account": nick, "folder_name": sub, "date_md": md, "date_iso": d_iso,
                             "path": sp, "status": "error", "can_clean": False, "error": str(e),
@@ -909,6 +920,9 @@ class AssistantAgent:
                         status, can_clean = "partial_sent", True
                     else:
                         status, can_clean = "has_unsent", False
+
+                    if (is_today_empty_cand or loose_only) and status != "empty_or_leftover":
+                        continue
 
                     found_folders.append({
                         "account": nick,
