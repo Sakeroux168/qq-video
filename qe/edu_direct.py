@@ -349,8 +349,16 @@ def submit_one(page: cdp.Page, payload: dict, mode: str = "draft") -> str:
     return aid
 
 
+def _is_cdp_conn_err(e: BaseException) -> bool:
+    """判断是否是创作罐头调试口断线/超时（如罐头最小化、页面重载、websocket 断开）。"""
+    if isinstance(e, (cdp.CdpError, OSError)):
+        return True
+    s = str(e)
+    return any(k in s for k in ("调试口没回话", "调试口断开", "调试口超时", "页面关掉了", "页面连接失败", "初始化连接失败"))
+
+
 def _vup_upload_video(
-    page: cdp.Page,
+    page_box: list,
     cdp_lock: threading.Lock,
     video_path: str,
     chunk_sem: threading.Semaphore,
@@ -359,6 +367,7 @@ def _vup_upload_video(
     sess: requests.Session | None = None,
     host_loads: dict[str, int] | None = None,
     host_lock: threading.Lock | None = None,
+    reconnect_fn: Callable[[], Any] | None = None,
 ) -> str:
     """走企鹅号网页版原装腾讯云 Vup 多线程分片通道上传视频，直接拿到网页版原生 vid：
     1) /marticlepublish/upload/omPrepareUpload（免 OpenAPI 钥匙，只要罐头登着就行）
@@ -367,20 +376,33 @@ def _vup_upload_video(
     fsize = os.path.getsize(video_path)
     fname = os.path.basename(video_path)
     seq = uuid.uuid4().hex
-    with cdp_lock:
-        if stopped() or tripped.is_set():
-            raise DirectStop()
-        try:
-            prep = page.ev(
-                """(async (p) => {
-                    const u = await window.System.import('@om-mixin/utility');
-                    if (!u || !u.request) return {__err: '页面缺少 u.request(企鹅号前端可能改版)', __fatal: true};
-                    return await u.request({url: '/marticlepublish/upload/omPrepareUpload', data: p});
-                })(%s)""" % json.dumps({"seq": seq, "source": 10, "fileName": fname, "fileSize": fsize}, ensure_ascii=False),
-                timeout=30,
-            )
-        except Exception as e:
-            raise DirectError(f"视频上传初始化连接失败:{e}", fatal=True)
+
+    def _ev_safe(js: str, timeout: float, label: str):
+        """在 cdp_lock 下执行幂等的页面 JS 请求；若调试口瞬间断线/超时，自动唤醒罐头+重连调试口并重试 1 次。"""
+        with cdp_lock:
+            for attempt in range(2):
+                if stopped() or tripped.is_set():
+                    raise DirectStop()
+                try:
+                    return page_box[0].ev(js, timeout=timeout)
+                except Exception as e:
+                    if attempt == 0 and reconnect_fn is not None and _is_cdp_conn_err(e):
+                        try:
+                            reconnect_fn()
+                            continue
+                        except Exception as re_err:
+                            raise DirectError(f"{label}连接失败(重连仍失败):{re_err}", fatal=True)
+                    raise DirectError(f"{label}连接失败:{e}", fatal=True)
+
+    prep = _ev_safe(
+        """(async (p) => {
+            const u = await window.System.import('@om-mixin/utility');
+            if (!u || !u.request) return {__err: '页面缺少 u.request(企鹅号前端可能改版)', __fatal: true};
+            return await u.request({url: '/marticlepublish/upload/omPrepareUpload', data: p});
+        })(%s)""" % json.dumps({"seq": seq, "source": 10, "fileName": fname, "fileSize": fsize}, ensure_ascii=False),
+        timeout=35,
+        label="视频上传初始化",
+    )
     if not isinstance(prep, dict) or prep.get("__err"):
         raise DirectError(str((prep or {}).get("__err") or f"omPrepareUpload 异常:{str(prep)[:100]}"), fatal=True)
     resp = prep.get("response") if isinstance(prep.get("response"), dict) else {}
@@ -514,19 +536,17 @@ def _vup_upload_video(
         if own_sess:
             sess.close()
 
-    with cdp_lock:
-        if stopped() or tripped.is_set():
-            raise DirectStop()
-        fin_om = page.ev(
-            """(async (u_data) => {
-                const u = await window.System.import('@om-mixin/utility');
-                return await u.request({url: '/marticlepublish/upload/omFinishUpload', data: u_data});
-            })(%s)""" % json.dumps({
-                "videoID": auth["videoid"], "fileSHA": h_sha1.hexdigest(),
-                "fileID": auth["fileId"], "extFields": auth["extFields"],
-            }, ensure_ascii=False),
-            timeout=30,
-        )
+    fin_om = _ev_safe(
+        """(async (u_data) => {
+            const u = await window.System.import('@om-mixin/utility');
+            return await u.request({url: '/marticlepublish/upload/omFinishUpload', data: u_data});
+        })(%s)""" % json.dumps({
+            "videoID": auth["videoid"], "fileSHA": h_sha1.hexdigest(),
+            "fileID": auth["fileId"], "extFields": auth["extFields"],
+        }, ensure_ascii=False),
+        timeout=35,
+        label="视频上传完成确认(omFinishUpload)",
+    )
     fresp = fin_om.get("response") if isinstance(fin_om, dict) and isinstance(fin_om.get("response"), dict) else {}
     fdata = fin_om.get("data") if isinstance(fin_om, dict) and isinstance(fin_om.get("data"), dict) else {}
     vid = str(fdata.get("vid") or "")
@@ -566,8 +586,36 @@ def run_batch(
     crop_fn = deps.get("crop_fn", crop_four_covers)
     upload_video_fn = deps.get("upload_video_fn")
 
+    unmin_fn = deps.get("unminimize_fn")
+    if unmin_fn is None:
+        from .winfix import unminimize as _unmin
+        unmin_fn = _unmin
+
+    told_min = [False]
+
+    def _wake_czgt():
+        try:
+            if unmin_fn() and not told_min[0]:
+                told_min[0] = True
+                log("检测到创作罐头被最小化（最小化会让网页调试口休眠卡死），已悄悄恢复到后台窗口")
+        except Exception:
+            pass
+
+    _wake_czgt()
     target = find_target_fn(account)
-    page = open_page_fn(target)
+    page_box = [open_page_fn(target)]
+
+    def _reconnect_page():
+        """在 cdp_lock 内部调用：关闭失效的调试口连接，悄悄唤醒罐头并重新找到页面建立新连接。"""
+        _wake_czgt()
+        try:
+            page_box[0].close()
+        except Exception:
+            pass
+        new_t = find_target_fn(account)
+        page_box[0] = open_page_fn(new_t)
+        log(f"  ↻ 创作罐头调试口已自动重连（「{account}」）")
+        return page_box[0]
 
     mode_cn = {"draft": "存草稿", "publish": "立即发布", "schedule": f"定时发布({sched_at})"}[mode]
     log(f"「{account}」极速模式开始{mode_cn}（共 {len(videos)} 条，大文件优先 + 网页 Vup 原装通道）…")
@@ -619,8 +667,9 @@ def run_batch(
                 vid = upload_video_fn(v.path)
             else:
                 vid = _vup_upload_video(
-                    page, cdp_lock, v.path, chunk_sem, stopped, tripped,
+                    page_box, cdp_lock, v.path, chunk_sem, stopped, tripped,
                     sess=shared_sess, host_loads=host_loads, host_lock=host_lock,
+                    reconnect_fn=_reconnect_page,
                 )
 
             if stopped() or tripped.is_set():
@@ -631,12 +680,21 @@ def run_batch(
             with cdp_lock:
                 if stopped() or tripped.is_set():
                     raise DirectStop()
-                cover_urls = upload_covers_fn(page, crops, is_horiz)
+                _wake_czgt()
+                # 传 4 张封面是纯幂等操作：若调试口瞬间断线/超时，自动重连一次再传（绝不重试 submit_one 以免重复发文）
+                try:
+                    cover_urls = upload_covers_fn(page_box[0], crops, is_horiz)
+                except Exception as ce:
+                    if _is_cdp_conn_err(ce):
+                        _reconnect_page()
+                        cover_urls = upload_covers_fn(page_box[0], crops, is_horiz)
+                    else:
+                        raise
                 payload = build_payload(
                     send_title, vid, dur_hms, cover_urls,
                     is_horiz=is_horiz, sched_at=(sched_at if mode == "schedule" else ""),
                 )
-                aid = submit_fn(page, payload, mode=mode)
+                aid = submit_fn(page_box[0], payload, mode=mode)
 
             with state_lock:
                 consec_fail[0] = 0
@@ -680,7 +738,7 @@ def run_batch(
         except Exception:
             pass
         try:
-            page.close()
+            page_box[0].close()
         except Exception:
             pass
 

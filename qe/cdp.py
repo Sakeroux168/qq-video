@@ -80,9 +80,8 @@ class Page:
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
 
-    def _send(self, obj: dict):
-        data = json.dumps(obj).encode()
-        hdr = bytearray([0x81])
+    def _send_frame(self, opcode: int, data: bytes):
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
         n = len(data)
         if n < 126:
             hdr.append(0x80 | n)
@@ -94,6 +93,9 @@ class Page:
             hdr += struct.pack(">Q", n)
         mask = os.urandom(4)
         self.sock.sendall(bytes(hdr) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def _send(self, obj: dict):
+        self._send_frame(0x1, json.dumps(obj).encode())
 
     def _read(self) -> dict | None:
         msg = b""
@@ -108,6 +110,14 @@ class Page:
             op = b1 & 0x0F
             if op == 8:
                 return None
+            if op == 9:                                       # WebSocket Ping -> 立刻回 Pong，避免长批次被服务端踢断
+                try:
+                    self._send_frame(0xA, payload)
+                except OSError:
+                    pass
+                continue
+            if op == 10:                                      # Pong 忽略
+                continue
             if op in (0, 1, 2):
                 msg += payload
                 if b1 & 0x80:

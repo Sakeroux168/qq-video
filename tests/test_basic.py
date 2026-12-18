@@ -11117,6 +11117,44 @@ def test_edu_direct_and_big_first(tmp: Path):
     check(not hasattr(ED, "omapi") and not hasattr(ED, "apiacc"),
           "edu_direct 绝不引入/混用 OpenAPI 上传通道，全程只走纯正网页 Vup 通道防死卡审核中")
 
+    # 5) 调试口瞬间没回话(Runtime.evaluate)时自动唤醒罐头+重连重试，不误熔断整批
+    opened_pages = []
+    woke_cnt = [0]
+    cov_tries = [0]
+
+    class FlakyPage:
+        def __init__(self, idx):
+            self.idx = idx
+            self.closed = False
+        def close(self):
+            self.closed = True
+
+    def open_flaky(_t):
+        p = FlakyPage(len(opened_pages) + 1)
+        opened_pages.append(p)
+        return p
+
+    def flaky_covers(pg, cr, ih):
+        cov_tries[0] += 1
+        if pg.idx == 1:
+            raise ED.DirectError("上传封面时页面连接失败:调试口没回话(Runtime.evaluate)", fatal=True)
+        return dict(urls)
+
+    res_reconn = ED.run_batch(
+        "家长研习空间", vs_ord[:2], mode="draft", max_workers=1,
+        deps={
+            "find_target_fn": lambda a: {"id": "T1"},
+            "open_page_fn": open_flaky,
+            "unminimize_fn": lambda: (woke_cnt.__setitem__(0, woke_cnt[0] + 1), 1)[1],
+            "probe_fn": lambda p: {"w": 1080, "h": 1920, "dur": 30.0},
+            "upload_video_fn": lambda p: "VID_RECONN",
+            "upload_covers_fn": flaky_covers,
+            "submit_fn": lambda pg, pl_, mode="draft": f"AID_P{pg.idx}_" + pl_["videos"][0]["title"],
+        },
+    )
+    check(all(x[1] for x in res_reconn) and len(opened_pages) == 2 and opened_pages[0].closed and woke_cnt[0] >= 2,
+          f"调试口没回话自动唤醒+重连新页面并全部发成 -> pages={len(opened_pages)}, woke={woke_cnt[0]}, res={[(x[1], x[2]) for x in res_reconn]}")
+
 
 def test_content_fp_dup_guard(tmp: Path):
     """视频文件内容指纹防重(2026-12-08):
