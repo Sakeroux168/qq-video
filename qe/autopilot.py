@@ -2002,10 +2002,7 @@ def _run_impl(
     if trimmed_vs and not (stopped and stopped()):
         to_vert_fn = deps.get("to_vertical_fn", vertical.to_vertical)
         outro_cut_fn = deps.get("outro_cut_fn", outrocheck.cut)
-        _wh0 = deps.get("worker_hub") or worker_hub.active_hub()
-        _rem_vcap = _wh0.remote_vert_capacity() if _wh0 is not None else 0
-        # 有算力子端在线时主机最多留 1 路本地转码保丝滑，主力由子端满载 3 路扛（1 + 3 = 4 路并行）
-        vw = 1 if (_rem_vcap >= 2 and not (deps and "vert_workers" in deps)) else _adaptive_vert_workers(deps)
+        vw = _adaptive_vert_workers(deps)
         vert_sem = threading.Semaphore(vw)
         outro_sem = threading.Semaphore(2)
         p_lock = threading.Lock()

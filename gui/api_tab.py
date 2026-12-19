@@ -3298,8 +3298,8 @@ class ApiTab(QWidget):
         from qe import worker_hub as _wh_mod
         _hub0 = _wh_mod.active_hub()
         _rem_cap0 = _hub0.remote_vert_capacity() if _hub0 is not None else 0
-        # 有远程算力子端在线时，主机只留 1 路本地转码保丝滑，把大头压给空闲子端显卡（1 + 3 = 4 路并行）
-        _local_cap = 1 if _rem_cap0 >= 2 else 3
+        # 主机保持满速 3 路 + 空置电脑满速 3 路 = 最高 6 路并行（界面卡顿已由 600ms 攒批刷新 + 远程分担检查解决）
+        _local_cap = 3
         _local_sem = threading.Semaphore(_local_cap)
 
         def one(v, emit, stopped):
