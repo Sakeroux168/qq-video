@@ -235,6 +235,27 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "manage_workers",
+            "description": "查看或指挥局域网远程算力子端（如空置电脑、同事电脑）：查在线状态与当前任务、暂停/恢复/远程关闭某台子端、把指定账号固定分配给某台子端或恢复自动分配、切换全包/仅转竖屏模式。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "pause", "resume", "shutdown", "assign", "clear_assign", "set_mode"],
+                        "description": "status=查看全部算力子端; pause/resume/shutdown=暂停/恢复/关闭指定子端; assign=把 account 指派给 worker(或 local/auto); clear_assign=恢复全部自动分摊; set_mode=切换 full(转码+发布全包) 或 transcode_only(仅帮转竖屏)。",
+                    },
+                    "worker": {"type": "string", "description": "子端名称或ID（如「空置电脑」「同事A」），assign 时也可填 local 或 auto。"},
+                    "account": {"type": "string", "description": "assign 时的账号名（如 CSGO战神君）。"},
+                    "mode": {"type": "string", "description": "set_mode 时的模式：full 或 transcode_only。"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "manage_watch",
             "description": "查看或动态调整正在进行的全天值守：查状态、临时跳过/恢复某账号、把指定子文件夹加入今天值守、修改巡检间隔或收工时间、结束值守。",
             "parameters": {
@@ -1201,6 +1222,76 @@ class AssistantAgent:
 
         return {"ok": False, "error": f"不支持的值守控制动作：{action}"}
 
+    def tool_manage_workers(
+        self,
+        action: str = "status",
+        worker: str = "",
+        account: str = "",
+        mode: str = "",
+    ) -> dict[str, Any]:
+        from . import worker_hub
+        hub = self.deps.get("worker_hub") or worker_hub.active_hub()
+        act = (action or "status").strip().lower()
+        cur_mode = str(self.st.get("worker_mode") or worker_hub.MODE_FULL)
+        cur_assign = dict(self.st.get("worker_assign") or {})
+
+        if act == "status":
+            ws = hub.list_workers() if hub else []
+            return {
+                "ok": True,
+                "hub_active": hub is not None,
+                "mode": cur_mode,
+                "assign": cur_assign,
+                "workers": ws,
+                "online_count": sum(1 for w in ws if w.get("online")),
+            }
+        if act == "set_mode":
+            m = worker_hub.MODE_TRANSCODE_ONLY if ("transcode" in mode or "仅转" in mode) else worker_hub.MODE_FULL
+            self.st["worker_mode"] = m
+            self.st.save()
+            cn = "仅帮转竖屏（本机统一上传）" if m == worker_hub.MODE_TRANSCODE_ONLY else "转竖屏 + 上传发布全包"
+            return {"ok": True, "mode": m, "message": f"已切换远程子端模式为：{cn}"}
+        if act == "clear_assign":
+            self.st["worker_assign"] = {}
+            self.st.save()
+            return {"ok": True, "assign": {}, "message": "已恢复所有账号自动分摊给空闲算力节点。"}
+        if act == "assign":
+            nk = self._resolve_api_nick(account)
+            if not nk:
+                return {"ok": False, "error": "请说明要指派哪个账号（如 CSGO战神君）。"}
+            target = (worker or "auto").strip()
+            if target in ("本机", "本地", "local"):
+                target = "local"
+            elif target in ("自动", "auto", ""):
+                target = "auto"
+            elif hub:
+                wid = hub.find_worker_by_name(target)
+                if wid:
+                    target = hub.worker_name(wid)
+            if target == "auto":
+                cur_assign.pop(nk, None)
+            else:
+                cur_assign[nk] = target
+            self.st["worker_assign"] = cur_assign
+            self.st.save()
+            return {"ok": True, "assign": cur_assign, "message": f"已将「{nk}」的算力节点设为：{target}"}
+        if hub is None:
+            return {"ok": False, "error": "主控局域网服务未开启（请在「算力节点」里开启主机模式）。"}
+        wid = hub.find_worker_by_name(worker)
+        if not wid:
+            return {"ok": False, "error": f"找不到名为「{worker}」的算力子端。"}
+        wname = hub.worker_name(wid)
+        if act == "pause":
+            hub.set_master_pause(wid, True)
+            return {"ok": True, "message": f"已暂停向「{wname}」派单（手头正在跑的会收尾完再停）。"}
+        if act == "resume":
+            hub.set_master_pause(wid, False)
+            return {"ok": True, "message": f"已恢复向「{wname}」派单。"}
+        if act == "shutdown":
+            hub.request_shutdown(wid)
+            return {"ok": True, "message": f"已向「{wname}」发送远程退出指令，其排队任务已回收。"}
+        return {"ok": False, "error": f"未知动作：{action}"}
+
     def tool_read_autopilot_log(
         self,
         day: str = "",
@@ -1387,6 +1478,13 @@ class AssistantAgent:
                 accounts=args.get("accounts"),
                 deps=self.deps,
             )
+        if name == "manage_workers":
+            return self.tool_manage_workers(
+                action=str(args.get("action") or "status"),
+                worker=str(args.get("worker") or ""),
+                account=str(args.get("account") or ""),
+                mode=str(args.get("mode") or ""),
+            )
         if name == "manage_watch":
             return self.tool_manage_watch(
                 action=str(args.get("action") or "status"),
@@ -1560,6 +1658,7 @@ class AssistantAgent:
                         "scan_old_folders": "正在扫描过期日期文件夹与残留文件…",
                         "clean_old_folders": "正在安全清理过期/残留文件夹…",
                         "prepare_autopilot": "正在生成今日 16 个号全自动计划…",
+                        "manage_workers": "正在查看/指挥远程算力子端…",
                         "manage_watch": "正在读取/调整全天值守状态…",
                         "read_autopilot_log": "正在读取今日全自动留痕日志…",
                     }

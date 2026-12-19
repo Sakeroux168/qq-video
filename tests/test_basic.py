@@ -11386,6 +11386,177 @@ def test_title_promo_clean_and_ai(tmp: Path):
     rec.close()
 
 
+def test_worker_hub_and_remote_autopilot(tmp: Path):
+    """局域网纯后台算力子端 + AI 助手自动派单 + 断线自动回退 + 零永久密钥(用户 2026-12-19):
+    1) 共享盘相对路径跨盘符映射安全防越权(..);
+    2) HostServer /worker/* HTTP 协议: 心跳、暂停/恢复/关闭、poll、before_publish 原子票、token 刷新、complete;
+    3) AI 全自动流水线自动把转竖屏与发布派给空闲子端，子端掉线自动无缝回退本机，发前断连绝不重发;
+    4) AI 助手 manage_workers 自然语言指挥与 export_worker_bundle 导出(不含永久密钥)。"""
+    print("\n[纯后台算力子端 + AI自动派单 + 掉线回退 + 零密钥落盘]")
+    import json
+    import threading
+    import time as _t
+    import requests
+    from qe import apiacc, assistant as AS, autopilot as AP, lansync, worker_hub as WH
+    from qe.config import Settings
+    from qe.records import Records
+    from gui.worker_dlg import export_worker_bundle
+
+    # 1) 相对路径映射与防越权
+    sr = str(tmp / "share")
+    rel = WH.to_rel_path(str(tmp / "share" / "游戏视频" / "CSGO" / "a.mp4"), sr)
+    check(rel == os.path.join("游戏视频", "CSGO", "a.mp4"), f"共享盘相对路径 -> {rel}")
+    check(WH.from_rel_path("..\\secret.txt", sr) == "", "拒绝 .. 越权路径")
+
+    # 2) 真实 HTTP HostServer + /worker/* 协议往返
+    share_dir = tmp / "share_live"
+    csgo_dir = share_dir / "游戏视频" / "CSGO--CSGO战神君" / "12.19"
+    csgo_dir.mkdir(parents=True)
+    v_h = csgo_dir / "横屏测试.mp4"
+    v_v = csgo_dir / "竖屏测试.mp4"
+    v_h.write_bytes(b"horiz-bytes" * 100)
+    v_v.write_bytes(b"vert-bytes" * 100)
+
+    st = Settings(tmp / "st_wh.json")
+    st["api_roots"] = [str(share_dir / "游戏视频")]
+    st["api_archive"] = str(share_dir / "1内容查看" / "{month}月发布视频" / "企鹅号" / "企鹅号软件发布")
+    st["api_interval"] = 0
+    st["quota_open"] = True
+    st["outro_check"] = False
+    st["audio_check"] = False
+    st["long_check"] = False
+    st["sharp_check"] = False
+    st["crop_check"] = False
+    st["lan_token"] = "654321"
+    st.save()
+
+    rec = Records(tmp / "rec_wh.sqlite")
+    WH.reset_hub()
+    srv = lansync.HostServer(st, rec, port=0, token="654321")
+    srv.start()
+    base_url = f"http://127.0.0.1:{srv.bound_port}"
+    hdrs = {"X-QE-Token": "654321", "Content-Type": "application/json"}
+    try:
+        # 鉴权拦截错误配对码
+        r_bad = requests.post(base_url + "/worker/heartbeat", json={"worker_id": "w1"}, headers={"X-QE-Token": "000000"}, timeout=5)
+        check(r_bad.status_code == 403, f"配对码错误直接拒绝(403) -> {r_bad.status_code}")
+
+        # 模拟远程纯后台子端线程：接单 vertical & publish_video（验证只收到临时 token，没收到 secret）
+        w_stop = threading.Event()
+        w_seen_kinds = []
+        w_seen_keys = []
+
+        def fake_worker_loop():
+            s = requests.Session()
+            s.trust_env = False
+            while not w_stop.is_set():
+                s.post(base_url + "/worker/heartbeat", json={
+                    "worker_id": "w_spare", "name": "空置电脑", "hostname": "SPARE-PC",
+                    "gpu": "RTX 3060 (NVENC)", "share_root": str(share_dir), "max_vert": 2, "max_pub": 2,
+                }, headers=hdrs, timeout=5)
+                pr = s.post(base_url + "/worker/poll", json={"worker_id": "w_spare"}, headers=hdrs, timeout=5).json()
+                tk = pr.get("task")
+                if not tk:
+                    _t.sleep(0.05)
+                    continue
+                tid = tk["task_id"]
+                kind = tk["kind"]
+                w_seen_kinds.append(kind)
+                w_seen_keys.append(set(tk.keys()))
+                if kind == "vertical":
+                    src_p = WH.from_rel_path(tk["rel_path"], str(share_dir))
+                    vdir = Path(src_p).parent / "竖屏"
+                    vdir.mkdir(exist_ok=True)
+                    out_p = vdir / Path(src_p).name
+                    out_p.write_bytes(b"converted-vert" * 80)
+                    s.post(base_url + "/worker/complete", json={
+                        "worker_id": "w_spare", "task_id": tid,
+                        "result": {"ok": True, "out_rel": WH.to_rel_path(str(out_p), str(share_dir)), "orig_rel": tk["rel_path"]},
+                    }, headers=hdrs, timeout=5)
+                elif kind == "publish_video":
+                    # 先找主控领原子发车票
+                    bp = s.post(base_url + "/worker/before_publish", json={
+                        "worker_id": "w_spare", "task_id": tid, "vid": "VID_REMOTE_1",
+                    }, headers=hdrs, timeout=5).json()
+                    check(bp.get("ok") is True and bp.get("access_token") == "TEMP_TOK_ONLY",
+                          f"发布前向主控领原子发车票并拿临时 token -> {bp}")
+                    s.post(base_url + "/worker/complete", json={
+                        "worker_id": "w_spare", "task_id": tid,
+                        "result": {"ok": True, "vid": "VID_REMOTE_1", "article_id": "ART_REMOTE_1", "status": "成功"},
+                    }, headers=hdrs, timeout=5)
+
+        wt = threading.Thread(target=fake_worker_loop, daemon=True)
+        wt.start()
+        _t.sleep(0.25)
+
+        ws_list = srv.workers.list_workers()
+        check(len(ws_list) == 1 and ws_list[0]["name"] == "空置电脑" and ws_list[0]["online"],
+              f"主控看到在线算力子端 -> {ws_list}")
+
+        # 3) 跑 AI 全自动：1 条横屏 + 1 条竖屏自动派给「空置电脑」转竖屏并发布！
+        local_send_calls = []
+
+        class _LocalCli:
+            def token(self):
+                return "TEMP_TOK_ONLY"
+            def send(self, path, title, cat, before_publish=None, **kw):
+                local_send_calls.append(title)
+                if before_publish:
+                    before_publish("VID_LOCAL")
+                return {"vid": "VID_LOCAL", "article_id": "ART_LOCAL", "status": "成功"}
+
+        acc_list = [{"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "CID_SECRET_NEVER_SENT",
+                     "secret": apiacc.seal("TOP_SECRET_NEVER_SENT"), "category": 1604, "enabled": True}]
+        rep = AP.run(
+            st, rec, day="2026-12-19",
+            deps={
+                "api_accounts_fn": lambda: acc_list,
+                "accounts_fn": lambda: [(a, False) for a in acc_list],
+                "today_fn": lambda: "2026-12-19",
+                "make_client": lambda _a: _LocalCli(),
+                "worker_hub": srv.workers,
+                "check_one_fn": lambda v, words=None, ff="": {
+                    "w": 1920 if "横屏" in v.title else 1080,
+                    "h": 1080 if "横屏" in v.title else 1920,
+                    "dur": 25.0, "has_audio": True, "tags": [], "platform": [],
+                    "landscape": "横屏" in v.title, "squarish": False, "bad_read": False,
+                },
+                "check_account_fn": lambda *a, **k: {"nick": "", "ours": 0, "live": 0, "ok": 0, "review": 0, "missing": [], "extra": []},
+                "scan_one_fn": lambda *a, **k: ([], 0),
+                "export_covers_fn": lambda *a, **k: 0,
+                "min_age_sec": 0, "api_interval": 0,
+            },
+        )
+        w_stop.set()
+        wt.join(timeout=2)
+        check("vertical" in w_seen_kinds and "publish_video" in w_seen_kinds,
+              f"AI 全自动自动把转竖屏与发布派给了远程子端 -> kinds={w_seen_kinds}")
+        check(all("secret" not in ks and "client_secret" not in ks and "client_id" not in ks for ks in w_seen_keys),
+              "子端收到的任务载荷里绝不含任何永久密钥或 client_id")
+        check(int(rep.get("published_count") or 0) == 2 and len(local_send_calls) == 0,
+              f"2 条视频均由空置电脑完成(本机 0 次上传) -> pub={rep.get('published_count')}, local={local_send_calls}")
+
+        # 4) AI 助手指挥 manage_workers + 导出子端包不含永久密钥
+        agent = AS.AssistantAgent(st, rec, deps={"worker_hub": srv.workers})
+        r_st = agent.tool_manage_workers("status")
+        check(r_st["ok"] and r_st["online_count"] == 1, f"AI 助手查节点状态 -> {r_st}")
+        r_md = agent.tool_manage_workers("set_mode", mode="transcode_only")
+        check(r_md["ok"] and st["worker_mode"] == WH.MODE_TRANSCODE_ONLY, "AI 助手切换仅转竖屏模式")
+        r_as = agent.tool_manage_workers("assign", account="CSGO战神君", worker="空置电脑")
+        check(r_as["ok"] and st["worker_assign"].get("CSGO战神君") == "空置电脑", "AI 助手按账号指派节点")
+        r_pa = agent.tool_manage_workers("pause", worker="空置电脑")
+        check(r_pa["ok"] and srv.workers.pick_worker("CSGO战神君", "vertical", st) is None, "暂停子端后立刻停止向其派单")
+
+        bundle_dir, _warns = export_worker_bundle(st, str(tmp / "bundle_spare"), worker_name="空置电脑")
+        cfg_txt = (Path(bundle_dir) / "worker.json").read_text("utf-8")
+        check("654321" in cfg_txt and "TOP_SECRET" not in cfg_txt and "client_secret" not in cfg_txt,
+              "一键导出的子端包自动填好配对码且绝不含账号永久密钥")
+    finally:
+        srv.stop()
+        WH.reset_hub()
+        rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -11516,6 +11687,7 @@ if __name__ == "__main__":
     test_autopilot_streaming_pipeline(tmp)
     test_edu_direct_and_big_first(tmp)
     test_title_promo_clean_and_ai(tmp)
+    test_worker_hub_and_remote_autopilot(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

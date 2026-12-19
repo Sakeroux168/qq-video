@@ -330,6 +330,15 @@ class ApiTab(QWidget):
                      "选了以后这个号这天只发那个文件夹里的视频,不再自动找。右键列表里的号 / 视频也能选 / 取消。")
         b.clicked.connect(lambda: self.pick_folder())
         m.addWidget(b)
+        self.b_workers = b = QPushButton("算力节点")
+        b.setObjectName("link")
+        b.setToolTip("查看局域网纯后台算力子端（空置电脑 / 同事电脑），一键生成免安装子端包或按账号指派节点。")
+        b.clicked.connect(self.open_workers)
+        m.addWidget(b)
+        self._worker_timer = QTimer(self)
+        self._worker_timer.timeout.connect(self._refresh_worker_badge)
+        self._worker_timer.start(4000)
+        self._refresh_worker_badge()
         self.b_prev = b = QPushButton("")                # 「昨天 10.20 还剩 6 条没发 · 看看」(打开默认选今天以后,昨天剩的单独说)
         b.setObjectName("link")
         b.setProperty("tone", "warn")
@@ -2083,6 +2092,26 @@ class ApiTab(QWidget):
             allp.pop(date, None)
         self.st["api_picked"] = allp
         self.st.save()
+
+    def _refresh_worker_badge(self):
+        try:
+            from qe import worker_hub
+            hub = worker_hub.active_hub()
+            ws = hub.list_workers() if hub else []
+            online = [w for w in ws if w.get("online")]
+            if online:
+                busy_n = sum(1 for w in online if w.get("busy_tasks"))
+                self.b_workers.setText(f"算力: {len(online)}台在线" + (f"({busy_n}忙)" if busy_n else ""))
+            else:
+                self.b_workers.setText("算力节点")
+        except Exception:
+            pass
+
+    def open_workers(self):
+        from .worker_dlg import WorkerDialog
+        dlg = WorkerDialog(self.st, parent=self, on_saved=self._refresh_worker_badge)
+        dlg.exec()
+        self._refresh_worker_badge()
 
     def pick_folder(self, nick: str = ""):
         if self._quiet_only():

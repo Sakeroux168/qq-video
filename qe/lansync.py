@@ -31,6 +31,7 @@ DEFAULT_PORT = 18620
 LOCAL_ONLY_KEYS = frozenset({
     "lan_role", "lan_port", "lan_host", "lan_token", "lan_merged_at",
     "machine_scope_mode", "machine_scope_accounts", "machine_name", "shared_sync_dir",
+    "worker_mode", "worker_assign",
     "theme", "splash", "schedules", "sched_notice",
     "last_date", "api_last_date", "api_detail_open",
     "bad_cover_dir", "material_root", "archive_root", "api_roots", "api_archive",
@@ -418,6 +419,8 @@ class HostServer:
         self._httpd: ThreadingHTTPServer | None = None
         self._thr: threading.Thread | None = None
         self.bound_port = 0
+        from . import worker_hub
+        self.workers = worker_hub.active_hub(create=True, on_change=lambda: self._notify("workers"))
 
     def bump(self, kind: str) -> int:
         with self._lock:
@@ -542,6 +545,8 @@ class HostServer:
                                 self._send(200, fp.read_bytes(), "image/jpeg")
                                 return
                         self._send_json(404, {"ok": False, "err": "not found"})
+                    elif u.path == "/worker/list":
+                        self._send_json(200, {"ok": True, "workers": srv_ref.workers.list_workers()})
                     else:
                         self._send_json(404, {"ok": False, "err": "unknown endpoint"})
                 finally:
@@ -614,6 +619,39 @@ class HostServer:
                         rev = srv_ref.bump("apiacc")
                         srv_ref._notify("apiacc")
                         self._send_json(200, {"ok": True, "rev": rev})
+                    elif u.path == "/worker/heartbeat":
+                        res = srv_ref.workers.heartbeat(body, remote_ip=self.client_address[0])
+                        self._send_json(200, res)
+                    elif u.path == "/worker/poll":
+                        wid = str(body.get("worker_id") or "")
+                        self._send_json(200, {"ok": True, "task": srv_ref.workers.poll_task(wid)})
+                    elif u.path == "/worker/progress":
+                        res = srv_ref.workers.report_progress(
+                            str(body.get("worker_id") or ""),
+                            str(body.get("task_id") or ""),
+                            str(body.get("stage") or ""),
+                        )
+                        self._send_json(200, res)
+                    elif u.path == "/worker/before_publish":
+                        res = srv_ref.workers.handle_before_publish(
+                            str(body.get("worker_id") or ""),
+                            str(body.get("task_id") or ""),
+                            str(body.get("vid") or ""),
+                        )
+                        self._send_json(200, res)
+                    elif u.path == "/worker/token":
+                        res = srv_ref.workers.refresh_token(
+                            str(body.get("worker_id") or ""),
+                            str(body.get("task_id") or ""),
+                        )
+                        self._send_json(200, res)
+                    elif u.path == "/worker/complete":
+                        res = srv_ref.workers.complete_task(
+                            str(body.get("worker_id") or ""),
+                            str(body.get("task_id") or ""),
+                            body.get("result") or {},
+                        )
+                        self._send_json(200, res)
                     else:
                         self._send_json(404, {"ok": False, "err": "unknown endpoint"})
                 except Exception as e:

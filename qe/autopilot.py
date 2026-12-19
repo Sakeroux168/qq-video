@@ -23,7 +23,7 @@ from typing import Any, Callable
 from . import (
     aiconf, apiacc, apicover, apisrc, aplog, audiocheck, autocover, blackcover,
     checks, cropcheck, dupname, folder_intent as FI, folders, gamecheck, longcheck, omapi, omcover,
-    outrocheck, plan, sharedsync, sharp, titleclean, titledate, topic, vertical, wmstore,
+    outrocheck, plan, sharedsync, sharp, titleclean, titledate, topic, vertical, wmstore, worker_hub,
 )
 from .config import BJ, bj_now, bj_str, data_dir
 from .lansync import LanError
@@ -1242,15 +1242,44 @@ class _StreamPublisher:
                     }, self.deps)
                     self._upd_acc(_nk, status="running", stage=f"上传·{short_s}", detail=f"正在上传 {full_s}：《{_v.title[:18]}》")
 
-                send_kw: dict[str, Any] = {
-                    "stop": self.stopped, "before_publish": begin, "log": _sub_log,
-                    "cover": cimg, "cover_upload": self.cover_upload_fn,
-                }
-                if _fn_accepts(cl.send, "on_progress"):
-                    send_kw["on_progress"] = _on_up_prog
-                if _fn_accepts(cl.send, "upload_sem"):
-                    send_kw["upload_sem"] = self.upsem
-                r = cl.send(v.path, v.title.strip(), cat, **send_kw)
+                r = None
+                _used_worker = ""
+                _hub = self.deps.get("worker_hub") or worker_hub.active_hub()
+                _wid = _hub.pick_worker(nick, "publish_video", self.st) if (_hub is not None and hasattr(cl, "token")) else None
+                if _wid and _hub is not None:
+                    _wname = _hub.worker_name(_wid)
+                    _cov_pic = ""
+                    if cimg and self.cover_upload_fn:
+                        _sub_log(f"[{_wname}]传封面")
+                        try:
+                            _cov_pic = self.cover_upload_fn(cimg)
+                        except Exception:
+                            _cov_pic = ""
+                    _sub_log(f"派给[{_wname}]上传")
+                    try:
+                        r = _hub.run_publish(
+                            self.st, v.path, account=nick, title=v.title.strip(), cat=cat,
+                            token_fn=cl.token, aigc="2", self_declare=0, cover_pic=_cov_pic,
+                            archive_dir=apisrc.archive_dir(self.st, "", a),
+                            worker_id=_wid, before_publish=begin,
+                            on_progress=lambda s, _wn=_wname: _sub_log(f"[{_wn}]{s}"),
+                            stopped=self.stopped,
+                        )
+                        _used_worker = r.get("worker_name") or _wname
+                    except worker_hub.WorkerLostError as we:
+                        aplog.write("④发布", f"子端「{_wname}」离线/退回({we})，自动切回本机发布：《{v.title}》", level="WARN", account=nick, day_iso=self.day_iso)
+                        r = None
+
+                if r is None:
+                    send_kw: dict[str, Any] = {
+                        "stop": self.stopped, "before_publish": begin, "log": _sub_log,
+                        "cover": cimg, "cover_upload": self.cover_upload_fn,
+                    }
+                    if _fn_accepts(cl.send, "on_progress"):
+                        send_kw["on_progress"] = _on_up_prog
+                    if _fn_accepts(cl.send, "upload_sem"):
+                        send_kw["upload_sem"] = self.upsem
+                    r = cl.send(v.path, v.title.strip(), cat, **send_kw)
             except omapi.Stopped:
                 _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "已停止"}, self.deps)
                 apicover.cleanup(cimg, src)
@@ -1331,7 +1360,11 @@ class _StreamPublisher:
 
             try:
                 old_dir = os.path.dirname(v.path)
-                new_p = apisrc.move_published(v.path, apisrc.archive_dir(self.st, "", a))
+                moved_remote = str(r.get("moved_path") or "")
+                if moved_remote and os.path.isfile(moved_remote):
+                    new_p = moved_remote
+                else:
+                    new_p = apisrc.move_published(v.path, apisrc.archive_dir(self.st, "", a))
                 v.path = new_p
                 with self.slock:
                     self.pub_dirs[old_dir] = a
@@ -1341,15 +1374,16 @@ class _StreamPublisher:
                 aplog.write("④归档", f"视频已发但挪归档失败：《{v.title}》—— {e}", level="WARN", account=nick, day_iso=self.day_iso)
 
             with self.slock:
-                self.published.append({"account": nick, "title": v.title, "path": v.path})
+                self.published.append({"account": nick, "title": v.title, "path": v.path, "worker": _used_worker or "本机"})
                 self.done_cnt[0] += 1
                 dn_now = self.done_cnt[0]
                 tot_now = max(dn_now, self.expected_total[0])
-            _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": "已发布"}, self.deps)
+            _wtag = f"[{_used_worker}] " if _used_worker else ""
+            _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": f"{_wtag}已发布"}, self.deps)
             _emit_task({"op": "phase", "stage_idx": 4, "label": self.stage_short, "done": dn_now, "total": tot_now, "unit": "条"}, self.deps)
             aplog.write(
                 self.stage_tag,
-                f"发布成功：《{v.title}》（article_id={r.get('article_id', '')}）",
+                f"{_wtag}发布成功：《{v.title}》（article_id={r.get('article_id', '')}）",
                 level="OK", account=nick, day_iso=self.day_iso,
             )
             self._upd_acc(nick, status="running", stage=self.stage_short, detail=f"已发：《{v.title[:22]}》", sent_delta=1)
@@ -2031,59 +2065,94 @@ def _run_impl(
             if (stopped and stopped()) or pub.is_account_halted(v.account):
                 pub.drop_one()
                 return
-            # 1) 横屏 / 偏方转竖屏
+            _whub = deps.get("worker_hub") or worker_hub.active_hub()
+            # 1) 横屏 / 偏方转竖屏（优先派给空闲远程子端显卡，不占本机显卡槽；掉线自动回退本机）
             if id(v) in needs_vert_ids:
-                with vert_sem:
-                    if (stopped and stopped()) or pub.is_account_halted(v.account):
-                        pub.drop_one()
-                        return
-                    tid_v = f"vert:{id(v)}"
-                    v_dur = float((v.checks or {}).get("dur") or 0.0)
-                    init_full, init_short, _ = fmt_dur_progress(0.0, v_dur)
+                tid_v = f"vert:{id(v)}"
+                v_dur = float((v.checks or {}).get("dur") or 0.0)
+                init_full, init_short, _ = fmt_dur_progress(0.0, v_dur)
+                _rem_ok = False
+                _rwid = _whub.pick_worker(v.account, "vertical", st) if _whub is not None else None
+                if _rwid and _whub is not None:
+                    _rwname = _whub.worker_name(_rwid)
                     _emit_task({
-                        "op": "start", "id": tid_v, "stage": "转竖屏", "tone": "acc",
-                        "account": v.account, "title": v.title, "metric": init_full, "pct": 0 if v_dur > 0 else None,
+                        "op": "start", "id": tid_v, "stage": f"{_rwname}转竖屏", "tone": "acc",
+                        "account": v.account, "title": v.title, "metric": f"派给[{_rwname}]", "pct": None,
                     }, deps)
-                    _set_acc(v.account, status="running", stage=f"转竖屏·{init_short}" if v_dur > 0 else "转竖屏", detail=f"正在转竖屏：《{v.title[:20]}》")
-                    aplog.write("③转竖屏", f"开始转竖屏：《{v.title}》", level="INFO", account=v.account, day_iso=day_iso)
-
-                    def _on_v_prog(done_s: float, tot_s: float, _v=v, _tid=tid_v):
-                        full_s, short_s, pct_v = fmt_dur_progress(done_s, tot_s)
-                        _emit_task({
-                            "op": "update", "id": _tid, "stage": "转竖屏", "tone": "acc",
-                            "metric": full_s, "pct": pct_v,
-                        }, deps)
-                        _set_acc(_v.account, status="running", stage=f"转竖屏·{short_s}", detail=f"正在转 {full_s}：《{_v.title[:18]}》")
-
+                    _set_acc(v.account, status="running", stage=f"{_rwname}转竖屏", detail=f"已派给[{_rwname}]转竖屏：《{v.title[:18]}》")
+                    aplog.write("③转竖屏", f"派给子端「{_rwname}」转竖屏：《{v.title}》", level="INFO", account=v.account, day_iso=day_iso)
                     try:
-                        v_kw: dict[str, Any] = {"stop": stopped, "keep_orig": False}
-                        if _fn_accepts(to_vert_fn, "out_subdir"):
-                            v_kw["out_subdir"] = vertical.VERT_DIR
-                        if _fn_accepts(to_vert_fn, "on_progress"):
-                            v_kw["on_progress"] = _on_v_prog
-                        if _fn_accepts(to_vert_fn, "total_dur"):
-                            v_kw["total_dur"] = v_dur
-                        if _fn_accepts(to_vert_fn, "cq"):
-                            v_kw["cq"] = vertical.clamp_cq(st.get("vertical_cq", vertical.DEFAULT_CQ))
-                        new_p, _orig = to_vert_fn(v.path, ff, **v_kw)
+                        new_p, _orig = _whub.run_vertical(
+                            st, v.path, account=v.account, title=v.title,
+                            cq=vertical.clamp_cq(st.get("vertical_cq", vertical.DEFAULT_CQ)),
+                            keep_orig=True, worker_id=_rwid, stopped=stopped,
+                        )
                         v.path = new_p
-                        aplog.write("③转竖屏", f"转竖屏成功：《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
-                        _set_acc(v.account, status="running", stage="转竖屏", detail=f"已转竖屏：《{v.title[:20]}》")
+                        _rem_ok = True
+                        aplog.write("③转竖屏", f"[{_rwname}] 转竖屏成功：《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
+                        _set_acc(v.account, status="running", stage="转竖屏", detail=f"[{_rwname}]已转竖屏：《{v.title[:18]}》")
                         with p_lock:
                             v_done[0] += 1
                             vd_n = v_done[0]
                             if on_progress:
                                 on_progress(f"③/⑥ 自动转竖屏（{vd_n}/{vert_total}）：{v.title[:20]}…")
-                        _emit_task({"op": "done", "id": tid_v, "account": v.account, "title": v.title, "summary": "转竖屏完成"}, deps)
+                        _emit_task({"op": "done", "id": tid_v, "account": v.account, "title": v.title, "summary": f"[{_rwname}]转竖屏完成"}, deps)
                         _emit_task({"op": "phase", "stage_idx": 3, "label": "自动转竖屏", "done": vd_n, "total": vert_total, "unit": "条"}, deps)
-                    except Exception as e:
-                        _emit_task({"op": "done", "id": tid_v, "account": v.account, "title": v.title, "summary": "转竖屏失败"}, deps)
-                        aplog.write("③转竖屏", f"转竖屏失败：《{v.title}》—— {str(e)[:80]}", level="ERROR", account=v.account, day_iso=day_iso)
-                        _set_acc(v.account, detail=f"转竖屏失败：《{v.title[:16]}》", skip_delta=1)
-                        with p_lock:
-                            skipped_items.append({"account": v.account, "title": v.title, "reasons": [f"转竖屏失败:{str(e)[:40]}"], "path": v.path})
+                    except worker_hub.WorkerLostError as we:
+                        aplog.write("③转竖屏", f"子端「{_rwname}」转竖屏中断({we})，自动回退本机：《{v.title}》", level="WARN", account=v.account, day_iso=day_iso)
+                    except omapi.Stopped:
                         pub.drop_one()
                         return
+
+                if not _rem_ok:
+                    with vert_sem:
+                        if (stopped and stopped()) or pub.is_account_halted(v.account):
+                            pub.drop_one()
+                            return
+                        _emit_task({
+                            "op": "start", "id": tid_v, "stage": "转竖屏", "tone": "acc",
+                            "account": v.account, "title": v.title, "metric": init_full, "pct": 0 if v_dur > 0 else None,
+                        }, deps)
+                        _set_acc(v.account, status="running", stage=f"转竖屏·{init_short}" if v_dur > 0 else "转竖屏", detail=f"正在转竖屏：《{v.title[:20]}》")
+                        aplog.write("③转竖屏", f"开始转竖屏：《{v.title}》", level="INFO", account=v.account, day_iso=day_iso)
+
+                        def _on_v_prog(done_s: float, tot_s: float, _v=v, _tid=tid_v):
+                            full_s, short_s, pct_v = fmt_dur_progress(done_s, tot_s)
+                            _emit_task({
+                                "op": "update", "id": _tid, "stage": "转竖屏", "tone": "acc",
+                                "metric": full_s, "pct": pct_v,
+                            }, deps)
+                            _set_acc(_v.account, status="running", stage=f"转竖屏·{short_s}", detail=f"正在转 {full_s}：《{_v.title[:18]}》")
+
+                        try:
+                            v_kw: dict[str, Any] = {"stop": stopped, "keep_orig": False}
+                            if _fn_accepts(to_vert_fn, "out_subdir"):
+                                v_kw["out_subdir"] = vertical.VERT_DIR
+                            if _fn_accepts(to_vert_fn, "on_progress"):
+                                v_kw["on_progress"] = _on_v_prog
+                            if _fn_accepts(to_vert_fn, "total_dur"):
+                                v_kw["total_dur"] = v_dur
+                            if _fn_accepts(to_vert_fn, "cq"):
+                                v_kw["cq"] = vertical.clamp_cq(st.get("vertical_cq", vertical.DEFAULT_CQ))
+                            new_p, _orig = to_vert_fn(v.path, ff, **v_kw)
+                            v.path = new_p
+                            aplog.write("③转竖屏", f"转竖屏成功：《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
+                            _set_acc(v.account, status="running", stage="转竖屏", detail=f"已转竖屏：《{v.title[:20]}》")
+                            with p_lock:
+                                v_done[0] += 1
+                                vd_n = v_done[0]
+                                if on_progress:
+                                    on_progress(f"③/⑥ 自动转竖屏（{vd_n}/{vert_total}）：{v.title[:20]}…")
+                            _emit_task({"op": "done", "id": tid_v, "account": v.account, "title": v.title, "summary": "转竖屏完成"}, deps)
+                            _emit_task({"op": "phase", "stage_idx": 3, "label": "自动转竖屏", "done": vd_n, "total": vert_total, "unit": "条"}, deps)
+                        except Exception as e:
+                            _emit_task({"op": "done", "id": tid_v, "account": v.account, "title": v.title, "summary": "转竖屏失败"}, deps)
+                            aplog.write("③转竖屏", f"转竖屏失败：《{v.title}》—— {str(e)[:80]}", level="ERROR", account=v.account, day_iso=day_iso)
+                            _set_acc(v.account, detail=f"转竖屏失败：《{v.title[:16]}》", skip_delta=1)
+                            with p_lock:
+                                skipped_items.append({"account": v.account, "title": v.title, "reasons": [f"转竖屏失败:{str(e)[:40]}"], "path": v.path})
+                            pub.drop_one()
+                            return
 
             # 2) 自动剪掉头像片尾卡片
             if id(v) in outro_plans:
@@ -2144,7 +2213,9 @@ def _run_impl(
         try:
             heavy_futs = []
             if heavy_vs:
-                heavy_pool = ThreadPoolExecutor(max_workers=max(vw, 2))
+                _wh = deps.get("worker_hub") or worker_hub.active_hub()
+                _rem_cap = sum(int(w.get("max_vert") or 1) for w in (_wh.list_workers() if _wh else []) if w.get("online") and not w.get("paused"))
+                heavy_pool = ThreadPoolExecutor(max_workers=max(vw + _rem_cap, 2))
             else:
                 heavy_pool = None
             try:

@@ -1,0 +1,384 @@
+"""算力节点管理驾驶舱弹窗（用户 2026-12-19）：
+查看局域网纯后台子端状态、远程暂停/恢复/退出、按账号手动指派或自动分摊、一键生成子端部署包。"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QPushButton, QScrollArea, QVBoxLayout, QWidget,
+)
+
+from qe import apiacc, lansync, vertical, worker_hub
+from qe.config import app_dir
+
+
+def find_worker_exe() -> str:
+    """找 Nuitka 编译好的纯后台子端 exe。"""
+    ad = app_dir()
+    cands = [
+        ad / "dist_worker" / "算力子端.exe",
+        ad / "dist_worker" / "worker_node.dist" / "算力子端.exe",
+        ad / "dist_worker" / "worker_node.dist" / "worker_node.exe",
+        ad / "算力子端" / "算力子端.exe",
+        ad / "_internal" / "算力子端" / "算力子端.exe",
+    ]
+    for p in cands:
+        if p.is_file():
+            return str(p)
+    return ""
+
+
+def export_worker_bundle(
+    st,
+    dst_dir: str,
+    *,
+    worker_name: str = "空置电脑",
+    share_root: str = "",
+    max_vert: int = 2,
+    max_pub: int = 3,
+    low_priority: bool = True,
+) -> tuple[str, list[str]]:
+    """一键生成绿色免安装子端目录（算力子端.exe + ffmpeg.exe + 自动填好 IP/配对码的 worker.json）。
+    返回 (目标目录, 提醒列表)。"""
+    warns: list[str] = []
+    out = Path(dst_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    # 确保本机已开启局域网主机配对码
+    token = str(st.get("lan_token") or "").strip()
+    if not token:
+        token = lansync.gen_pin()
+        st["lan_token"] = token
+        st.save()
+    port = int(st.get("lan_port") or lansync.DEFAULT_PORT)
+    _host, ips = lansync.host_info()
+    master_ip = ips[0] if ips else "127.0.0.1"
+    master_addr = f"{master_ip}:{port}"
+    sr = (share_root or worker_hub.common_share_root(st) or r"X:\2企鹅号视频").strip()
+
+    # 1) 拷贝 Nuitka 编译后的子端（支持 standalone 整个目录或 onefile 单 exe）
+    exe_p = find_worker_exe()
+    if exe_p:
+        ep = Path(exe_p)
+        if ep.parent.name.endswith(".dist") or (ep.parent / "python314.dll").is_file():
+            for item in ep.parent.iterdir():
+                tgt = out / item.name
+                if item.is_dir():
+                    if tgt.exists():
+                        shutil.rmtree(tgt, ignore_errors=True)
+                    shutil.copytree(item, tgt)
+                else:
+                    shutil.copy2(item, tgt)
+        else:
+            shutil.copy2(ep, out / "算力子端.exe")
+    else:
+        warns.append("未找到编译好的「算力子端.exe」，已先生成配置与启动脚本")
+
+    # 2) 拷贝 ffmpeg.exe（供子端显卡转竖屏 / 剪片尾使用）
+    ff = vertical.ffmpeg_path()
+    if ff and os.path.isfile(ff):
+        shutil.copy2(ff, out / "ffmpeg.exe")
+    else:
+        warns.append("未找到 ffmpeg.exe，请手动拷一份 ffmpeg.exe 放进子端目录")
+
+    # 3) 写入极简 worker.json（绝不包含任何企鹅号密钥！）
+    cfg = {
+        "master": master_addr,
+        "token": token,
+        "name": worker_name.strip() or "空置电脑",
+        "share_root": sr,
+        "max_vert": max(1, min(4, int(max_vert))),
+        "max_pub": max(1, min(6, int(max_pub))),
+        "low_priority": bool(low_priority),
+    }
+    (out / "worker.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 4) 写一份大白话说明
+    readme = (
+        f"【企鹅号算力子端 — {cfg['name']}】\n\n"
+        f"1. 本目录是纯后台算力子端，不含任何账号密钥、数据库或界面，离开主控台无法单独使用。\n"
+        f"2. 直接双击「算力子端.exe」即可静默在后台待命（无窗口），主控台里会立刻显示「{cfg['name']} · 空闲」。\n"
+        f"3. 如果这台电脑的共享盘盘符不是「{sr}」，用记事本打开 worker.json 改一下 share_root 保存重开即可。\n"
+        f"4. 不想让它跑时，在主控台「算力节点」里点「暂停」或「远程退出」即可。\n"
+        f"主控地址：{master_addr}\n"
+    )
+    (out / "使用说明.txt").write_text(readme, encoding="utf-8")
+    return str(out), warns
+
+
+class WorkerDialog(QDialog):
+    """驾驶舱风 · 算力节点管理弹窗。"""
+
+    def __init__(self, st, parent=None, on_saved=None):
+        super().__init__(parent)
+        self.st = st
+        self.on_saved = on_saved
+        self.setWindowTitle("算力节点 · 局域网子端派单")
+        self.resize(720, 600)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(12)
+
+        # 顶部驾驶舱结论条 + 主按钮
+        top = QFrame()
+        top.setObjectName("card")
+        tl = QVBoxLayout(top)
+        tl.setSpacing(6)
+        row1 = QHBoxLayout()
+        self.lab_hero = QLabel("正在读取算力节点…")
+        self.lab_hero.setStyleSheet("font-size:17px;font-weight:700;")
+        row1.addWidget(self.lab_hero, 1)
+        self.b_export = QPushButton("一键生成子端包…")
+        self.b_export.setObjectName("primary")
+        self.b_export.setMinimumHeight(34)
+        self.b_export.clicked.connect(self._export_bundle)
+        row1.addWidget(self.b_export)
+        tl.addLayout(row1)
+
+        self.lab_conn = QLabel("")
+        self.lab_conn.setObjectName("muted")
+        self.lab_conn.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        tl.addWidget(self.lab_conn)
+        root.addWidget(top)
+
+        # 模式与操作条
+        mrow = QHBoxLayout()
+        mrow.addWidget(QLabel("子端分工模式："))
+        self.c_mode = QComboBox()
+        self.c_mode.addItem("转竖屏 + 上传发布全包（推荐，网速/显卡全翻倍）", worker_hub.MODE_FULL)
+        self.c_mode.addItem("仅帮转竖屏，本机统一上传（公司共享总宽带时选这个）", worker_hub.MODE_TRANSCODE_ONLY)
+        cur_m = str(self.st.get("worker_mode") or worker_hub.MODE_FULL)
+        idx = self.c_mode.findData(cur_m)
+        if idx >= 0:
+            self.c_mode.setCurrentIndex(idx)
+        self.c_mode.currentIndexChanged.connect(self._save_mode)
+        mrow.addWidget(self.c_mode, 1)
+        self.b_refresh = QPushButton("刷新状态")
+        self.b_refresh.clicked.connect(self._refresh)
+        mrow.addWidget(self.b_refresh)
+        root.addLayout(mrow)
+
+        # 在线子端卡片区
+        g_nodes = QGroupBox("已连接的算力子端（每 5 秒心跳，失联 18 秒自动回收任务给本机）")
+        nl = QVBoxLayout(g_nodes)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.nodes_box = QWidget()
+        self.nodes_lay = QVBoxLayout(self.nodes_box)
+        self.nodes_lay.setSpacing(8)
+        self.nodes_lay.addStretch(1)
+        self.scroll.setWidget(self.nodes_box)
+        nl.addWidget(self.scroll)
+        root.addWidget(g_nodes, 2)
+
+        # 可展开的「按账号指定节点」设置
+        g_as = QGroupBox("按账号手动指定节点（默认全自动分摊给空闲显卡，想固定派给某台再改）")
+        al = QVBoxLayout(g_as)
+        self.assign_scroll = QScrollArea()
+        self.assign_scroll.setWidgetResizable(True)
+        self.assign_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.assign_scroll.setMaximumHeight(165)
+        self.assign_box = QWidget()
+        self.assign_form = QFormLayout(self.assign_box)
+        self.assign_combos: dict[str, QComboBox] = {}
+        self.assign_scroll.setWidget(self.assign_box)
+        al.addWidget(self.assign_scroll)
+        ar = QHBoxLayout()
+        b_all_auto = QPushButton("全部恢复自动分摊")
+        b_all_auto.clicked.connect(self._reset_assign)
+        ar.addWidget(b_all_auto)
+        ar.addStretch(1)
+        al.addLayout(ar)
+        root.addWidget(g_as, 1)
+
+        # 底部关闭
+        bot = QHBoxLayout()
+        bot.addStretch(1)
+        b_ok = QPushButton("关闭")
+        b_ok.clicked.connect(self.accept)
+        bot.addWidget(b_ok)
+        root.addLayout(bot)
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._refresh)
+        self._timer.start(3000)
+        self._refresh()
+
+    def _ensure_host_hint(self) -> tuple[bool, str]:
+        h = lansync.active_host()
+        _hn, ips = lansync.host_info()
+        ip = ips[0] if ips else "127.0.0.1"
+        port = (h.bound_port if h else int(self.st.get("lan_port") or lansync.DEFAULT_PORT))
+        tok = (h.token if h else str(self.st.get("lan_token") or ""))
+        if h is not None:
+            return True, f"主控监听中：{ip}:{port}  ·  配对码：{tok or '(未设)'}  ·  子端只领临时通行证，不存任何账号永久密钥"
+        return False, f"提示：当前未开启「局域网主机」模式（设置 → 局域网互通 切为「主机」即可接子端；地址 {ip}:{port}）"
+
+    def _clear_lay(self, lay):
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _refresh(self):
+        host_ok, hint = self._ensure_host_hint()
+        self.lab_conn.setText(hint)
+        hub = worker_hub.active_hub()
+        ws = hub.list_workers() if hub else []
+        online = [w for w in ws if w["online"]]
+        idle = [w for w in online if not w["paused"] and not w["busy_tasks"]]
+        if not host_ok:
+            self.lab_hero.setText("主控局域网服务未开启（去左下角「设置 → 局域网」选主机模式）")
+        elif not online:
+            self.lab_hero.setText("目前仅本机干活 · 还没有算力子端连进来")
+        else:
+            self.lab_hero.setText(f"{len(online)} 台算力子端在线（{len(idle)} 台空闲）· AI 助手会自动派单分担")
+
+        self._clear_lay(self.nodes_lay)
+        if not ws:
+            empty = QLabel("把「一键生成子端包」拷到空置电脑或同事电脑，双击「算力子端.exe」就会自动出现在这里。")
+            empty.setObjectName("muted")
+            empty.setWordWrap(True)
+            self.nodes_lay.addWidget(empty)
+        else:
+            for w in ws:
+                card = QFrame()
+                card.setObjectName("card")
+                cl = QHBoxLayout(card)
+                info_col = QVBoxLayout()
+                st_str = w["state"]
+                color = "#16a34a" if w["online"] and not w["paused"] else ("#d97706" if w["paused"] else "#94a3b8")
+                title = QLabel(f"<b>{w['name']}</b>  <span style='color:{color};font-weight:600;'>● {st_str}</span>  <span style='color:#888;'>({w['ip']})</span>")
+                info_col.addWidget(title)
+                s = w["stats"]
+                sub_txt = f"显卡：{w['gpu'] or '未知'} · 共享盘：{w['share_root'] or '-'} · 已帮转 {s.get('vert_ok', 0)} 条 / 帮发 {s.get('pub_ok', 0)} 条"
+                if w["busy_tasks"]:
+                    t0 = w["busy_tasks"][0]
+                    sub_txt += f"\n当前：[{t0['account']}] {t0['stage']} · {t0['title'][:22]}"
+                sub = QLabel(sub_txt)
+                sub.setObjectName("muted")
+                info_col.addWidget(sub)
+                cl.addLayout(info_col, 1)
+
+                wid = w["worker_id"]
+                if w["online"]:
+                    b_p = QPushButton("恢复派单" if w["master_paused"] else "暂停派单")
+                    b_p.clicked.connect(lambda _=False, _id=wid, _p=not w["master_paused"]: self._toggle_pause(_id, _p))
+                    cl.addWidget(b_p)
+                    b_q = QPushButton("远程退出")
+                    b_q.clicked.connect(lambda _=False, _id=wid, _n=w["name"]: self._shutdown_worker(_id, _n))
+                    cl.addWidget(b_q)
+                else:
+                    b_rm = QPushButton("移除记录")
+                    b_rm.clicked.connect(lambda _=False, _id=wid: self._remove_offline(_id))
+                    cl.addWidget(b_rm)
+                self.nodes_lay.addWidget(card)
+        self.nodes_lay.addStretch(1)
+        self._rebuild_assign(ws)
+
+    def _rebuild_assign(self, ws: list[dict]):
+        # 只在账号或子端名集合变化时重建下拉框，避免刷新打断用户操作
+        nicks = apiacc.nicks()
+        wnames = [w["name"] for w in ws if w.get("name")]
+        sig = (tuple(nicks), tuple(wnames))
+        if getattr(self, "_assign_sig", None) == sig:
+            return
+        self._assign_sig = sig
+        while self.assign_form.rowCount():
+            self.assign_form.removeRow(0)
+        self.assign_combos.clear()
+        cur_map = dict(self.st.get("worker_assign") or {})
+        for nk in nicks:
+            cb = QComboBox()
+            cb.addItem("自动分摊（空闲显卡自动领单）", "auto")
+            cb.addItem("仅本机", "local")
+            seen = {"auto", "local"}
+            for wn in wnames:
+                if wn not in seen:
+                    cb.addItem(f"优先派给：{wn}", wn)
+                    seen.add(wn)
+            cur = str(cur_map.get(nk) or "auto")
+            if cur not in seen:
+                cb.addItem(f"优先派给：{cur}（离线）", cur)
+            ix = cb.findData(cur)
+            if ix >= 0:
+                cb.setCurrentIndex(ix)
+            cb.currentIndexChanged.connect(lambda _=0, _nk=nk, _cb=cb: self._save_assign(_nk, str(_cb.currentData() or "auto")))
+            self.assign_combos[nk] = cb
+            self.assign_form.addRow(nk, cb)
+
+    def _save_mode(self):
+        self.st["worker_mode"] = str(self.c_mode.currentData() or worker_hub.MODE_FULL)
+        self.st.save()
+        if self.on_saved:
+            self.on_saved()
+
+    def _save_assign(self, nick: str, val: str):
+        m = dict(self.st.get("worker_assign") or {})
+        if val == "auto":
+            m.pop(nick, None)
+        else:
+            m[nick] = val
+        self.st["worker_assign"] = m
+        self.st.save()
+
+    def _reset_assign(self):
+        self.st["worker_assign"] = {}
+        self.st.save()
+        self._assign_sig = None
+        self._refresh()
+
+    def _toggle_pause(self, wid: str, paused: bool):
+        hub = worker_hub.active_hub()
+        if hub:
+            hub.set_master_pause(wid, paused)
+        self._refresh()
+
+    def _shutdown_worker(self, wid: str, name: str):
+        if QMessageBox.question(
+            self, "远程退出子端",
+            f"确定让「{name}」停止接单并退出后台程序吗？\n\n（已经在排队但还没跑的任务会自动收归本机；以后想用需在该电脑重新双击启动）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        hub = worker_hub.active_hub()
+        if hub:
+            hub.request_shutdown(wid)
+        self._refresh()
+
+    def _remove_offline(self, wid: str):
+        hub = worker_hub.active_hub()
+        if hub:
+            hub.remove_offline(wid)
+        self._refresh()
+
+    def _export_bundle(self):
+        name, ok = QInputDialog.getText(self, "生成子端部署包", "给这台子端起个好认的名字（如 空置电脑 / 同事A）：", text="空置电脑")
+        if not ok or not name.strip():
+            return
+        d = QFileDialog.getExistingDirectory(self, "选一个文件夹放子端包（可直接选桌面或 U 盘 / 共享盘）")
+        if not d:
+            return
+        target = os.path.join(d, f"企鹅算力子端-{name.strip()}")
+        try:
+            out_dir, warns = export_worker_bundle(self.st, target, worker_name=name.strip())
+        except Exception as e:
+            QMessageBox.warning(self, "生成失败", f"生成子端包失败：{e}")
+            return
+        msg = f"已生成纯后台子端包：\n{out_dir}\n\n拷到「{name.strip()}」上，双击「算力子端.exe」即可静默连入主控。"
+        if warns:
+            msg += "\n\n注意：\n· " + "\n· ".join(warns)
+        QMessageBox.information(self, "生成完成", msg)
+        try:
+            os.startfile(out_dir)
+        except OSError:
+            pass
