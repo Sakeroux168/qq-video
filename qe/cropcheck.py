@@ -75,18 +75,22 @@ def parse(raw: str) -> bool:
     return str(d.get("cut") or "") == "切断了"          # 不看 subtitle:它说没字幕也常是界面文字被切,照样算
 
 
-def check(path: str, ff: str, dur: float, key: str, stop=None, grab=None, asker=None) -> dict:
+def check(path: str, ff: str, dur: float, key: str, stop=None, grab=None, asker=None,
+          pre_frames: list | None = None) -> dict:
     """查一条:{"hits": [{"n": 几帧被切, "of": 看了几帧}]},没事 hits 空。有黑边的不问 AI。
-    grab(t) / asker(图):测试里换掉,绝不真问 AI。一帧都读不出来抛 OSError(不记成没问题)。"""
+    grab(t) / asker(图):测试里换掉,绝不真问 AI。pre_frames:远程子端已抽好的帧列表。一帧都读不出来抛 OSError(不记成没问题)。"""
     grab = grab or (lambda t: _frame(ff, path, t))
     asker = asker or (lambda im: ask(im, key))
-    ims = []
-    for f in POINTS:
-        if stop and stop():
-            raise OSError("停下了")
-        im = grab(dur * f)
-        if im is not None:
-            ims.append(im)
+    if pre_frames and grab is not None:
+        ims = list(pre_frames)
+    else:
+        ims = []
+        for f in POINTS:
+            if stop and stop():
+                raise OSError("停下了")
+            im = grab(dur * f)
+            if im is not None:
+                ims.append(im)
     if not ims:
         raise OSError("读不出画面")
     if sum(1 for im in ims if full_screen(im)) * 2 < len(ims):       # 大半帧有黑边:正常转的

@@ -153,13 +153,14 @@ class WorkerHub:
                     "self_paused": bool(info.get("paused", False)),
                     "master_paused": False,
                     "cmd": "",
-                    "max_vert": max(1, min(4, int(info.get("max_vert") or 1))),
+                    "max_vert": max(1, min(5, int(info.get("max_vert") or 3))),
                     "max_pub": max(1, min(6, int(info.get("max_pub") or 2))),
+                    "max_check": max(0, min(8, int(info.get("max_check") or 0))),
                     "last_seen": now,
                     "connected_at": now,
                     "consec_env_fail": 0,
                     "last_error": "",
-                    "stats": {"vert_ok": 0, "pub_ok": 0, "fail": 0},
+                    "stats": {"vert_ok": 0, "check_ok": 0, "pub_ok": 0, "fail": 0},
                 }
                 self._workers[wid] = w
                 changed = True
@@ -182,8 +183,10 @@ class WorkerHub:
                     w["consec_env_fail"] = 0
                     w["last_error"] = ""
                 w["share_ok"] = new_share_ok
-                w["max_vert"] = max(1, min(4, int(info.get("max_vert") or w["max_vert"])))
+                w["max_vert"] = max(1, min(5, int(info.get("max_vert") or w["max_vert"])))
                 w["max_pub"] = max(1, min(6, int(info.get("max_pub") or w["max_pub"])))
+                if "max_check" in info:
+                    w["max_check"] = max(0, min(8, int(info.get("max_check") or 0)))
                 w["self_paused"] = new_paused
                 w["last_seen"] = now
             cmd = w["cmd"]
@@ -235,13 +238,15 @@ class WorkerHub:
         now = time.time() if now is None else now
         return (now - float(w.get("last_seen") or 0)) <= HEARTBEAT_TIMEOUT and w.get("cmd") != "shutdown"
 
-    def _active_counts_locked(self, worker_id: str) -> tuple[int, int, list[dict]]:
-        vc = pc = 0
+    def _active_counts_locked(self, worker_id: str) -> tuple[int, int, int, list[dict]]:
+        vc = pc = cc = 0
         busy: list[dict] = []
         for t in self._tasks.values():
             if t.worker_id == worker_id and not t.done.is_set():
                 if t.kind in ("vertical", "outro_cut"):
                     vc += 1
+                elif t.kind in ("audio_check", "extract_frames"):
+                    cc += 1
                 else:
                     pc += 1
                 busy.append({
@@ -250,7 +255,7 @@ class WorkerHub:
                     "title": t.payload.get("title", ""),
                     "stage": t.stage,
                 })
-        return vc, pc, busy
+        return vc, pc, cc, busy
 
     def reap_dead_workers(self) -> int:
         """检查超时失联子端，自动回收其未完成的任务。"""
@@ -295,7 +300,7 @@ class WorkerHub:
         with self._lock:
             for wid, w in self._workers.items():
                 online = self._is_online_locked(w, now)
-                vc, pc, busy = self._active_counts_locked(wid)
+                vc, pc, cc, busy = self._active_counts_locked(wid)
                 paused = bool(w["self_paused"] or w["master_paused"])
                 share_ok = bool(w.get("share_ok", True))
                 if not online:
@@ -326,6 +331,7 @@ class WorkerHub:
                     "state": state,
                     "vert_busy": vc, "max_vert": w["max_vert"],
                     "pub_busy": pc, "max_pub": w["max_pub"],
+                    "check_busy": cc, "max_check": int(w.get("max_check") or 0),
                     "busy_tasks": busy,
                     "stats": dict(w["stats"]),
                     "last_seen_ago": round(max(0.0, now - float(w["last_seen"])), 1),
@@ -442,6 +448,8 @@ class WorkerHub:
                         w["last_error"] = ""
                         if slot.kind in ("vertical", "outro_cut"):
                             w["stats"]["vert_ok"] += 1
+                        elif slot.kind in ("audio_check", "extract_frames"):
+                            w["stats"]["check_ok"] = int(w["stats"].get("check_ok") or 0) + 1
                         else:
                             w["stats"]["pub_ok"] += 1
                     else:
@@ -487,11 +495,16 @@ class WorkerHub:
                 if pref not in ("", "auto"):
                     if wid != pref and w["name"] != pref and w["hostname"] != pref:
                         continue
-                vc, pc, _ = self._active_counts_locked(wid)
+                vc, pc, cc, _ = self._active_counts_locked(wid)
                 if kind in ("vertical", "outro_cut"):
                     if vc >= w["max_vert"]:
                         continue
                     load = vc / max(1, w["max_vert"])
+                elif kind in ("audio_check", "extract_frames"):
+                    mc = int(w.get("max_check") or 0)
+                    if mc <= 0 or cc >= mc:
+                        continue
+                    load = cc / mc
                 else:
                     if pc >= w["max_pub"]:
                         continue
@@ -505,6 +518,20 @@ class WorkerHub:
             tied = [wid for ld, wid in cands if ld == min_load]
             self._rr_idx = (self._rr_idx + 1) % len(tied)
             return tied[self._rr_idx]
+
+    def remote_vert_capacity(self) -> int:
+        return sum(
+            int(w.get("max_vert") or 1)
+            for w in self.list_workers()
+            if w.get("online") and not w.get("paused") and w.get("share_ok", True)
+        )
+
+    def remote_check_capacity(self) -> int:
+        return sum(
+            int(w.get("max_check") or 0)
+            for w in self.list_workers()
+            if w.get("online") and not w.get("paused") and w.get("share_ok", True)
+        )
 
     def worker_name(self, worker_id: str) -> str:
         with self._lock:
@@ -595,9 +622,79 @@ class WorkerHub:
         orig_rel = str(res.get("orig_rel") or "")
         out_abs = from_rel_path(out_rel, sr) if out_rel else ""
         orig_abs = from_rel_path(orig_rel, sr) if orig_rel else ""
-        if not out_abs or not os.path.isfile(out_abs):
+        if not out_abs:
+            raise WorkerLostError("子端转竖屏后共享盘找不到成品文件")
+        # SMB 局域网缓存偶发延迟 50~150ms，短重试几次避免误回退
+        for _ in range(5):
+            if os.path.isfile(out_abs):
+                break
+            time.sleep(0.15)
+        if not os.path.isfile(out_abs):
             raise WorkerLostError("子端转竖屏后共享盘找不到成品文件")
         return out_abs, orig_abs
+
+    def run_audio_check(
+        self,
+        st: dict,
+        video_path: str,
+        *,
+        dur: float = 0.0,
+        has_audio: bool | None = None,
+        account: str = "",
+        title: str = "",
+        worker_id: str,
+        stopped: Callable[[], bool] | None = None,
+        timeout: float = 90.0,
+    ) -> dict:
+        sr = common_share_root(st)
+        rel = to_rel_path(video_path, sr)
+        if not rel:
+            raise WorkerLostError("文件不在共享盘下")
+        res = self._submit_and_wait(
+            worker_id, "audio_check",
+            {"rel_path": rel, "dur": float(dur or 0.0), "has_audio": has_audio, "account": account, "title": title},
+            timeout=timeout, stopped=stopped,
+        )
+        if not res.get("ok") or not isinstance(res.get("res"), dict):
+            raise WorkerLostError(str(res.get("error") or "子端声音检查失败"))
+        return dict(res["res"])
+
+    def run_extract_frames(
+        self,
+        st: dict,
+        video_path: str,
+        *,
+        mode: str = "outro",
+        dur: float = 0.0,
+        account: str = "",
+        title: str = "",
+        worker_id: str,
+        stopped: Callable[[], bool] | None = None,
+        timeout: float = 90.0,
+    ) -> tuple[float, list]:
+        """让子端用 ffmpeg 抽帧返回压缩 JPEG，主机解码成 PIL.Image 列表（子端永不碰 AI Key）。"""
+        import base64
+        import io
+        from PIL import Image
+        sr = common_share_root(st)
+        rel = to_rel_path(video_path, sr)
+        if not rel:
+            raise WorkerLostError("文件不在共享盘下")
+        res = self._submit_and_wait(
+            worker_id, "extract_frames",
+            {"rel_path": rel, "mode": mode, "dur": float(dur or 0.0), "account": account, "title": title},
+            timeout=timeout, stopped=stopped,
+        )
+        if not res.get("ok") or not res.get("frames"):
+            raise WorkerLostError(str(res.get("error") or "子端抽帧失败"))
+        ims = []
+        for item in res["frames"]:
+            b64 = item.get("b64") or ""
+            if b64:
+                ims.append(Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB"))
+        if not ims:
+            raise WorkerLostError("子端抽帧为空")
+        return float(res.get("dur") or dur or 0.0), ims
 
     def run_outro_cut(
         self,

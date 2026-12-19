@@ -280,10 +280,10 @@ class ApiTab(QWidget):
         self._dup_ref: dict[int, str] = {}        # 内容指纹重复的那条“和谁一样”(放行确认框里给人看)
         self._cdup_cache_key = None               # (videos对象/未发路径列表/历史指纹版本号) → 避免 _update_sum 反复扫共享盘卡死 UI
         self._cdup_cache: dict[int, tuple[str, str]] = {}
-        self._dirty_groups: set[str] = set()      # 后台逐条检查/发布时攒 150ms 统一刷新分组与汇总，避免 400+ 条把主线程卡死
+        self._dirty_groups: set[str] = set()      # 后台逐条检查/发布时攒 600ms 统一刷新分组与汇总，避免 300+ 条把主线程卡死
         self._grp_timer = QTimer(self)
         self._grp_timer.setSingleShot(True)
-        self._grp_timer.setInterval(150)
+        self._grp_timer.setInterval(600)
         self._grp_timer.timeout.connect(self._flush_dirty_groups)
         self._sent_keys: dict = {}
         from qe import gamecheck, longcheck
@@ -2587,7 +2587,7 @@ class ApiTab(QWidget):
         from gui.sharp_worker import SharpWorker
         w = SharpWorker(self.videos, rows, self, want_sharp=want, crop_key=key, need_crop=self._crop_todo, asker=self.CROP_ASKER,
                         force=self._recheck_paths, outro_key=outro_key, need_outro=self._outro_todo, outro_asker=self.OUTRO_ASKER,
-                        skip=lambda v: self.busy(v.account), want_audio=want_audio)
+                        skip=lambda v: self.busy(v.account), want_audio=want_audio, st=self.st)
         w.one.connect(lambda i, w=w: self._sharp_row(w, i))
         w.finished.connect(lambda w=w: self._sharp_done(w))
         self.sharp_worker = w
@@ -2596,9 +2596,8 @@ class ApiTab(QWidget):
 
     def _sharp_row(self, w, i: int):
         if w.videos is self.videos and i in self.items:
-            self._fill(i)
-            self._crop_card()
-            self._outro_card()
+            self._fill(i, group=False)
+            self._schedule_sum(self.videos[i].account)
             self._check_timer.start()
 
     def _sharp_done(self, w):
@@ -2912,6 +2911,8 @@ class ApiTab(QWidget):
         for n in dirty:
             self._fill_group(n, update_sum=False)
         self._update_sum()
+        self._crop_card()
+        self._outro_card()
 
     def _on_row(self, job: Job, obj, t: str):
         if self._stale(job):
@@ -3294,6 +3295,13 @@ class ApiTab(QWidget):
         ff = vertical.ffmpeg_path()
         words = self.st.get("api_platform_words") or None
 
+        from qe import worker_hub as _wh_mod
+        _hub0 = _wh_mod.active_hub()
+        _rem_cap0 = _hub0.remote_vert_capacity() if _hub0 is not None else 0
+        # 有远程算力子端在线时，主机只留 1 路本地转码保丝滑，把大头压给空闲子端显卡（1 + 3 = 4 路并行）
+        _local_cap = 1 if _rem_cap0 >= 2 else 3
+        _local_sem = threading.Semaphore(_local_cap)
+
         def one(v, emit, stopped):
             from qe import omapi, worker_hub
             _hub = worker_hub.active_hub()
@@ -3315,24 +3323,73 @@ class ApiTab(QWidget):
                     emit(-1, f"「{v.title}」子端[{_rwname}]中断({we})，自动改由本机转")
                     new = ""
             if not new:
-                if not _take_encode_slot(emit, v, stopped):
+                if not _local_sem.acquire(timeout=0.05):
+                    # 本机槽忙时再看看子端是不是刚腾出空位
+                    _rwid2 = _hub.pick_worker(v.account, "vertical", self.st) if _hub is not None else None
+                    if _rwid2 and _hub is not None:
+                        _rwname = _hub.worker_name(_rwid2)
+                        emit(v, f"[{_rwname}]转竖屏中…")
+                        try:
+                            new, _orig = _hub.run_vertical(
+                                self.st, v.path, account=v.account, title=v.title,
+                                cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
+                                keep_orig=True, worker_id=_rwid2, stopped=stopped,
+                            )
+                        except omapi.Stopped:
+                            emit(v, "停下了,没转")
+                            return
+                        except worker_hub.WorkerLostError:
+                            new = ""
+                else:
+                    try:
+                        if not _take_encode_slot(emit, v, stopped):
+                            return
+                        emit(v, "转竖屏中…")
+                        try:
+                            new, _orig = vertical.to_vertical(
+                                v.path, ff, stop=stopped, keep_orig=True,
+                                cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
+                                out_subdir=vertical.VERT_DIR,
+                            )   # 用户 2026-12-10:保留原片，转好放同目录「竖屏」文件夹里发，发完一并归档
+                        except Exception as e:
+                            if stopped() or str(e) == "停下了":
+                                emit(v, "停下了,没转")
+                                return
+                            emit(v, "转竖屏失败")
+                            emit(-1, f"「{v.title}」转竖屏失败:{e}")
+                            return
+                        finally:
+                            ENCODE_SEM.release()
+                    finally:
+                        _local_sem.release()
+            if not new:
+                # 若上面子端也没空位，排队等本机槽
+                while not stopped() and not _local_sem.acquire(timeout=0.25):
+                    pass
+                if stopped():
+                    emit(v, "停下了,没转")
                     return
-                emit(v, "转竖屏中…")
                 try:
-                    new, _orig = vertical.to_vertical(
-                        v.path, ff, stop=stopped, keep_orig=True,
-                        cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
-                        out_subdir=vertical.VERT_DIR,
-                    )   # 用户 2026-12-10:保留原片，转好放同目录「竖屏」文件夹里发，发完一并归档
-                except Exception as e:
-                    if stopped() or str(e) == "停下了":
-                        emit(v, "停下了,没转")
+                    if not _take_encode_slot(emit, v, stopped):
                         return
-                    emit(v, "转竖屏失败")
-                    emit(-1, f"「{v.title}」转竖屏失败:{e}")
-                    return
+                    emit(v, "转竖屏中…")
+                    try:
+                        new, _orig = vertical.to_vertical(
+                            v.path, ff, stop=stopped, keep_orig=True,
+                            cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
+                            out_subdir=vertical.VERT_DIR,
+                        )
+                    except Exception as e:
+                        if stopped() or str(e) == "停下了":
+                            emit(v, "停下了,没转")
+                            return
+                        emit(v, "转竖屏失败")
+                        emit(-1, f"「{v.title}」转竖屏失败:{e}")
+                        return
+                    finally:
+                        ENCODE_SEM.release()
                 finally:
-                    ENCODE_SEM.release()
+                    _local_sem.release()
             v.path = new
             checks.check_one(v, words, ff)
             v.checks["converted"] = True
@@ -3355,12 +3412,8 @@ class ApiTab(QWidget):
                 emit(PROGRESS, f"转竖屏:已转 {k} / {len(target_vs)} 条" +
                      ("" if k == len(target_vs) else f" · 还要约 {max(1, round(left / 60))} 分钟" if left >= 60 else " · 马上好"))
             _hub = worker_hub.active_hub()
-            _rem_cap = sum(
-                int(w.get("max_vert") or 1)
-                for w in (_hub.list_workers() if _hub else [])
-                if w.get("online") and not w.get("paused") and w.get("share_ok", True)
-            )
-            with ThreadPoolExecutor(3 + _rem_cap) as ex:   # 本机最多 3 条(受 ENCODE_SEM 限)+ 远程子端显卡并行槽位
+            _rem_cap = _hub.remote_vert_capacity() if _hub is not None else 0
+            with ThreadPoolExecutor(_local_cap + _rem_cap) as ex:
                 list(ex.map(step, target_vs))
             return "转竖屏做完了"
         accs = {v.account for v in target_vs}

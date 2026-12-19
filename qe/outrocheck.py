@@ -236,11 +236,25 @@ def _save_shot(arr, k: int, card_idx: int, path: str, shot_dir: str) -> str:
     return str(dst)
 
 
-def check(path: str, ff: str, dur: float, key, stop=None, grab=None, asker=None, shot_dir: str = "") -> dict:
+def check(path: str, ff: str, dur: float, key, stop=None, grab=None, asker=None, shot_dir: str = "",
+          pre_frames: list | None = None) -> dict:
     """查一条:有求关注片尾返回 {"hits": [{"start", "dur", "cut", "kind", "reason"}], "shot": "..."};
-    没事返回 {"hits": []}。grab(t) / asker(grid):测试里换掉,绝不真问 AI。读不出来抛 OSError。"""
+    没事返回 {"hits": []}。grab(t) / asker(grid):测试里换掉,绝不真问 AI。
+    pre_frames: 远程算力子端已抽好的 4 张末尾 PIL.Image，95% 没片尾的视频直接零本地 ffmpeg 判定完！读不出来抛 OSError。"""
     import numpy as np
     asker = asker or (lambda im: ask(im, key))
+    ai_res = None
+    if pre_frames and grab is None:
+        w0, h0 = pre_frames[0].size
+        tw0 = 360 if h0 >= w0 else 480
+        th0 = max(60, int(round(h0 * tw0 / max(w0, 1))) // 2 * 2)
+        arr0 = np.stack([np.array(im.convert("RGB").resize((tw0, th0))) for im in pre_frames[:4]])
+        grid0 = make_grid(arr0, list(range(len(arr0))))
+        if stop and stop():
+            raise OSError("停下了")
+        ai_res = asker(grid0)
+        if not ai_res.get("found"):
+            return {"hits": []}
     if grab is not None:
         pts = tail_points(dur)
         ims = []
@@ -275,10 +289,13 @@ def check(path: str, ff: str, dur: float, key, stop=None, grab=None, asker=None,
             raise OSError("读不出画面")
 
     idx4 = pick_4(ts)
-    grid = make_grid(arr, idx4)
-    if stop and stop():
-        raise OSError("停下了")
-    res = asker(grid)
+    if ai_res is not None:
+        res = ai_res
+    else:
+        grid = make_grid(arr, idx4)
+        if stop and stop():
+            raise OSError("停下了")
+        res = asker(grid)
     if not res.get("found"):
         return {"hits": []}
 

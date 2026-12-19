@@ -806,12 +806,27 @@ def _check_video_issues(
             reasons.append("画面模糊")
 
     # 3) 字幕被裁（按设置 crop_check）
+    _whub_chk = deps.get("worker_hub") or worker_hub.active_hub()
     if flags.get("crop_check", True) and not (stopped and stopped()):
         cr_res = wmstore.CROP.get(v.path)
         if cr_res is None and (deps.get("crop_check_fn") or aiconf.vision(st).key):
             cr_fn = deps.get("crop_check_fn", cropcheck.check)
             try:
-                cr_res = wmstore.CROP.put(v.path, cr_fn(v.path, aiconf.vision(st), ff))
+                pre_c = None
+                if cr_fn is cropcheck.check and _whub_chk is not None:
+                    _w_c = _whub_chk.pick_worker(v.account, "extract_frames", st)
+                    if _w_c:
+                        try:
+                            _d_c, pre_c = _whub_chk.run_extract_frames(
+                                st, v.path, mode="crop", dur=float(c.get("dur") or 0),
+                                account=v.account, title=v.title, worker_id=_w_c, stopped=stopped,
+                            )
+                        except Exception:
+                            pre_c = None
+                if cr_fn is cropcheck.check and pre_c is not None:
+                    cr_res = wmstore.CROP.put(v.path, cropcheck.check(v.path, ff, float(c.get("dur") or 0) or 1.0, aiconf.vision(st), pre_frames=pre_c))
+                else:
+                    cr_res = wmstore.CROP.put(v.path, cr_fn(v.path, aiconf.vision(st), ff))
             except Exception:
                 cr_res = None
         if cr_res and wmstore.blocks(cr_res):
@@ -824,7 +839,21 @@ def _check_video_issues(
         if ou_res is None and (deps.get("outro_check_fn") or aiconf.vision(st).key):
             ou_fn = deps.get("outro_check_fn", outrocheck.check)
             try:
-                ou_res = wmstore.OUTRO.put(v.path, ou_fn(v.path, aiconf.vision(st), ff))
+                pre_o = None
+                if ou_fn is outrocheck.check and _whub_chk is not None:
+                    _w_o = _whub_chk.pick_worker(v.account, "extract_frames", st)
+                    if _w_o:
+                        try:
+                            _d_o, pre_o = _whub_chk.run_extract_frames(
+                                st, v.path, mode="outro", dur=float(c.get("dur") or 0),
+                                account=v.account, title=v.title, worker_id=_w_o, stopped=stopped,
+                            )
+                        except Exception:
+                            pre_o = None
+                if ou_fn is outrocheck.check and pre_o is not None:
+                    ou_res = wmstore.OUTRO.put(v.path, outrocheck.check(v.path, ff, float(c.get("dur") or 0) or 1.0, aiconf.vision(st), pre_frames=pre_o))
+                else:
+                    ou_res = wmstore.OUTRO.put(v.path, ou_fn(v.path, aiconf.vision(st), ff))
             except Exception:
                 ou_res = None
         if ou_res and wmstore.blocks(ou_res):
@@ -846,7 +875,21 @@ def _check_video_issues(
         if au_res is None:
             au_fn = deps.get("audio_check_fn", audiocheck.check)
             try:
-                au_res = audiocheck.STORE.put(v.path, au_fn(v.path, ff, has_audio=c.get("has_audio"), dur=c.get("dur")))
+                rem_au = None
+                if au_fn is audiocheck.check and _whub_chk is not None and c.get("has_audio") is not False:
+                    _w_a = _whub_chk.pick_worker(v.account, "audio_check", st)
+                    if _w_a:
+                        try:
+                            rem_au = _whub_chk.run_audio_check(
+                                st, v.path, dur=float(c.get("dur") or 0), has_audio=c.get("has_audio"),
+                                account=v.account, title=v.title, worker_id=_w_a, stopped=stopped,
+                            )
+                        except Exception:
+                            rem_au = None
+                if rem_au is not None:
+                    au_res = audiocheck.STORE.put(v.path, rem_au)
+                else:
+                    au_res = audiocheck.STORE.put(v.path, au_fn(v.path, ff, has_audio=c.get("has_audio"), dur=c.get("dur")))
             except Exception:
                 au_res = None
         if au_res and audiocheck.flagged(au_res):
@@ -1959,7 +2002,10 @@ def _run_impl(
     if trimmed_vs and not (stopped and stopped()):
         to_vert_fn = deps.get("to_vertical_fn", vertical.to_vertical)
         outro_cut_fn = deps.get("outro_cut_fn", outrocheck.cut)
-        vw = _adaptive_vert_workers(deps)
+        _wh0 = deps.get("worker_hub") or worker_hub.active_hub()
+        _rem_vcap = _wh0.remote_vert_capacity() if _wh0 is not None else 0
+        # 有算力子端在线时主机最多留 1 路本地转码保丝滑，主力由子端满载 3 路扛（1 + 3 = 4 路并行）
+        vw = 1 if (_rem_vcap >= 2 and not (deps and "vert_workers" in deps)) else _adaptive_vert_workers(deps)
         vert_sem = threading.Semaphore(vw)
         outro_sem = threading.Semaphore(2)
         p_lock = threading.Lock()

@@ -59,9 +59,10 @@ def export_worker_bundle(
     *,
     worker_name: str = "空置电脑",
     share_root: str = "",
-    max_vert: int = 2,
+    max_vert: int = 3,
     max_pub: int = 3,
-    low_priority: bool = True,
+    max_check: int = 4,
+    low_priority: bool = False,
 ) -> tuple[str, list[str]]:
     """一键生成绿色免安装子端目录（算力子端.exe + ffmpeg.exe + 自动填好 IP/配对码的 worker.json）。
     返回 (目标目录, 提醒列表)。"""
@@ -114,8 +115,9 @@ def export_worker_bundle(
         "name": worker_name.strip() or "空置电脑",
         "share_root": sr,
         "share_unc": share_unc,
-        "max_vert": max(1, min(4, int(max_vert))),
+        "max_vert": max(1, min(5, int(max_vert))),
         "max_pub": max(1, min(6, int(max_pub))),
+        "max_check": max(1, min(8, int(max_check))),
         "low_priority": bool(low_priority),
     }
     (out / "worker.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -285,7 +287,10 @@ class WorkerDialog(QDialog):
                 title = QLabel(f"<b>{w['name']}</b>  <span style='color:{color};font-weight:600;'>● {st_str}</span>  <span style='color:#888;'>({w['ip']})</span>")
                 info_col.addWidget(title)
                 s = w["stats"]
-                sub_txt = f"显卡：{w['gpu'] or '未知'} · 共享盘：{w['share_root'] or '-'} · 已帮转 {s.get('vert_ok', 0)} 条 / 帮发 {s.get('pub_ok', 0)} 条"
+                sub_txt = (
+                    f"显卡：{w['gpu'] or '未知'} · 共享盘：{w['share_root'] or '-'} · "
+                    f"已帮转 {s.get('vert_ok', 0)} / 帮查 {s.get('check_ok', 0)} / 帮发 {s.get('pub_ok', 0)}"
+                )
                 if w.get("last_error"):
                     sub_txt += f"\n异常：{w['last_error']}"
                 elif w["online"] and not share_ok:

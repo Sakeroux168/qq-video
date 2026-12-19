@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import base64
 import ctypes
 import hashlib
 import json
@@ -288,9 +289,10 @@ class WorkerNode:
         self._cfg_share_root = str(cfg.get("share_root") or r"X:\2企鹅号视频").strip()
         self._cfg_share_unc = str(cfg.get("share_unc") or "").strip()
         self.share_root, self.share_ok = resolve_share_root(self._cfg_share_root, self._cfg_share_unc)
-        self.max_vert = max(1, min(4, int(cfg.get("max_vert") or 2)))
+        self.max_vert = max(1, min(5, int(cfg.get("max_vert") or 3)))
         self.max_pub = max(1, min(6, int(cfg.get("max_pub") or 3)))
-        self.low_priority = bool(cfg.get("low_priority", True))
+        self.max_check = max(1, min(8, int(cfg.get("max_check") or 4)))
+        self.low_priority = bool(cfg.get("low_priority", False))
         self.ff = find_ffmpeg(str(cfg.get("ffmpeg") or ""))
         self.worker_id = str(cfg.get("worker_id") or "") or f"w_{socket.gethostname()}_{uuid.uuid4().hex[:6]}"
         self.gpu_label, self.has_nvenc = detect_gpu(self.ff)
@@ -298,6 +300,7 @@ class WorkerNode:
         self.stop_ev = threading.Event()
         self._vert_sem = threading.Semaphore(self.max_vert)
         self._pub_sem = threading.Semaphore(self.max_pub)
+        self._check_sem = threading.Semaphore(self.max_check)
         self._sess = requests.Session()
         self._sess.trust_env = False
         self._log_lock = threading.Lock()
@@ -641,12 +644,159 @@ class WorkerNode:
         finally:
             sess.close()
 
+    # ---------------- 原子任务 4: 声音检查（纯 ffmpeg volumedetect） ----------------
+    def _probe_media(self, path: str) -> dict:
+        out = {"dur": 0.0, "w": 0, "h": 0, "has_audio": None}
+        if not self.ff:
+            return out
+        try:
+            r = subprocess.run([self.ff, "-hide_banner", "-i", path], capture_output=True, timeout=20, creationflags=_NOWIN)
+            txt = (r.stderr or b"").decode("utf-8", "replace")
+        except Exception:
+            return out
+        m_d = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", txt)
+        if m_d:
+            out["dur"] = int(m_d.group(1)) * 3600 + int(m_d.group(2)) * 60 + float(m_d.group(3))
+        m_v = re.search(r"Stream #\S+.*?Video:.*?,\s*(\d{2,5})x(\d{2,5})", txt)
+        if m_v:
+            w, h = int(m_v.group(1)), int(m_v.group(2))
+            m_rot = re.search(r"rotate\s*:\s*(-?\d+)|rotation of\s*(-?[\d.]+)", txt, re.I)
+            if m_rot:
+                deg = abs(float(m_rot.group(1) or m_rot.group(2) or 0))
+                if int(round(deg)) % 180 == 90:
+                    w, h = h, w
+            out["w"], out["h"] = w, h
+        if re.search(r"Stream #\S+.*?Video:", txt):
+            out["has_audio"] = bool(re.search(r"Stream #\S+.*?Audio:", txt))
+        return out
+
+    def _do_audio_check(self, task: dict) -> dict:
+        src = safe_join(self.share_root, task.get("rel_path", ""))
+        if not src or not os.path.isfile(src):
+            return {"ok": False, "error": f"共享盘找不到原片:{task.get('rel_path')}"}
+        if not self.ff:
+            return {"ok": False, "error": "子端缺少 ffmpeg.exe"}
+        has_audio = task.get("has_audio")
+        dur = float(task.get("dur") or 0.0)
+        if has_audio is False:
+            return {"ok": True, "res": {"hits": [{"kind": "none"}]}}
+        if has_audio is None and dur <= 0:
+            info = self._probe_media(src)
+            dur = float(info.get("dur") or 0.0)
+            has_audio = info.get("has_audio")
+            if has_audio is False:
+                return {"ok": True, "res": {"hits": [{"kind": "none"}]}}
+
+        short_dur, win, silent_db = 24.0, 8.0, -50.0
+        if not dur or dur <= short_dur:
+            windows = [(0.0, short_dur)]
+        else:
+            windows = []
+            for f in (0.5, 0.15, 0.8):
+                s = round(max(0.0, min(dur - win, dur * f)), 2)
+                if not any(abs(s - x[0]) < 1.0 for x in windows):
+                    windows.append((s, win))
+
+        max_vol_re = re.compile(r"max_volume:\s*(-?[\d.]+|-inf)\s*dB", re.I)
+        has_vid_re = re.compile(r"Stream #\S+.*?Video:")
+        has_aud_re = re.compile(r"Stream #\S+.*?Audio:")
+        n_ok = 0
+        best_db = float("-inf")
+        for s_t, w_t in windows:
+            cmd = [
+                self.ff, "-hide_banner", "-nostats", "-ss", f"{s_t:.2f}", "-t", f"{w_t:.2f}",
+                "-i", src, "-vn", "-af", "volumedetect", "-f", "null", "-",
+            ]
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=60, creationflags=_NOWIN)
+                txt = (r.stderr or b"").decode("utf-8", "replace")
+            except Exception:
+                continue
+            m = max_vol_re.search(txt)
+            if m:
+                raw = m.group(1).lower()
+                db = float("-inf") if raw == "-inf" else float(raw)
+                n_ok += 1
+                if db > best_db:
+                    best_db = db
+                if db >= silent_db:
+                    return {"ok": True, "res": {"hits": []}}
+            elif "does not contain any stream" in txt or (has_vid_re.search(txt) and not has_aud_re.search(txt)):
+                return {"ok": True, "res": {"hits": [{"kind": "none"}]}}
+        if not n_ok:
+            return {"ok": False, "error": "读不出音频"}
+        hit: dict = {"kind": "silent"}
+        if best_db > float("-inf"):
+            hit["max_db"] = round(best_db, 1)
+        return {"ok": True, "res": {"hits": [hit]}}
+
+    # ---------------- 原子任务 5: 远端视频抽帧（供主机结尾检查/字幕被裁使用，子端零 AI 密钥） ----------------
+    def _do_extract_frames(self, task: dict) -> dict:
+        src = safe_join(self.share_root, task.get("rel_path", ""))
+        if not src or not os.path.isfile(src):
+            return {"ok": False, "error": f"共享盘找不到原片:{task.get('rel_path')}"}
+        if not self.ff:
+            return {"ok": False, "error": "子端缺少 ffmpeg.exe"}
+        mode = str(task.get("mode") or "outro")
+        dur = float(task.get("dur") or 0.0)
+        w = int(task.get("w") or 0)
+        h = int(task.get("h") or 0)
+        if dur <= 0 or w <= 0 or h <= 0:
+            info = self._probe_media(src)
+            dur = float(dur or info.get("dur") or 0.0)
+            w = int(w or info.get("w") or 0)
+            h = int(h or info.get("h") or 0)
+        if dur <= 0:
+            return {"ok": False, "error": "读不出视频时长"}
+
+        if mode == "crop":
+            pts = [round(max(0.05, dur * f), 2) for f in (0.03, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9)]
+            vf = "scale='if(gte(iw,ih),min(960,iw),-2)':'if(gte(iw,ih),-2,min(960,ih))'"
+        else:
+            # 与 qe/outrocheck.tail_points 完全一致
+            if dur <= 6.0:
+                pts = [round(max(0.05, dur * f), 2) for f in (0.25, 0.55, 0.78, 0.94)]
+            else:
+                pts = [round(max(0.05, dur + off), 2) for off in (-5.0, -3.0, -1.3, -0.35)]
+            tw = 360 if (h >= w and w > 0) else 480
+            vf = f"scale={tw}:-2"
+
+        frames = []
+        for t in pts:
+            cmd = [
+                self.ff, "-v", "error", "-ss", f"{max(0.0, t):.2f}", "-i", src,
+                "-frames:v", "1", "-vf", vf, "-q:v", "4", "-f", "image2pipe", "-vcodec", "mjpeg", "-",
+            ]
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=30, creationflags=_NOWIN)
+                data = r.stdout or b""
+                if not data and t >= dur - 0.6:
+                    r2 = subprocess.run(
+                        [self.ff, "-v", "error", "-sseof", "-0.15", "-i", src,
+                         "-frames:v", "1", "-vf", vf, "-q:v", "4", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+                        capture_output=True, timeout=30, creationflags=_NOWIN,
+                    )
+                    data = r2.stdout or b""
+                if data:
+                    frames.append({"t": t, "b64": base64.b64encode(data).decode("ascii")})
+            except Exception:
+                pass
+        if not frames:
+            return {"ok": False, "error": "读不出视频帧"}
+        return {"ok": True, "dur": dur, "w": w, "h": h, "frames": frames}
+
     def _run_task(self, task: dict):
         tid = task.get("task_id") or ""
         kind = task.get("kind") or ""
-        sem = self._vert_sem if kind in ("vertical", "outro_cut") else self._pub_sem
+        if kind in ("vertical", "outro_cut"):
+            sem = self._vert_sem
+        elif kind in ("audio_check", "extract_frames"):
+            sem = self._check_sem
+        else:
+            sem = self._pub_sem
         with sem:
-            self.log(f"接单 {kind} [{task.get('account','')}] {str(task.get('title',''))[:24]}")
+            if kind not in ("audio_check", "extract_frames"):
+                self.log(f"接单 {kind} [{task.get('account','')}] {str(task.get('title',''))[:24]}")
             try:
                 if kind == "vertical":
                     res = self._do_vertical(task)
@@ -654,11 +804,16 @@ class WorkerNode:
                     res = self._do_outro_cut(task)
                 elif kind == "publish_video":
                     res = self._do_publish(task)
+                elif kind == "audio_check":
+                    res = self._do_audio_check(task)
+                elif kind == "extract_frames":
+                    res = self._do_extract_frames(task)
                 else:
                     res = {"ok": False, "error": f"未知任务类型:{kind}"}
             except Exception as e:
                 res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-            self.log(f"交单 {kind} ok={res.get('ok')} {str(res.get('error') or res.get('article_id') or res.get('out_rel') or '')[:60]}")
+            if kind not in ("audio_check", "extract_frames") or not res.get("ok"):
+                self.log(f"交单 {kind} ok={res.get('ok')} {str(res.get('error') or res.get('article_id') or res.get('out_rel') or '')[:60]}")
             for _ in range(3):
                 try:
                     self._post_master("/worker/complete", {"worker_id": self.worker_id, "task_id": tid, "result": res}, timeout=20)
@@ -686,7 +841,8 @@ class WorkerNode:
                         "paused": self.paused,
                         "max_vert": self.max_vert,
                         "max_pub": self.max_pub,
-                        "version": "2",
+                        "max_check": self.max_check,
+                        "version": "3",
                     },
                     timeout=8,
                 )
@@ -714,7 +870,7 @@ class WorkerNode:
         self.log(f"纯后台子端启动: name={self.name} master={self.master} gpu={self.gpu_label} share={self.share_root}")
         hb = threading.Thread(target=self._heartbeat_loop, daemon=True, name="qe-wn-hb")
         hb.start()
-        pool = ThreadPoolExecutor(max_workers=self.max_vert + self.max_pub + 1)
+        pool = ThreadPoolExecutor(max_workers=self.max_vert + self.max_pub + self.max_check + 2)
         try:
             while not self.stop_ev.is_set():
                 if self.paused:
@@ -729,7 +885,7 @@ class WorkerNode:
                 except Exception:
                     self.stop_ev.wait(3.0)
                     continue
-                self.stop_ev.wait(0.8)
+                self.stop_ev.wait(0.25)
         finally:
             pool.shutdown(wait=True)
             self.log("纯后台子端已退出")
