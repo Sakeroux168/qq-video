@@ -3295,24 +3295,44 @@ class ApiTab(QWidget):
         words = self.st.get("api_platform_words") or None
 
         def one(v, emit, stopped):
-            if not _take_encode_slot(emit, v, stopped):
-                return
-            emit(v, "转竖屏中…")
-            try:
-                new, _orig = vertical.to_vertical(
-                    v.path, ff, stop=stopped, keep_orig=True,
-                    cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
-                    out_subdir=vertical.VERT_DIR,
-                )   # 用户 2026-12-10:保留原片，转好放同目录「竖屏」文件夹里发，发完一并归档
-            except Exception as e:
-                if stopped() or str(e) == "停下了":
+            from qe import omapi, worker_hub
+            _hub = worker_hub.active_hub()
+            _rwid = _hub.pick_worker(v.account, "vertical", self.st) if _hub is not None else None
+            new = ""
+            if _rwid and _hub is not None:
+                _rwname = _hub.worker_name(_rwid)
+                emit(v, f"[{_rwname}]转竖屏中…")
+                try:
+                    new, _orig = _hub.run_vertical(
+                        self.st, v.path, account=v.account, title=v.title,
+                        cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
+                        keep_orig=True, worker_id=_rwid, stopped=stopped,
+                    )
+                except omapi.Stopped:
                     emit(v, "停下了,没转")
                     return
-                emit(v, "转竖屏失败")
-                emit(-1, f"「{v.title}」转竖屏失败:{e}")
-                return
-            finally:
-                ENCODE_SEM.release()
+                except worker_hub.WorkerLostError as we:
+                    emit(-1, f"「{v.title}」子端[{_rwname}]中断({we})，自动改由本机转")
+                    new = ""
+            if not new:
+                if not _take_encode_slot(emit, v, stopped):
+                    return
+                emit(v, "转竖屏中…")
+                try:
+                    new, _orig = vertical.to_vertical(
+                        v.path, ff, stop=stopped, keep_orig=True,
+                        cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
+                        out_subdir=vertical.VERT_DIR,
+                    )   # 用户 2026-12-10:保留原片，转好放同目录「竖屏」文件夹里发，发完一并归档
+                except Exception as e:
+                    if stopped() or str(e) == "停下了":
+                        emit(v, "停下了,没转")
+                        return
+                    emit(v, "转竖屏失败")
+                    emit(-1, f"「{v.title}」转竖屏失败:{e}")
+                    return
+                finally:
+                    ENCODE_SEM.release()
             v.path = new
             checks.check_one(v, words, ff)
             v.checks["converted"] = True
@@ -3320,6 +3340,7 @@ class ApiTab(QWidget):
             emit(v, CLEAR)
 
         def fn(emit, stopped):
+            from qe import worker_hub
             t0, done, lock = time.time(), [0], threading.Lock()
             emit(PROGRESS, f"转竖屏:已转 0 / {len(target_vs)} 条…")
 
@@ -3333,11 +3354,17 @@ class ApiTab(QWidget):
                 left = (time.time() - t0) / k * (len(target_vs) - k)    # 老手试用:113 条转 7 分半,原来只写「转竖屏…」不知道还要多久
                 emit(PROGRESS, f"转竖屏:已转 {k} / {len(target_vs)} 条" +
                      ("" if k == len(target_vs) else f" · 还要约 {max(1, round(left / 60))} 分钟" if left >= 60 else " · 马上好"))
-            with ThreadPoolExecutor(3) as ex:          # 3 条一起转最快,重编码共用 ENCODE_SEM 最多 3 条
+            _hub = worker_hub.active_hub()
+            _rem_cap = sum(
+                int(w.get("max_vert") or 1)
+                for w in (_hub.list_workers() if _hub else [])
+                if w.get("online") and not w.get("paused") and w.get("share_ok", True)
+            )
+            with ThreadPoolExecutor(3 + _rem_cap) as ex:   # 本机最多 3 条(受 ENCODE_SEM 限)+ 远程子端显卡并行槽位
                 list(ex.map(step, target_vs))
             return "转竖屏做完了"
         accs = {v.account for v in target_vs}
-        self._start(fn, f"转竖屏:{self._who(rows)}(最多同时 3 条)", kind="vert", accounts=accs)
+        self._start(fn, f"转竖屏:{self._who(rows)}", kind="vert", accounts=accs)
 
     def run_blur(self, only: list[int] | None = None):
         """查到水印的糊掉(高级检查查出来的框、只糊出现的那几段)。原片挪进「水印原片」。"""
