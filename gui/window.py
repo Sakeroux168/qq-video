@@ -1040,10 +1040,17 @@ class MainWindow(QMainWindow):
         threading.Thread(target=_bg, daemon=True).start()
 
     def _on_lan_change(self, kinds):
-        self._update_lan_ui()
         kinds = list(kinds or [])
         if not kinds:
             return
+        # 算力子端心跳 / 接单 / 交单高频变化：只做 0.1ms 按钮文字刷新，绝不触发全页/全库刷新（防主界面卡死）
+        if "workers" in kinds:
+            if hasattr(self, "api_tab") and hasattr(self.api_tab, "_refresh_worker_badge"):
+                self.api_tab._refresh_worker_badge()
+            kinds = [k for k in kinds if k != "workers"]
+            if not kinds:
+                return
+        self._update_lan_ui()
         cur = self.stack.currentWidget()
         if cur is self.today:
             self.today.refresh(animate_=False)

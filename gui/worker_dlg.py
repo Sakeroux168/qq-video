@@ -34,6 +34,25 @@ def find_worker_exe() -> str:
     return ""
 
 
+def _unc_of_path(path: str) -> str:
+    """把 Windows 映射盘路径（如 X:\\2企鹅号视频）解析为真实 UNC（如 \\\\10.1.16.9\\文化8t2\\2企鹅号视频）。"""
+    if os.name != "nt" or not path:
+        return ""
+    drv, rest = os.path.splitdrive(os.path.normpath(path))
+    if not drv or drv.startswith("\\\\"):
+        return path if drv.startswith("\\\\") else ""
+    try:
+        import ctypes
+        buf_len = ctypes.c_ulong(512)
+        buf = ctypes.create_unicode_buffer(512)
+        rc = ctypes.windll.mpr.WNetGetConnectionW(drv, buf, ctypes.byref(buf_len))
+        if rc == 0 and buf.value:
+            return os.path.normpath(buf.value.rstrip("\\") + rest)
+    except Exception:
+        pass
+    return ""
+
+
 def export_worker_bundle(
     st,
     dst_dir: str,
@@ -88,11 +107,13 @@ def export_worker_bundle(
         warns.append("未找到 ffmpeg.exe，请手动拷一份 ffmpeg.exe 放进子端目录")
 
     # 3) 写入极简 worker.json（绝不包含任何企鹅号密钥！）
+    share_unc = _unc_of_path(sr)
     cfg = {
         "master": master_addr,
         "token": token,
         "name": worker_name.strip() or "空置电脑",
         "share_root": sr,
+        "share_unc": share_unc,
         "max_vert": max(1, min(4, int(max_vert))),
         "max_pub": max(1, min(6, int(max_pub))),
         "low_priority": bool(low_priority),
@@ -255,15 +276,25 @@ class WorkerDialog(QDialog):
                 cl = QHBoxLayout(card)
                 info_col = QVBoxLayout()
                 st_str = w["state"]
-                color = "#16a34a" if w["online"] and not w["paused"] else ("#d97706" if w["paused"] else "#94a3b8")
+                share_ok = bool(w.get("share_ok", True))
+                color = "#16a34a" if (w["online"] and not w["paused"] and share_ok) else (
+                    "#dc2626" if (w["online"] and (not share_ok or w.get("last_error"))) else (
+                        "#d97706" if w["paused"] else "#94a3b8"
+                    )
+                )
                 title = QLabel(f"<b>{w['name']}</b>  <span style='color:{color};font-weight:600;'>● {st_str}</span>  <span style='color:#888;'>({w['ip']})</span>")
                 info_col.addWidget(title)
                 s = w["stats"]
                 sub_txt = f"显卡：{w['gpu'] or '未知'} · 共享盘：{w['share_root'] or '-'} · 已帮转 {s.get('vert_ok', 0)} 条 / 帮发 {s.get('pub_ok', 0)} 条"
-                if w["busy_tasks"]:
+                if w.get("last_error"):
+                    sub_txt += f"\n异常：{w['last_error']}"
+                elif w["online"] and not share_ok:
+                    sub_txt += "\n异常：该电脑找不到共享盘目录，请检查共享盘是否已映射或在 worker.json 里修改 share_root"
+                elif w["busy_tasks"]:
                     t0 = w["busy_tasks"][0]
                     sub_txt += f"\n当前：[{t0['account']}] {t0['stage']} · {t0['title'][:22]}"
                 sub = QLabel(sub_txt)
+                sub.setWordWrap(True)
                 sub.setObjectName("muted")
                 info_col.addWidget(sub)
                 cl.addLayout(info_col, 1)

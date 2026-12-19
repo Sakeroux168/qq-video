@@ -4851,6 +4851,10 @@ class ApiTab(QWidget):
 
     def _on_lan_changed(self, kinds: list[str]):
         """局域网主机或另一台电脑刚发了 / 改了记录或设置:本页空闲时把数字和已发标记刷一下。"""
+        kinds = [k for k in (kinds or []) if k != "workers"]
+        if not kinds:
+            self._refresh_worker_badge()
+            return
         if self.busy():
             return
         if "settings" in kinds or "apiacc" in kinds:

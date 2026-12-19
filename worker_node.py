@@ -255,6 +255,28 @@ def file_hashes(path: str) -> tuple[int, str, str]:
     return size, md5.hexdigest(), sha.hexdigest()
 
 
+def resolve_share_root(cfg_root: str, cfg_unc: str = "") -> tuple[str, bool]:
+    """智能定位共享盘目录：
+    1) 优先用 worker.json 里的 share_root；
+    2) 若盘符不同（如主机是 X:\\2企鹅号视频，这台电脑映在 Z:\\2企鹅号视频），自动扫 D:..Z: 同名目录；
+    3) 若还没映射盘符，尝试直接走 share_unc（如 \\\\10.1.16.9\\文化8t2\\2企鹅号视频）。"""
+    sr = str(cfg_root or r"X:\2企鹅号视频").strip()
+    if sr and os.path.isdir(sr):
+        return sr, True
+    # 扫描 D:..Z: 找同名子目录（比如 \2企鹅号视频）
+    _drv, rest = os.path.splitdrive(os.path.normpath(sr)) if sr else ("", "")
+    rest_clean = rest.lstrip("\\/")
+    if os.name == "nt" and rest_clean:
+        for ch in "ZYXWVUTSRQPONMLKJIHGFED":
+            cand = f"{ch}:\\{rest_clean}"
+            if os.path.isdir(cand):
+                return cand, True
+    unc = str(cfg_unc or "").strip()
+    if unc and os.path.isdir(unc):
+        return unc, True
+    return sr, False
+
+
 class WorkerNode:
     def __init__(self, cfg: dict):
         self.master = str(cfg.get("master") or "").strip()
@@ -263,7 +285,9 @@ class WorkerNode:
         self.master = self.master.rstrip("/")
         self.token = str(cfg.get("token") or "").strip()
         self.name = str(cfg.get("name") or socket.gethostname() or "算力子端").strip()
-        self.share_root = str(cfg.get("share_root") or r"X:\2企鹅号视频").strip()
+        self._cfg_share_root = str(cfg.get("share_root") or r"X:\2企鹅号视频").strip()
+        self._cfg_share_unc = str(cfg.get("share_unc") or "").strip()
+        self.share_root, self.share_ok = resolve_share_root(self._cfg_share_root, self._cfg_share_unc)
         self.max_vert = max(1, min(4, int(cfg.get("max_vert") or 2)))
         self.max_pub = max(1, min(6, int(cfg.get("max_pub") or 3)))
         self.low_priority = bool(cfg.get("low_priority", True))
@@ -645,6 +669,11 @@ class WorkerNode:
     def _heartbeat_loop(self):
         while not self.stop_ev.is_set():
             try:
+                if not self.share_ok or not os.path.isdir(self.share_root):
+                    new_sr, new_ok = resolve_share_root(self._cfg_share_root, self._cfg_share_unc)
+                    if new_ok and (not self.share_ok or new_sr != self.share_root):
+                        self.log(f"自动定位到共享盘目录: {new_sr}")
+                    self.share_root, self.share_ok = new_sr, new_ok
                 r = self._post_master(
                     "/worker/heartbeat",
                     {
@@ -653,10 +682,11 @@ class WorkerNode:
                         "hostname": socket.gethostname(),
                         "gpu": self.gpu_label,
                         "share_root": self.share_root,
+                        "share_ok": self.share_ok,
                         "paused": self.paused,
                         "max_vert": self.max_vert,
                         "max_pub": self.max_pub,
-                        "version": "1",
+                        "version": "2",
                     },
                     timeout=8,
                 )

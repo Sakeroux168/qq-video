@@ -148,6 +148,7 @@ class WorkerHub:
                     "ip": remote_ip or str(info.get("ip") or ""),
                     "gpu": str(info.get("gpu") or ""),
                     "share_root": str(info.get("share_root") or ""),
+                    "share_ok": bool(info.get("share_ok", True)),
                     "version": str(info.get("version") or "1"),
                     "self_paused": bool(info.get("paused", False)),
                     "master_paused": False,
@@ -156,6 +157,8 @@ class WorkerHub:
                     "max_pub": max(1, min(6, int(info.get("max_pub") or 2))),
                     "last_seen": now,
                     "connected_at": now,
+                    "consec_env_fail": 0,
+                    "last_error": "",
                     "stats": {"vert_ok": 0, "pub_ok": 0, "fail": 0},
                 }
                 self._workers[wid] = w
@@ -163,7 +166,8 @@ class WorkerHub:
             else:
                 new_paused = bool(info.get("paused", False))
                 new_name = str(info.get("name") or w["name"]).strip()
-                if new_paused != w["self_paused"] or new_name != w["name"]:
+                new_share_ok = bool(info.get("share_ok", w.get("share_ok", True)))
+                if new_paused != w["self_paused"] or new_name != w["name"] or new_share_ok != w.get("share_ok", True):
                     changed = True
                 w["name"] = new_name
                 if info.get("hostname"):
@@ -174,6 +178,10 @@ class WorkerHub:
                     w["gpu"] = str(info["gpu"])
                 if info.get("share_root"):
                     w["share_root"] = str(info["share_root"])
+                if new_share_ok and not w.get("share_ok", True):
+                    w["consec_env_fail"] = 0
+                    w["last_error"] = ""
+                w["share_ok"] = new_share_ok
                 w["max_vert"] = max(1, min(4, int(info.get("max_vert") or w["max_vert"])))
                 w["max_pub"] = max(1, min(6, int(info.get("max_pub") or w["max_pub"])))
                 w["self_paused"] = new_paused
@@ -193,6 +201,9 @@ class WorkerHub:
                 return False
             w["master_paused"] = bool(paused)
             w["cmd"] = "pause" if paused else "resume"
+            if not paused:
+                w["consec_env_fail"] = 0
+                w["last_error"] = ""
         self._emit_change()
         return True
 
@@ -286,10 +297,13 @@ class WorkerHub:
                 online = self._is_online_locked(w, now)
                 vc, pc, busy = self._active_counts_locked(wid)
                 paused = bool(w["self_paused"] or w["master_paused"])
+                share_ok = bool(w.get("share_ok", True))
                 if not online:
                     state = "离线"
                 elif w.get("cmd") == "shutdown":
                     state = "关闭中"
+                elif not share_ok:
+                    state = "共享盘未连通"
                 elif paused:
                     state = "暂停"
                 elif busy:
@@ -303,6 +317,8 @@ class WorkerHub:
                     "ip": w["ip"],
                     "gpu": w["gpu"],
                     "share_root": w["share_root"],
+                    "share_ok": share_ok,
+                    "last_error": str(w.get("last_error") or ""),
                     "online": online,
                     "paused": paused,
                     "self_paused": w["self_paused"],
@@ -422,12 +438,22 @@ class WorkerHub:
                 ok = bool(res.get("ok"))
                 if w:
                     if ok:
+                        w["consec_env_fail"] = 0
+                        w["last_error"] = ""
                         if slot.kind in ("vertical", "outro_cut"):
                             w["stats"]["vert_ok"] += 1
                         else:
                             w["stats"]["pub_ok"] += 1
                     else:
                         w["stats"]["fail"] += 1
+                        err_s = str(res.get("error") or "")
+                        if any(k in err_s for k in ("共享盘找不到", "未找到 ffmpeg", "未找到视频")):
+                            w["consec_env_fail"] = int(w.get("consec_env_fail") or 0) + 1
+                            w["last_error"] = err_s[:120]
+                            # 连续 3 次找不到共享盘原片/ffmpeg → 自动熔断暂停，防止白派 80 次把主控拖卡
+                            if w["consec_env_fail"] >= 3 and not w["master_paused"]:
+                                w["master_paused"] = True
+                                w["last_error"] = f"连续找不到共享盘文件已自动暂停（请检查该电脑的共享盘映射或 worker.json）：{err_s[:80]}"
                 slot.result = dict(res)
                 slot.done.set()
                 changed = True
@@ -455,6 +481,8 @@ class WorkerHub:
                 if not self._is_online_locked(w, now):
                     continue
                 if w["self_paused"] or w["master_paused"]:
+                    continue
+                if not w.get("share_ok", True):
                     continue
                 if pref not in ("", "auto"):
                     if wid != pref and w["name"] != pref and w["hostname"] != pref:
