@@ -452,7 +452,12 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.st = st
         self._lan_sig = _LanSignal(self)
-        self._lan_sig.changed.connect(self._on_lan_change)
+        self._lan_pending: set[str] = set()
+        self._lan_coalesce = QTimer(self)
+        self._lan_coalesce.setSingleShot(True)
+        self._lan_coalesce.setInterval(250)
+        self._lan_coalesce.timeout.connect(self._flush_lan_change)
+        self._lan_sig.changed.connect(self._enqueue_lan_change)
         self._lan_bind_err = ""
         self._lan_init_err = ""
         self._lan_poll_busy = False
@@ -1039,8 +1044,28 @@ class MainWindow(QMainWindow):
                 self._lan_poll_busy = False
         threading.Thread(target=_bg, daemon=True).start()
 
+    def _enqueue_lan_change(self, kinds):
+        # 把 str 规范成 list（修复 HostServer._notify 传裸字符串 "workers" 被 list("workers") 拆成 ['w','o',...] 的严重卡死根因）
+        items = [kinds] if isinstance(kinds, str) else list(kinds or [])
+        if not items:
+            return
+        if all(k == "workers" for k in items):
+            if hasattr(self, "api_tab") and hasattr(self.api_tab, "_refresh_worker_badge"):
+                self.api_tab._refresh_worker_badge()
+            return
+        self._lan_pending.update(items)
+        if not self._lan_coalesce.isActive():
+            self._lan_coalesce.start()
+
+    def _flush_lan_change(self):
+        if not self._lan_pending:
+            return
+        kinds = list(self._lan_pending)
+        self._lan_pending.clear()
+        self._on_lan_change(kinds)
+
     def _on_lan_change(self, kinds):
-        kinds = list(kinds or [])
+        kinds = [kinds] if isinstance(kinds, str) else list(kinds or [])
         if not kinds:
             return
         # 算力子端心跳 / 接单 / 交单高频变化：只做 0.1ms 按钮文字刷新，绝不触发全页/全库刷新（防主界面卡死）

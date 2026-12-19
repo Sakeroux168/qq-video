@@ -438,7 +438,7 @@ class HostServer:
     def _notify(self, kind: str):
         if self.on_change:
             try:
-                self.on_change(kind)
+                self.on_change([kind] if isinstance(kind, str) else list(kind))
             except Exception:
                 pass
 

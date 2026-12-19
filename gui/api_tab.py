@@ -1262,7 +1262,8 @@ class ApiTab(QWidget):
         # 2026-12-13 性能修复：结果按未发文件列表缓存，避免 _build_tree / _reorder / 后台检查每条回调反复扫共享盘 X: 导致大批量切日期卡死！
         sent_fps = getattr(self, "_sent_fps", None)
         unsent_sig = tuple((i, v.account, v.path) for i, v in enumerate(self.videos) if not self._sent(i))
-        ckey = (id(self.videos), unsent_sig, id(sent_fps), len(sent_fps) if isinstance(sent_fps, dict) else 0)
+        fp_sig = (len(sent_fps), sum(len(x) for x in sent_fps.values())) if isinstance(sent_fps, dict) else (0, 0)
+        ckey = (id(self.videos), unsent_sig, fp_sig)
         if getattr(self, "_cdup_cache_key", None) != ckey:
             entries = [(i, v.account, v.path, v.title) for i, v in enumerate(self.videos) if not self._sent(i)]
             self._cdup_cache = find_content_dups(entries, sent_fps)
@@ -4929,9 +4930,10 @@ class ApiTab(QWidget):
         self.say(f"搬了 {n} 个号:" + "、".join(names))
         self.reload_dates()
 
-    def _on_lan_changed(self, kinds: list[str]):
+    def _on_lan_changed(self, kinds):
         """局域网主机或另一台电脑刚发了 / 改了记录或设置:本页空闲时把数字和已发标记刷一下。"""
-        kinds = [k for k in (kinds or []) if k != "workers"]
+        items = [kinds] if isinstance(kinds, str) else list(kinds or [])
+        kinds = [k for k in items if k != "workers"]
         if not kinds:
             self._refresh_worker_badge()
             return
@@ -4939,6 +4941,9 @@ class ApiTab(QWidget):
             return
         if "settings" in kinds or "apiacc" in kinds:
             self.load()
+            return
+        known = {"rec", "adjust", "wm", "ads", "crop", "outro", "sharp", "audio", "gamecheck", "titledate", "titleclean", "longcheck"}
+        if not any(k in known for k in kinds):
             return
         from qe import plan
         from qe.lansync import LanError
@@ -4967,7 +4972,8 @@ class ApiTab(QWidget):
             changed_rows = list(range(len(self.videos)))
         for i in changed_rows:
             if i in self.items:
-                self._fill(i)
-        self._load_sent_keys()
-        self._refresh_dups()
+                self._fill(i, group=False)
+        if "rec" in kinds:
+            self._load_sent_keys()
+            self._refresh_dups()
         self._update_sum()
