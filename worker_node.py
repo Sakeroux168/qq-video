@@ -57,7 +57,18 @@ def redact(s: str) -> str:
 
 
 def base_dir() -> Path:
+    # Nuitka --onefile 时 sys.executable 指向临时解压目录，真正的 exe 路径在 NUITKA_ONEFILE_BINARY / sys.argv[0]
+    onefile_bin = os.environ.get("NUITKA_ONEFILE_BINARY", "").strip()
+    if onefile_bin:
+        return Path(onefile_bin).resolve().parent
     if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        if sys.argv and sys.argv[0]:
+            try:
+                p = Path(sys.argv[0]).resolve().parent
+                if p.is_dir():
+                    return p
+            except OSError:
+                pass
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
@@ -705,7 +716,7 @@ def _acquire_single_instance() -> bool:
     if os.name != "nt":
         return True
     try:
-        m = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\QE_Compute_Worker_Node_Single")
+        m = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\QE_Compute_Worker_Node_Single")
         if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
             return False
         _acquire_single_instance._handle = m
@@ -717,12 +728,32 @@ def _acquire_single_instance() -> bool:
 def main():
     if not _acquire_single_instance():
         return
-    cfg_p = base_dir() / "worker.json"
+    bd = base_dir()
+    cfg_p = bd / "worker.json"
     if not cfg_p.is_file():
-        return
+        cwd_cfg = Path.cwd() / "worker.json"
+        if cwd_cfg.is_file():
+            cfg_p = cwd_cfg
+            bd = cwd_cfg.parent
+        else:
+            try:
+                (bd / "worker.log").write_text(
+                    f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 启动退出：未找到配置文件 {cfg_p}\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            return
     try:
         cfg = json.loads(cfg_p.read_text("utf-8-sig"))
-    except Exception:
+    except Exception as e:
+        try:
+            (bd / "worker.log").write_text(
+                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 启动退出：worker.json 解析失败({e})\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
         return
     node = WorkerNode(cfg)
     node.run_forever()

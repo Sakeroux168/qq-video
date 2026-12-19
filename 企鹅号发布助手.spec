@@ -10,6 +10,8 @@ datas = [
 ]
 if os.path.isfile('ffmpeg.exe'):
     datas.append(('ffmpeg.exe', '.'))
+if os.path.isfile('dist_worker/算力子端.exe'):
+    datas.append(('dist_worker/算力子端.exe', '算力子端'))
 binaries = []
 hiddenimports = (
     collect_submodules('qe')
