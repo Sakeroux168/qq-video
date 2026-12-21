@@ -8239,14 +8239,16 @@ def test_long_check_and_toggles(tmp: Path):
     for k in ("sharp_check", "crop_check", "outro_check", "audio_check"):
         st[k] = True
 
-    # 教育号页同样支持超10分钟标黄与放行
+    # 教育号页支持超 5 分钟标黄拦截、放行与一键打回（16 个号仍保持 10 分钟）
     st2 = Settings(tmp / "st_lc2.json")
     w = W.MainWindow(st2, Records(tmp / "rec_lc2.sqlite"))
-    w.videos = [F.Video(str(vfile), "超长课", "家长研习空间", "张", "11.26", dur=650.0)]
+    w.videos = [F.Video(str(vfile), "超长课", "家长研习空间", "张", "11.26", dur=350.0)]
     w.table.setRowCount(1)
     w._fill_row(0)
-    check("超过10分钟(10分50秒)" in w.table.item(0, 4).text() and bool(w._title_block(w.videos[0])),
-          f"教育号页超10分钟标黄拦截 -> {w.table.item(0, 4).text()}")
+    w._update_scope()
+    check("超过5分钟(5分50秒)" in w.table.item(0, 4).text() and bool(w._title_block(w.videos[0])),
+          f"教育号页超5分钟标黄拦截 -> {w.table.item(0, 4).text()}")
+    check(not w.b_long_back.isHidden() and "1 条" in w.b_long_back.text(), f"打回超5分钟按钮出现 -> {w.b_long_back.text()}")
     w.table.selectRow(0)
     w.set_long_ok(True)
     check(w.table.item(0, 4).text() == "还没发" and not w._title_block(w.videos[0]), f"教育号页放行成功 -> {w.table.item(0, 4).text()}")

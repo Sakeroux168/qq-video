@@ -594,6 +594,66 @@ class MainWindow(QMainWindow):
         self.b_recheck.hide()
         ck.addWidget(self.b_recheck)
         rv.addLayout(ck)
+
+        # 教育页双层分类筛选栏 + 搜标题（用户 2026-12-21：有问题一眼筛出来，不用往下滑着找）
+        self._edu_filter = "all"     # all / bad / ok / sent
+        self._edu_sub_filter = ""    # "" 或具体问题子分类键
+        fbar = QHBoxLayout()
+        fbar.setSpacing(6)
+        self._edu_seg_btns: dict[str, QPushButton] = {}
+        for k, label in (("all", "全部"), ("bad", "有问题"), ("ok", "能发"), ("sent", "已发")):
+            fb = QPushButton(label)
+            fb.setCheckable(True)
+            fb.setChecked(k == "all")
+            fb.setObjectName("seg")
+            fb.setFixedHeight(28)
+            fb.setCursor(Qt.CursorShape.PointingHandCursor)
+            fb.clicked.connect(lambda _c=False, key=k: self._set_edu_filter(key))
+            fbar.addWidget(fb)
+            self._edu_seg_btns[k] = fb
+        fbar.addStretch(1)
+        self.e_edu_find = QLineEdit()
+        self.e_edu_find.setPlaceholderText("搜标题…")
+        self.e_edu_find.setClearButtonEnabled(True)
+        self.e_edu_find.setFixedWidth(210)
+        self.e_edu_find.setFixedHeight(28)
+        self.e_edu_find.textChanged.connect(lambda _t="": self._apply_edu_filter())
+        fbar.addWidget(self.e_edu_find)
+        rv.addLayout(fbar)
+
+        self._edu_sub_wrap = QWidget()
+        sbar = QHBoxLayout(self._edu_sub_wrap)
+        sbar.setContentsMargins(0, 0, 0, 2)
+        sbar.setSpacing(6)
+        self._edu_sub_btns: dict[str, QPushButton] = {}
+        self._edu_sub_specs = [
+            ("no_cover", "缺封面"),
+            ("warn_cover", "封面待看"),
+            ("long", "超5分钟"),
+            ("dup", "重名"),
+            ("vert", "横屏要转"),
+            ("title_bad", "标题/备注异常"),
+            ("media_bad", "水印/片尾/模糊/无声"),
+            ("fail", "没摆成"),
+        ]
+        for sk, slabel in self._edu_sub_specs:
+            sb = QPushButton(slabel)
+            sb.setCheckable(True)
+            sb.setFixedHeight(24)
+            sb.setCursor(Qt.CursorShape.PointingHandCursor)
+            sb.setStyleSheet(
+                "QPushButton { padding: 0 10px; border-radius: 12px; font-size: 12px; "
+                "border: 1px solid rgba(217,119,6,0.45); background: rgba(217,119,6,0.10); }"
+                "QPushButton:checked { background: #d97706; color: #ffffff; border-color: #d97706; font-weight: 600; }"
+            )
+            sb.clicked.connect(lambda _c=False, key=sk: self._toggle_edu_sub_filter(key))
+            sb.hide()
+            sbar.addWidget(sb)
+            self._edu_sub_btns[sk] = sb
+        sbar.addStretch(1)
+        self._edu_sub_wrap.hide()
+        rv.addWidget(self._edu_sub_wrap)
+
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["标题(= 文件名)", "号", "员工", "封面", "状态", "检查"])
         self.table.verticalHeader().setVisible(False)
@@ -609,6 +669,7 @@ class MainWindow(QMainWindow):
         self.table.customContextMenuRequested.connect(self._table_menu)
         self.table.itemSelectionChanged.connect(self._check_line)
         self.table.itemSelectionChanged.connect(self._crop_button)
+        self.table.itemSelectionChanged.connect(self._long_button)
         self.table.itemSelectionChanged.connect(self._update_check_qq_btn)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -759,11 +820,15 @@ class MainWindow(QMainWindow):
         self.b_crop.setToolTip("影视号字幕被裁的:视频连封面挪进素材盘的「打回视频\\账号名」文件夹,你再跟同事说重新处理")
         self.b_crop.clicked.connect(self.crop_back)
         self.b_crop.hide()
+        self.b_long_back = QPushButton("打回超5分钟的")
+        self.b_long_back.setToolTip("教育视频超过 5 分钟的:视频连封面挪进素材盘的「打回视频\\账号名」文件夹并复制名单发同事重做(不真删)")
+        self.b_long_back.clicked.connect(self.long_back)
+        self.b_long_back.hide()
         self.b_outro = QPushButton("剪掉结尾")
         self.b_outro.setToolTip("结尾有求关注 / 别人账号 / 二维码的:先给你看截帧和剪切时间,确认后把那几秒剪掉;原片挪进旁边的「结尾原片」")
         self.b_outro.clicked.connect(self.cut_outro)
         self.b_outro.hide()
-        for b in (self.b_vert, self.b_wm, self.b_blur, self.b_dupname, self.b_check_qq, self.b_draft, self.b_crop, self.b_outro, self.b_review, self.b_allok):
+        for b in (self.b_vert, self.b_wm, self.b_blur, self.b_dupname, self.b_check_qq, self.b_draft, self.b_crop, self.b_long_back, self.b_outro, self.b_review, self.b_allok):
             tools.addWidget(b)
             if b is self.b_review:
                 tools.addWidget(help_dot("标黄"))
@@ -1756,6 +1821,66 @@ class MainWindow(QMainWindow):
         self.say(f"打回了 {len(done)} 条,在「{cropcheck.FOLDER}」文件夹里,名单也复制好了")
         self._load_tree()
 
+    def _long_rows(self, rows=None) -> list[int]:
+        """当前列表里超过 5 分钟且未放行、未发的教育视频行号。"""
+        from qe import longcheck
+        if not self.st.get("long_check", True):
+            return []
+        pool = range(len(self.videos)) if rows is None else rows
+        out = []
+        for r in pool:
+            if r >= len(self.videos):
+                continue
+            v = self.videos[r]
+            if self.rec.status_of(v.path):
+                continue
+            if longcheck.is_long(getattr(v, "dur", 0), edu=True) and not longcheck.store().ok(v.account, v.title):
+                out.append(r)
+        return out
+
+    def _long_button(self):
+        if not hasattr(self, "b_long_back"):
+            return
+        total = self._long_rows()
+        sel = self._long_rows({ix.row() for ix in self.table.selectedIndexes()})
+        self.b_long_back.setVisible(bool(total))
+        self.b_long_back.setText(f"打回超5分钟的 {len(sel) or len(total)} 条")
+
+    def long_back(self, only_rows: list[int] | None = None):
+        """打回超过 5 分钟的教育视频（连同名封面与封面子夹一起挪进「打回视频\\账号名」，名单复制进剪贴板）。"""
+        from qe import longcheck
+        if self.batch_id or (self.worker and self.worker.isRunning()):
+            return
+        if only_rows is not None:
+            rows = sorted(self._long_rows(only_rows))
+        else:
+            rows = sorted(self._long_rows({ix.row() for ix in self.table.selectedIndexes()}) or self._long_rows())
+        if not rows:
+            return
+        vs = [self.videos[r] for r in rows]
+        names = "\n".join(
+            f" · {v.title[:28]} ({longcheck.fmt_dur(getattr(v, 'dur', 0))})" for v in vs[:6]
+        ) + ("\n …" if len(vs) > 6 else "")
+        if not self._confirm(
+            "打回超长视频",
+            f"打回这 {len(vs)} 条超过 5 分钟的视频(连同名封面/封面子夹)?\n\n{names}\n\n"
+            "挪进素材盘的「打回视频\\账号名」文件夹,不会发、不删,同时把名单复制到剪贴板方便发给同事。",
+            "打回",
+        ):
+            return
+        done = []
+        for v in vs:
+            try:
+                cropcheck.send_back(v.path, cropcheck.back_dir(self.st["material_root"], v.account))
+                done.append((v.account, v.title, float(getattr(v, "dur", 0) or 0)))
+            except OSError as e:
+                self.say(f"「{v.title[:24]}」挪不动:{e.strerror or e}")
+        if done:
+            from PySide6.QtGui import QGuiApplication
+            QGuiApplication.clipboard().setText(longcheck.names_text(done, edu=True))
+        self.say(f"打回了 {len(done)} 条超 5 分钟视频,在「{cropcheck.FOLDER}」文件夹里,名单也复制好了")
+        self._load_tree()
+
     def set_crop_ok(self, ok: bool):
         from qe import wmstore
         for r in sorted({ix.row() for ix in self.table.selectedIndexes()}):
@@ -2000,7 +2125,9 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "lab_scope"):
             return
         self._crop_button()
+        self._long_button()
         self._outro_button()
+        self._apply_edu_filter()
         if not self.c_date.currentData():
             text, tip = PICK_DAY, ""
         elif not self.videos:
@@ -2103,12 +2230,13 @@ class MainWindow(QMainWindow):
                 m.addSeparator()
                 m.addAction("标题日期没问题(不是日期 / 就要发),能摆", lambda: self.set_title_date_ok(True))
         from qe import longcheck
-        if v0 is not None and not self.rec.status_of(v0.path) and longcheck.is_long(getattr(v0, "dur", 0)):
+        if v0 is not None and not self.rec.status_of(v0.path) and longcheck.is_long(getattr(v0, "dur", 0), edu=True):
             dur0 = getattr(v0, "dur", 0)
             m.addSeparator()
             if longcheck.store().ok(v0.account, v0.title):
-                m.addAction(f"超10分钟({longcheck.fmt_dur(dur0)}):先不摆", lambda: self.set_long_ok(False))
+                m.addAction(f"超5分钟({longcheck.fmt_dur(dur0)}):先不摆", lambda: self.set_long_ok(False))
             elif self.st.get("long_check", True):
+                m.addAction(f"打回超5分钟视频({longcheck.fmt_dur(dur0)})…", lambda: self.long_back([row]))
                 m.addAction(f"时长没问题({longcheck.fmt_dur(dur0)}),能摆", lambda: self.set_long_ok(True))
         wm = self.videos[row].wm if row < len(self.videos) else None
         if wm and wm.get("hits"):
@@ -2264,27 +2392,167 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _title_block(v) -> str:
-        """这条先不摆:标题带问题备注 / 有广告词 / 标题日期过期 / 超 10 分钟(2026-11-26)/ 字幕被裁 / 结尾求关注。"""
+        """这条先不摆:标题带问题备注 / 有广告词 / 标题日期过期 / 超 5 分钟(教育号 2026-12-21)/ 字幕被裁 / 结尾求关注。"""
         from qe import longcheck, titleclean, titledate, wmstore
         return titleclean.warn_remark_problem(v.title) or titleclean.ad_problem(v.account, v.title) or \
             titledate.problem(v.account, v.title) or \
-            longcheck.problem(v.account, v.title, getattr(v, "dur", 0)) or \
+            longcheck.problem(v.account, v.title, getattr(v, "dur", 0), edu=True) or \
             (cropcheck.TEXT if wmstore.blocks(getattr(v, "crop", None)) else "") or \
             (outrocheck.TEXT if wmstore.blocks(getattr(v, "outro", None)) else "")
 
     def set_long_ok(self, ok: bool):
-        """超过 10 分钟的视频确认能摆 / 改回先不摆(选中的一起标)。"""
+        """超过 5 分钟的视频确认能摆 / 改回先不摆(选中的一起标)。"""
         from qe import longcheck
         rows = sorted({ix.row() for ix in self.table.selectedIndexes()})
-        rows = [r for r in rows if r < len(self.videos) and longcheck.is_long(getattr(self.videos[r], "dur", 0))]
+        rows = [r for r in rows if r < len(self.videos) and longcheck.is_long(getattr(self.videos[r], "dur", 0), edu=True)]
         for r in rows:
             v = self.videos[r]
             longcheck.store().set(v.account, v.title, ok)
             self._fill_row(r)
         if rows:
-            self.say(f"{len(rows)} 条超长视频标成" + ("「时长没问题,能摆」" if ok else "「超10分钟,先不摆」"))
+            self.say(f"{len(rows)} 条超长视频标成" + ("「时长没问题,能摆」" if ok else "「超5分钟,先不摆」"))
         self._update_sum()
         self._update_scope()
+
+    # ---------------- 教育页双层分类筛选（用户 2026-12-21）----------------
+    def _edu_row_tags(self, i: int) -> tuple[str, set[str]]:
+        """返回第 i 行所属主类('sent'|'ready'|'bad'|'ok')与具体问题子标签集合。"""
+        from qe import longcheck, titleclean, titledate, wmstore
+        v = self.videos[i]
+        stt = self.rec.status_of(v.path)
+        if stt == "已发":
+            return "sent", set()
+        if stt == "摆好":
+            return "ready", set()
+        tags: set[str] = set()
+        note = self.row_note.get(v.path, "")
+        if note.startswith("没摆成"):
+            tags.add("fail")
+        # 封面问题：缺封面 vs 封面待看(标黄)
+        if (v.cover_kind or v.cover_why) and not v.cover:
+            tags.add("no_cover")
+        elif v.warn:
+            tags.add("warn_cover")
+        # 重名 / 重复文件 / 坏文件
+        if v.skip:
+            if self._is_dup(v) or v.skip in ("发过相同视频", "同批重复视频"):
+                tags.add("dup")
+            else:
+                tags.add("title_bad")
+        # 超 5 分钟
+        if longcheck.problem(v.account, v.title, getattr(v, "dur", 0), edu=True):
+            tags.add("long")
+        # 标题备注 / 广告词 / 日期不对 / 标题超 64 字
+        if (
+            titleclean.warn_remark_problem(v.title)
+            or titleclean.ad_problem(v.account, v.title)
+            or titledate.problem(v.account, v.title)
+            or len(v.title) > 64
+        ):
+            tags.add("title_bad")
+        # 横屏 / 偏方需要转竖屏
+        if getattr(v, "shape", ""):
+            tags.add("vert")
+        # 水印 / 字幕被裁 / 结尾求关注 / 模糊 / 无声
+        if (
+            wmstore.blocks(v.wm)
+            or wmstore.blocks(getattr(v, "crop", None))
+            or wmstore.blocks(getattr(v, "outro", None))
+            or sharp.flagged(getattr(v, "sharp", None))
+            or audiocheck.flagged(getattr(v, "audio", None))
+        ):
+            tags.add("media_bad")
+        return ("bad" if tags else "ok"), tags
+
+    def _set_edu_filter(self, key: str):
+        self._edu_filter = key
+        self._edu_sub_filter = ""
+        for k, b in self._edu_seg_btns.items():
+            b.setChecked(k == key)
+        for b in self._edu_sub_btns.values():
+            b.setChecked(False)
+        self._apply_edu_filter()
+
+    def _toggle_edu_sub_filter(self, key: str):
+        if self._edu_sub_filter == key:
+            self._edu_sub_filter = ""
+            self._edu_sub_btns[key].setChecked(False)
+        else:
+            self._edu_sub_filter = key
+            self._edu_filter = "bad"
+            for k, b in self._edu_seg_btns.items():
+                b.setChecked(k == "bad")
+            for k, b in self._edu_sub_btns.items():
+                b.setChecked(k == key)
+        self._apply_edu_filter()
+
+    def _apply_edu_filter(self):
+        if not hasattr(self, "_edu_seg_btns") or not hasattr(self, "table"):
+            return
+        n = len(self.videos)
+        q = self.e_edu_find.text().strip().lower() if hasattr(self, "e_edu_find") else ""
+        counts = {"all": n, "bad": 0, "ok": 0, "sent": 0}
+        sub_counts = {sk: 0 for sk, _ in self._edu_sub_specs}
+        row_info: list[tuple[str, set[str]]] = []
+        for i in range(n):
+            bucket, tags = self._edu_row_tags(i)
+            row_info.append((bucket, tags))
+            if bucket == "sent":
+                counts["sent"] += 1
+            elif bucket == "bad":
+                counts["bad"] += 1
+                for t in tags:
+                    if t in sub_counts:
+                        sub_counts[t] += 1
+            elif bucket == "ok":
+                counts["ok"] += 1
+
+        # 如果当前选中的细分类已经全部处理完归零，自动退回「有问题」或「全部」
+        if self._edu_sub_filter and sub_counts.get(self._edu_sub_filter, 0) == 0:
+            self._edu_sub_filter = ""
+            for b in self._edu_sub_btns.values():
+                b.setChecked(False)
+            if counts["bad"] == 0 and self._edu_filter == "bad":
+                self._edu_filter = "all"
+                for k, b in self._edu_seg_btns.items():
+                    b.setChecked(k == "all")
+
+        labels = {
+            "all": f"全部 {counts['all']}" if n else "全部",
+            "bad": f"有问题 {counts['bad']}" if counts["bad"] else "有问题 0",
+            "ok": f"能发 {counts['ok']}" if n else "能发",
+            "sent": f"已发 {counts['sent']}" if n else "已发",
+        }
+        for k, b in self._edu_seg_btns.items():
+            b.setText(labels[k])
+            b.setChecked(self._edu_filter == k)
+
+        any_sub = False
+        for sk, slabel in self._edu_sub_specs:
+            cnt = sub_counts.get(sk, 0)
+            btn = self._edu_sub_btns[sk]
+            btn.setVisible(cnt > 0)
+            if cnt > 0:
+                any_sub = True
+                btn.setText(f"{slabel} {cnt}")
+                btn.setChecked(self._edu_sub_filter == sk)
+        self._edu_sub_wrap.setVisible(any_sub)
+
+        flt = self._edu_filter
+        sflt = self._edu_sub_filter
+        for i, (bucket, tags) in enumerate(row_info):
+            if i >= self.table.rowCount():
+                break
+            show = True
+            if flt == "bad":
+                show = (bucket == "bad") and (not sflt or sflt in tags)
+            elif flt == "ok":
+                show = (bucket == "ok")
+            elif flt == "sent":
+                show = (bucket == "sent")
+            if show and q and q not in (self.videos[i].title or "").lower():
+                show = False
+            self.table.setRowHidden(i, not show)
 
     def set_title_date_ok(self, ok: bool):
         """标题日期认错了 / 就要发 → 能摆(选中的一起标)。"""
@@ -4039,7 +4307,7 @@ class MainWindow(QMainWindow):
         k_audio = QCheckBox("查有没有声音：没音轨或整条静音的标出来（只提醒，不拦发布）")
         k_audio.setChecked(bool(self.st.get("audio_check", True)))
         f_chk.addRow("", k_audio)
-        k_long = QCheckBox("查超过 10 分钟的视频：超过 10 分钟默认先不发，觉得可以发右键「时长没问题」放行")
+        k_long = QCheckBox("查超长视频：教育号超 5 分钟（支持打回）、16 个号超 10 分钟默认先不发，右键可放行")
         k_long.setChecked(bool(self.st.get("long_check", True)))
         f_chk.addRow("", k_long)
         from qe import vertical as _VERT
