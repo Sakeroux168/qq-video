@@ -2508,6 +2508,51 @@ class _AutopilotReportCard(QFrame):
                         row_btns.append((b2, "neutral"))
                         self._release_btns.append(b2)
 
+                    elif kind_c == "dup_file":
+                        rel_it = dict(clean_it, allow_dup_file=True)
+                        act_rel = {
+                            "label": f"放行重复文件并发布：{it['account']}《{it['title'][:14]}》",
+                            "kind": "override_publish",
+                            "payload": {"items": [rel_it], "day": self.rep.get("day_iso") or ""},
+                        }
+                        act_tr = {
+                            "label": f"移到重复删除：{it['account']}《{it['title'][:14]}》",
+                            "kind": "trash_issues",
+                            "payload": {"items": [clean_it], "day": self.rep.get("day_iso") or ""},
+                        }
+                        b_cmp = QPushButton("对比原片")
+                        b_cmp.setFixedHeight(26)
+                        b_cmp.setCursor(Qt.CursorShape.PointingHandCursor)
+                        b_cmp.clicked.connect(
+                            lambda _c=False, item=it, btn=b_cmp, a_rel=act_rel, a_tr=act_tr, p=vp:
+                                self._open_dup_compare(item, btn, a_rel, a_tr, p)
+                        )
+                        r3.addWidget(b_cmp, 0)
+                        row_btns.append((b_cmp, "soft_acc"))
+                        self._release_btns.append(b_cmp)
+
+                        b_ok = QPushButton("✓ 放行并直接发")
+                        b_ok.setFixedHeight(26)
+                        b_ok.setCursor(Qt.CursorShape.PointingHandCursor)
+                        b_ok.clicked.connect(
+                            lambda _c=False, a=act_rel, btn=b_ok, p=vp:
+                                self._clicked_issue_action(btn, a, [p], "已放行并直接发起发布")
+                        )
+                        r3.addWidget(b_ok, 0)
+                        row_btns.append((b_ok, "soft_ok"))
+                        self._release_btns.append(b_ok)
+
+                        b_tr = QPushButton("移到重复删除")
+                        b_tr.setFixedHeight(26)
+                        b_tr.setCursor(Qt.CursorShape.PointingHandCursor)
+                        b_tr.clicked.connect(
+                            lambda _c=False, a=act_tr, btn=b_tr, p=vp:
+                                self._clicked_issue_action(btn, a, [p], "✓ 已移入旁边的「重复删除」文件夹")
+                        )
+                        r3.addWidget(b_tr, 0)
+                        row_btns.append((b_tr, "neutral"))
+                        self._release_btns.append(b_tr)
+
                     elif kind_c == "corrupt":
                         b1 = QPushButton("移到重复删除")
                         b1.setFixedHeight(26)
@@ -2534,7 +2579,7 @@ class _AutopilotReportCard(QFrame):
                         bv.clicked.connect(lambda _c=False, p=vp: self._open_dir(p))
                         r3.addWidget(bv, 0)
                         row_btns.append((bv, "link"))
-                    else:
+                    elif kind_c != "dup_file":
                         bv = QPushButton("看原片")
                         bv.setFixedHeight(26)
                         bv.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2648,6 +2693,29 @@ class _AutopilotReportCard(QFrame):
         self.retheme()
         if self.on_action is not None:
             self.on_action(act)
+
+    def _open_dup_compare(self, it: dict, btn: QPushButton, act_rel: dict, act_tr: dict, vp: str):
+        from gui.dup_compare_dlg import DupCompareDialog, RESULT_RELEASE, RESULT_TRASH, resolve_ref_info
+        win = self.window()
+        st = getattr(win, "st", None)
+        rec = getattr(win, "rec", None)
+        acc = str(it.get("account") or "")
+        title = str(it.get("title") or "")
+        ref_info = resolve_ref_info(st, rec, acc, vp, it.get("dup_ref"))
+        dlg = DupCompareDialog(
+            account=acc,
+            cur_title=title,
+            cur_path=vp,
+            ref_info=ref_info,
+            release_label="不是重复，放行并直接发",
+            show_trash=True,
+            parent=self,
+        )
+        dlg.exec()
+        if dlg.action_result == RESULT_RELEASE:
+            self._clicked_issue_action(btn, act_rel, [vp], "已对比确认不是重复，放行并直接发起发布")
+        elif dlg.action_result == RESULT_TRASH:
+            self._clicked_issue_action(btn, act_tr, [vp], "✓ 已移入旁边的「重复删除」文件夹")
 
     def _open_shot(self, path: str):
         import os

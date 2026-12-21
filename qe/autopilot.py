@@ -1810,7 +1810,8 @@ def _run_impl(
     if cand_vs:
         _emit_task({"op": "phase", "stage_idx": 2, "label": "发前检查", "done": 0, "total": len(cand_vs), "unit": "条"}, deps)
     # 按视频文件内容指纹查重（头中尾各64KB，保留真正的集数 (2)/(3)，精准硬拦内容一模一样的副本且绝不自动改名重发）
-    content_dups = find_content_dups([(id(v), v.account, v.path, v.title) for v in cand_vs], sent_fps_by_acc)
+    cdup_detail: dict = {}
+    content_dups = find_content_dups([(id(v), v.account, v.path, v.title) for v in cand_vs], sent_fps_by_acc, detail=cdup_detail)
     dup_only_cands: list[tuple[apisrc.ApiVideo, str, bool, Any]] = []
     dup_count_by_acc: dict[str, int] = {}
     for idx, v in enumerate(cand_vs, 1):
@@ -1848,6 +1849,25 @@ def _run_impl(
             reasons.append(dup_reason)
         if reasons:
             sk_entry: dict[str, Any] = {"account": v.account, "title": v.title, "reasons": reasons, "path": v.path}
+            if cdup and id(v) in cdup_detail:
+                ref_info = dict(cdup_detail[id(v)])
+                if ref_info.get("kind") == "history":
+                    rp = ref_info.get("path") or ""
+                    if not (rp and os.path.isfile(rp)):
+                        try:
+                            from . import redo
+                            loc = redo.locate(st, {
+                                "account": v.account, "employee": "接口",
+                                "title": ref_info.get("title") or "",
+                                "date": ref_info.get("date") or "",
+                                "published_at": ref_info.get("published_at") or "",
+                                "path": rp,
+                            })
+                            if loc:
+                                ref_info["path"] = loc
+                        except Exception:
+                            pass
+                sk_entry["dup_ref"] = ref_info
             gw_one = gamecheck.alien(v.account, v.title)
             if gw_one:
                 sk_entry["alien_game"] = gw_one
@@ -2810,7 +2830,9 @@ def override_and_publish(
         if not nick or not path:
             rejected.append({"account": nick, "title": title, "why": "缺少账号或文件路径"})
             continue
-        if not is_overridable_item(it):
+        cls_it = classify_issue_item(it)
+        is_dup_release = (cls_it["kind"] == "dup_file" and bool(it.get("allow_dup_file")))
+        if not is_overridable_item(it) and not is_dup_release:
             rejected.append({"account": nick, "title": title, "why": "属于防重发或文件损坏红线，不可直接放行"})
             continue
         if not os.path.isfile(path):
@@ -2821,6 +2843,11 @@ def override_and_publish(
             continue
         seen_p.add(pk)
 
+        if is_dup_release:
+            try:
+                dupok.release(nick, title, True)
+            except Exception:
+                pass
         reasons_txt = " ".join(str(r) for r in (it.get("reasons") or []))
         # 写入各类检查放行标记（仅影响这条视频，下次扫描也不再重复拦）
         try:

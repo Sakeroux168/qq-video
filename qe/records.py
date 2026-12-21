@@ -59,10 +59,12 @@ def file_fp(path: str) -> str:
     return fp
 
 
-def find_content_dups(entries, sent_fps_by_acc: dict[str, dict[str, dict]] | None = None) -> dict:
+def find_content_dups(entries, sent_fps_by_acc: dict[str, dict[str, dict]] | None = None,
+                      detail: dict | None = None) -> dict:
     """按视频文件内容指纹查重（保留真正的集数 (2)/(3)，精准揪出字节一模一样的重复副本）：
     entries: [(key, account, path, title), ...] 按保留优先级排好序（排前面的保留，后面重复的标出）。
-    sent_fps_by_acc: {account: {fp: {'title': ..., 'path': ..., 'date': ...}}}。
+    sent_fps_by_acc: {account: {fp: {'title': ..., 'path': ..., 'date': ..., 'published_at': ...}}}。
+    detail: 可选出参 dict，填 {key: {'kind': 'history'|'batch', 'title': ..., 'path': ..., 'date': ..., 'published_at': ...}}。
     性能保护：先按文件大小预筛，只有大小撞上历史已发或本批 >=2 条同大小时才抽 192KB 算指纹，独一无二的视频 0 磁盘读！
     返回 {key: ('history'|'batch', matched_title)}。"""
     sent_fps_by_acc = sent_fps_by_acc or {}
@@ -110,12 +112,31 @@ def find_content_dups(entries, sent_fps_by_acc: dict[str, dict[str, dict]] | Non
         hist = (sent_fps_by_acc.get(acc) or {}).get(fp)
         if hist and pkey(hist.get("path") or "") != pkey(path):
             out[key] = ("history", str(hist.get("title") or ""))
+            if detail is not None:
+                detail[key] = {
+                    "kind": "history",
+                    "title": str(hist.get("title") or ""),
+                    "path": str(hist.get("path") or ""),
+                    "date": str(hist.get("date") or ""),
+                    "published_at": str(hist.get("published_at") or ""),
+                    "account": str(acc or ""),
+                }
             continue
         bk = (acc, fp)
         if bk in seen_batch:
-            out[key] = ("batch", seen_batch[bk][1])
+            b_path, b_title = seen_batch[bk]
+            out[key] = ("batch", b_title)
+            if detail is not None:
+                detail[key] = {
+                    "kind": "batch",
+                    "title": b_title,
+                    "path": b_path,
+                    "date": "",
+                    "published_at": "",
+                    "account": str(acc or ""),
+                }
             continue
-        seen_batch[bk] = (pkey(path), str(title or ""))
+        seen_batch[bk] = (str(path or ""), str(title or ""))
     return out
 
 _LOCK = threading.RLock()
@@ -293,17 +314,18 @@ class Records:
             if accs:
                 ph = ",".join("?" * len(accs))
                 cur = self.conn.execute(
-                    f"SELECT account, file_fp, title, date, path FROM posts WHERE status='已发' AND COALESCE(file_fp,'')!='' AND account IN ({ph})",
+                    f"SELECT account, file_fp, title, date, path, published_at FROM posts WHERE status='已发' AND COALESCE(file_fp,'')!='' AND account IN ({ph})",
                     accs,
                 )
             else:
                 cur = self.conn.execute(
-                    "SELECT account, file_fp, title, date, path FROM posts WHERE status='已发' AND COALESCE(file_fp,'')!=''"
+                    "SELECT account, file_fp, title, date, path, published_at FROM posts WHERE status='已发' AND COALESCE(file_fp,'')!=''"
                 )
-            for acc, fp, title, date_s, path_s in cur:
+            for acc, fp, title, date_s, path_s, pub_at in cur:
                 if acc and fp:
                     out.setdefault(str(acc), {}).setdefault(str(fp), {
-                        "title": str(title or ""), "date": str(date_s or ""), "path": str(path_s or ""),
+                        "title": str(title or ""), "date": str(date_s or ""),
+                        "path": str(path_s or ""), "published_at": str(pub_at or ""),
                     })
         return out
 

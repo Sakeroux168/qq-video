@@ -281,6 +281,7 @@ class ApiTab(QWidget):
         self._dup_ref: dict[int, str] = {}        # 内容指纹重复的那条“和谁一样”(放行确认框里给人看)
         self._cdup_cache_key = None               # (videos对象/未发路径列表/历史指纹版本号) → 避免 _update_sum 反复扫共享盘卡死 UI
         self._cdup_cache: dict[int, tuple[str, str]] = {}
+        self._cdup_detail: dict[int, dict] = {}
         self._cdup_pending = None
         self._cdup_gen = 0
         self._cdup_ready.connect(self._on_cdup_ready)
@@ -1277,12 +1278,15 @@ class ApiTab(QWidget):
             entries = [(i, v.account, v.path, v.title) for i, v in enumerate(self.videos) if not self._sent(i)]
             if not self.SHARP_CHECK:
                 # 单元测试环境同步跑，保证断言立即可见
-                self._cdup_cache = find_content_dups(entries, sent_fps)
+                det: dict = {}
+                self._cdup_cache = find_content_dups(entries, sent_fps, detail=det)
+                self._cdup_detail = det
                 self._cdup_cache_key = ckey
             else:
                 # 真实界面：若 videos 换了一整批（切日期/重读），先清掉旧批缓存，再交给后台防抖线程异步算
                 if getattr(self, "_cdup_cache_key", None) is None or self._cdup_cache_key[0] != ckey[0]:
                     self._cdup_cache = {}
+                    self._cdup_detail = {}
                 self._cdup_pending = (ckey, entries, sent_fps)
                 if not self._cdup_timer.isActive():
                     self._cdup_timer.start()
@@ -1311,20 +1315,26 @@ class ApiTab(QWidget):
 
         def _bg():
             from qe.records import find_content_dups
+            det: dict = {}
             try:
-                res = find_content_dups(entries, sent_fps)
+                res = find_content_dups(entries, sent_fps, detail=det)
             except Exception:
-                res = {}
+                res, det = {}, {}
             if gen == self._cdup_gen:
-                self._cdup_ready.emit(ckey, res)
+                self._cdup_ready.emit(ckey, (res, det))
 
         threading.Thread(target=_bg, daemon=True, name="qe-cdup").start()
 
-    def _on_cdup_ready(self, ckey, result: dict):
+    def _on_cdup_ready(self, ckey, payload):
         if id(self.videos) != ckey[0]:
             return
+        if isinstance(payload, tuple) and len(payload) == 2:
+            result, detail = payload
+        else:
+            result, detail = payload, {}
         old_cache = dict(self._cdup_cache)
         self._cdup_cache = dict(result or {})
+        self._cdup_detail = dict(detail or {})
         self._cdup_cache_key = ckey
         if old_cache != self._cdup_cache:
             self._refresh_dups()
@@ -2344,6 +2354,8 @@ class ApiTab(QWidget):
                 m.addSeparator()
             dup_rows = [r for r in (sel or ([i] if i != -1 else [])) if self._dups.get(r) in ("发过相同视频", "同批重复视频")]
             if dup_rows:
+                if i != -1 and self._dups.get(i) in ("发过相同视频", "同批重复视频"):
+                    m.addAction("对比原片…（看看是不是同一个）", lambda: self.compare_dup_file(i))
                 m.addAction(f"看过了,不是重复的,放行(选中 {len(dup_rows)} 条)", lambda: self.release_dup_file(dup_rows)).setEnabled(not acc_busy)
                 m.addSeparator()
             if i != -1:
@@ -3644,6 +3656,34 @@ class ApiTab(QWidget):
         self.say(f"{len(rows)} 条标题日期标成" + ("「没问题,能发」" if ok else "「过期了,先不发」"))
         self._update_sum()
         self._update_scope()
+
+    def compare_dup_file(self, row: int):
+        """并排对比当前视频和历史已发/同批重复原片，确认不是重复后可直接放行。"""
+        if not (0 <= row < len(self.videos)):
+            return
+        from gui.dup_compare_dlg import DupCompareDialog, RESULT_RELEASE, resolve_ref_info
+        from qe import dupok
+        v = self.videos[row]
+        det = (getattr(self, "_cdup_detail", None) or {}).get(row)
+        ref_hint = (self._dup_ref or {}).get(row, "")
+        ref_info = resolve_ref_info(self.st, self.rec, v.account, v.path, det, ref_title_hint=ref_hint)
+        dlg = DupCompareDialog(
+            account=v.account,
+            cur_title=v.title,
+            cur_path=v.path,
+            ref_info=ref_info,
+            release_label="不是重复，放行能发",
+            show_trash=False,
+            parent=self,
+        )
+        dlg.exec()
+        if dlg.action_result == RESULT_RELEASE:
+            dupok.release(v.account, v.title, True)
+            self._refresh_dups()
+            self._fill(row)
+            self.say(f"「{v.title[:28]}」已对比确认不是重复，放行能发")
+            self._update_sum()
+            self._update_scope()
 
     def release_dup_file(self, rows: list[int]):
         """「发过相同视频 / 同批重复视频」人看过确认不是重复的 → 放行(记住这个号 + 标题,以后不再按内容指纹拦)。"""
