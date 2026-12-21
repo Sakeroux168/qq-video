@@ -2421,6 +2421,17 @@ class _AutopilotReportCard(QFrame):
                         row_btns.append((b2, "soft_bad"))
                         self._release_btns.append(b2)
 
+                        b_cmp = QPushButton("对比原片")
+                        b_cmp.setFixedHeight(26)
+                        b_cmp.setCursor(Qt.CursorShape.PointingHandCursor)
+                        b_cmp.clicked.connect(
+                            lambda _c=False, item=it, btn=b_cmp, a_rel=act_rn1, a_tr=act_tr1, p=vp:
+                                self._open_dup_compare(item, btn, a_rel, a_tr, p, release_label="不是同一个，AI 改名并发布", done_note="已对比确认不是重复，已发起 AI 改名并发布")
+                        )
+                        r3.addWidget(b_cmp, 0)
+                        row_btns.append((b_cmp, "neutral"))
+                        self._release_btns.append(b_cmp)
+
                     elif kind_c == "retry":
                         b1 = QPushButton(cls.get("action_label") or "↻ 重试补发")
                         b1.setFixedHeight(26)
@@ -2694,7 +2705,10 @@ class _AutopilotReportCard(QFrame):
         if self.on_action is not None:
             self.on_action(act)
 
-    def _open_dup_compare(self, it: dict, btn: QPushButton, act_rel: dict, act_tr: dict, vp: str):
+    def _open_dup_compare(
+        self, it: dict, btn: QPushButton, act_rel: dict, act_tr: dict, vp: str,
+        *, release_label: str = "不是重复，放行并直接发", done_note: str = "已对比确认不是重复，放行并直接发起发布",
+    ):
         from gui.dup_compare_dlg import DupCompareDialog, RESULT_RELEASE, RESULT_TRASH, resolve_ref_info
         win = self.window()
         st = getattr(win, "st", None)
@@ -2707,13 +2721,13 @@ class _AutopilotReportCard(QFrame):
             cur_title=title,
             cur_path=vp,
             ref_info=ref_info,
-            release_label="不是重复，放行并直接发",
+            release_label=release_label,
             show_trash=True,
             parent=self,
         )
         dlg.exec()
         if dlg.action_result == RESULT_RELEASE:
-            self._clicked_issue_action(btn, act_rel, [vp], "已对比确认不是重复，放行并直接发起发布")
+            self._clicked_issue_action(btn, act_rel, [vp], done_note)
         elif dlg.action_result == RESULT_TRASH:
             self._clicked_issue_action(btn, act_tr, [vp], "✓ 已移入旁边的「重复删除」文件夹")
 

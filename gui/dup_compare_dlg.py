@@ -100,9 +100,10 @@ def resolve_ref_info(
     if not ref.get("title") and ref_title_hint:
         ref["title"] = str(ref_title_hint)
 
-    # 若还没拿到历史路径，按文件指纹或标题从 Records 里兜底反查一次
+    # 若还没拿到历史路径，先按文件指纹反查，再按同号规范标题反查（兼容「发过同名」与「发过相同视频」）
     if rec is not None and (not ref.get("path") or not ref.get("published_at")):
         try:
+            from qe import folders
             from qe.records import file_fp, pkey
             fp = file_fp(cur_path) if (cur_path and os.path.isfile(cur_path)) else ""
             if fp and hasattr(rec, "sent_fps_by_account"):
@@ -113,6 +114,21 @@ def resolve_ref_info(
                     ref["path"] = ref.get("path") or hit.get("path") or ""
                     ref["date"] = ref.get("date") or hit.get("date") or ""
                     ref["published_at"] = ref.get("published_at") or hit.get("published_at") or ""
+            if not ref.get("path") and hasattr(rec, "rows"):
+                want_t = folders.norm_name(ref.get("title") or os.path.splitext(os.path.basename(cur_path))[0])
+                if want_t:
+                    for r in reversed(rec.rows(account=account)):
+                        if r.get("status") != "已发":
+                            continue
+                        if pkey(r.get("path") or "") == pkey(cur_path):
+                            continue
+                        if folders.norm_name(r.get("title") or "") == want_t:
+                            ref.setdefault("kind", "history")
+                            ref["title"] = ref.get("title") or str(r.get("title") or "")
+                            ref["path"] = str(r.get("path") or "")
+                            ref["date"] = ref.get("date") or str(r.get("date") or "")
+                            ref["published_at"] = ref.get("published_at") or str(r.get("published_at") or "")
+                            break
         except Exception:
             pass
 
