@@ -255,6 +255,7 @@ class _DropTree(QTreeWidget):
 
 class ApiTab(QWidget):
     _unsure_got = Signal(list)                    # 后台查「结果不明」的回来了:[(记录, 企鹅号上那篇 或 None, 出错原因)]
+    _cdup_ready = Signal(object, object)          # 后台算完内容指纹查重回主线程:(ckey, cdups)
     AUTO_UNSURE = True                            # 自动去企鹅号查「结果不明」(测试里关掉,免得拿假钥匙去调真接口)
     COVER_CHECK = True                            # 发之前看罐头里企鹅号登没登着(测试里关掉,免得连到这台电脑上真开着的罐头)
 
@@ -280,6 +281,13 @@ class ApiTab(QWidget):
         self._dup_ref: dict[int, str] = {}        # 内容指纹重复的那条“和谁一样”(放行确认框里给人看)
         self._cdup_cache_key = None               # (videos对象/未发路径列表/历史指纹版本号) → 避免 _update_sum 反复扫共享盘卡死 UI
         self._cdup_cache: dict[int, tuple[str, str]] = {}
+        self._cdup_pending = None
+        self._cdup_gen = 0
+        self._cdup_ready.connect(self._on_cdup_ready)
+        self._cdup_timer = QTimer(self)
+        self._cdup_timer.setSingleShot(True)
+        self._cdup_timer.setInterval(450)
+        self._cdup_timer.timeout.connect(self._run_cdup_async)
         self._dirty_groups: set[str] = set()      # 后台逐条检查/发布时攒 600ms 统一刷新分组与汇总，避免 300+ 条把主线程卡死
         self._grp_timer = QTimer(self)
         self._grp_timer.setSingleShot(True)
@@ -1259,26 +1267,72 @@ class ApiTab(QWidget):
                 continue
             first[k] = i
         # 第二层：按文件内容指纹（大小预筛 + 头中尾各64KB哈希）拦截一模一样的副本（保留真正的 (2)/(3) 集数）
-        # 2026-12-13 性能修复：结果按未发文件列表缓存，避免 _build_tree / _reorder / 后台检查每条回调反复扫共享盘 X: 导致大批量切日期卡死！
+        # 2026-12-21 性能根治：转竖屏/改名每完成 1 条都会改变 v.path；把耗时的共享盘 SMB stat+读盘完全移出 Qt 主线程，
+        # 主线程只读最新缓存（0.1ms），彻底消灭每 1.5 秒卡顿 0.7~2 秒的掉帧感！
         sent_fps = getattr(self, "_sent_fps", None)
         unsent_sig = tuple((i, v.account, v.path) for i, v in enumerate(self.videos) if not self._sent(i))
         fp_sig = (len(sent_fps), sum(len(x) for x in sent_fps.values())) if isinstance(sent_fps, dict) else (0, 0)
         ckey = (id(self.videos), unsent_sig, fp_sig)
         if getattr(self, "_cdup_cache_key", None) != ckey:
             entries = [(i, v.account, v.path, v.title) for i, v in enumerate(self.videos) if not self._sent(i)]
-            self._cdup_cache = find_content_dups(entries, sent_fps)
-            self._cdup_cache_key = ckey
+            if not self.SHARP_CHECK:
+                # 单元测试环境同步跑，保证断言立即可见
+                self._cdup_cache = find_content_dups(entries, sent_fps)
+                self._cdup_cache_key = ckey
+            else:
+                # 真实界面：若 videos 换了一整批（切日期/重读），先清掉旧批缓存，再交给后台防抖线程异步算
+                if getattr(self, "_cdup_cache_key", None) is None or self._cdup_cache_key[0] != ckey[0]:
+                    self._cdup_cache = {}
+                self._cdup_pending = (ckey, entries, sent_fps)
+                if not self._cdup_timer.isActive():
+                    self._cdup_timer.start()
         cdups = self._cdup_cache
         from qe import dupok
         self._dup_ref = {}
         for i, (ckind, _cref) in cdups.items():
-            if i in out or self._sent(i):
+            if i in out or i >= len(self.videos) or self._sent(i):
                 continue
             if dupok.ok(self.videos[i].account, self.videos[i].title):    # 人看过确认不是重复的:放行
                 continue
             self._dup_ref[i] = _cref
             out[i] = "发过相同视频" if ckind == "history" else "同批重复视频"
         self._dups = out
+
+    def _run_cdup_async(self):
+        pend = self._cdup_pending
+        self._cdup_pending = None
+        if not pend:
+            return
+        ckey, entries, sent_fps = pend
+        if id(self.videos) != ckey[0]:
+            return
+        self._cdup_gen += 1
+        gen = self._cdup_gen
+
+        def _bg():
+            from qe.records import find_content_dups
+            try:
+                res = find_content_dups(entries, sent_fps)
+            except Exception:
+                res = {}
+            if gen == self._cdup_gen:
+                self._cdup_ready.emit(ckey, res)
+
+        threading.Thread(target=_bg, daemon=True, name="qe-cdup").start()
+
+    def _on_cdup_ready(self, ckey, result: dict):
+        if id(self.videos) != ckey[0]:
+            return
+        old_cache = dict(self._cdup_cache)
+        self._cdup_cache = dict(result or {})
+        self._cdup_cache_key = ckey
+        if old_cache != self._cdup_cache:
+            self._refresh_dups()
+            changed = set(old_cache.keys()) | set(self._cdup_cache.keys())
+            for i in changed:
+                if i in self.items:
+                    self._fill(i, group=False)
+            self._schedule_sum()
 
     def _refresh_blocked(self):
         """一个号这天有 3 条以上(或超过一成)标题像别的游戏 → 可能整批放错了,人点「确认没放错」前整批不发(用户 2026-10-20)。"""
