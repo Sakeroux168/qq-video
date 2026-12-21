@@ -1862,6 +1862,7 @@ def _run_impl(
                                 "date": ref_info.get("date") or "",
                                 "published_at": ref_info.get("published_at") or "",
                                 "path": rp,
+                                "moved_pkey": ref_info.get("moved_pkey") or "",
                             })
                             if loc:
                                 ref_info["path"] = loc

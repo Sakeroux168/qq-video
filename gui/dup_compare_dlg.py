@@ -100,8 +100,8 @@ def resolve_ref_info(
     if not ref.get("title") and ref_title_hint:
         ref["title"] = str(ref_title_hint)
 
-    # 若还没拿到历史路径，先按文件指纹反查，再按同号规范标题反查（兼容「发过同名」与「发过相同视频」）
-    if rec is not None and (not ref.get("path") or not ref.get("published_at")):
+    # 若还没拿到历史归档路径，先按文件指纹反查，再按同号规范标题反查（兼容「发过同名」与「发过相同视频」）
+    if rec is not None and (not ref.get("moved_pkey") or not ref.get("published_at") or not ref.get("note")):
         try:
             from qe import folders
             from qe.records import file_fp, pkey
@@ -110,11 +110,14 @@ def resolve_ref_info(
                 hit = (rec.sent_fps_by_account([account]).get(account) or {}).get(fp)
                 if hit and pkey(hit.get("path") or "") != pkey(cur_path):
                     ref.setdefault("kind", "history")
+                    ref.setdefault("match_by", "content")
                     ref["title"] = ref.get("title") or hit.get("title") or ""
                     ref["path"] = ref.get("path") or hit.get("path") or ""
+                    ref["moved_pkey"] = ref.get("moved_pkey") or hit.get("moved_pkey") or ""
                     ref["date"] = ref.get("date") or hit.get("date") or ""
                     ref["published_at"] = ref.get("published_at") or hit.get("published_at") or ""
-            if not ref.get("path") and hasattr(rec, "rows"):
+                    ref["note"] = ref.get("note") or hit.get("note") or ""
+            if (not ref.get("moved_pkey") and not (ref.get("path") and os.path.isfile(ref.get("path")))) and hasattr(rec, "rows"):
                 want_t = folders.norm_name(ref.get("title") or os.path.splitext(os.path.basename(cur_path))[0])
                 if want_t:
                     for r in reversed(rec.rows(account=account)):
@@ -124,17 +127,20 @@ def resolve_ref_info(
                             continue
                         if folders.norm_name(r.get("title") or "") == want_t:
                             ref.setdefault("kind", "history")
+                            ref.setdefault("match_by", "title")
                             ref["title"] = ref.get("title") or str(r.get("title") or "")
-                            ref["path"] = str(r.get("path") or "")
+                            ref["path"] = ref.get("path") or str(r.get("path") or "")
+                            ref["moved_pkey"] = ref.get("moved_pkey") or str(r.get("moved_pkey") or "")
                             ref["date"] = ref.get("date") or str(r.get("date") or "")
                             ref["published_at"] = ref.get("published_at") or str(r.get("published_at") or "")
+                            ref["note"] = ref.get("note") or str(r.get("note") or "")
                             break
         except Exception:
             pass
 
-    # 若历史原片发完已挪进归档，用 redo.locate 找回实际文件位置
+    # 若历史原片发完已挪进归档，用 redo.locate（依赖 moved_pkey）找回实际文件位置
     rp = str(ref.get("path") or "")
-    if st is not None and not (rp and os.path.isfile(rp)) and ref.get("title"):
+    if st is not None and not (rp and os.path.isfile(rp)) and (ref.get("moved_pkey") or ref.get("title")):
         try:
             loc = redo.locate(st, {
                 "account": account,
@@ -143,6 +149,7 @@ def resolve_ref_info(
                 "date": ref.get("date") or "",
                 "published_at": ref.get("published_at") or "",
                 "path": rp,
+                "moved_pkey": ref.get("moved_pkey") or "",
             })
             if loc and os.path.isfile(loc):
                 ref["path"] = loc
@@ -152,19 +159,53 @@ def resolve_ref_info(
     return ref
 
 
+def _fetch_online_cover(account: str, note: str) -> bytes:
+    """本地归档已被清理时，按记录里的 article_id 只读拉取企鹅号线上封面图做预览兜底。"""
+    import re
+    m = re.search(r"article_id=(\w+)", str(note or ""))
+    if not m or not account:
+        return b""
+    aid = m.group(1)
+    try:
+        import requests
+        from qe import apiacc, omapi
+        acc = next((a for a in apiacc.load() if a.get("nick") == account), None)
+        if not acc or not acc.get("client_id") or not acc.get("secret"):
+            return b""
+        cl = omapi.Client(acc["client_id"], apiacc.unseal(acc["secret"]))
+        raw = cl.article_info(aid) or {}
+        info = raw.get("article_info") if isinstance(raw.get("article_info"), dict) else raw
+        url = str((info or {}).get("article_imgurl") or (info or {}).get("img_url") or "").strip()
+        if not url:
+            return b""
+        s = requests.Session()
+        s.trust_env = False
+        r = s.get(url, timeout=8)
+        return r.content if (r.status_code == 200 and len(r.content) > 500) else b""
+    except Exception:
+        return b""
+
+
 class _ThumbLoader(QThread):
     loaded = Signal(str, dict, list)  # side ('left'|'right'), meta, [(label, jpeg_bytes)]
 
-    def __init__(self, left_path: str, right_path: str, parent=None):
+    def __init__(self, left_path: str, right_path: str, right_account: str = "", right_note: str = "", parent=None):
         super().__init__(parent)
         self.left_path = left_path
         self.right_path = right_path
+        self.right_account = right_account
+        self.right_note = right_note
 
     def run(self):
         ff = vertical.ffmpeg_path()
         m_l, f_l = _grab_three_frames(self.left_path, ff)
         self.loaded.emit("left", m_l, f_l)
         m_r, f_r = _grab_three_frames(self.right_path, ff)
+        if not m_r.get("exists") and self.right_note:
+            cov = _fetch_online_cover(self.right_account, self.right_note)
+            if cov:
+                m_r["online_cover"] = True
+                f_r = [("企鹅号线上封面", cov)]
         self.loaded.emit("right", m_r, f_r)
 
 
@@ -205,12 +246,15 @@ class DupCompareDialog(QDialog):
         root.addWidget(hero)
 
         is_batch = (self.ref_info.get("kind") == "batch")
+        match_by = str(self.ref_info.get("match_by") or "content")
         pub_s = str(self.ref_info.get("published_at") or self.ref_info.get("date") or "").strip()
-        sub_txt = (
-            f"账号：{account} · "
-            + ("本批文件夹里有两条字节完全相同的视频；" if is_batch else f"系统检测到与以前发过的视频内容指纹一致" + (f"（发于 {pub_s[:16]}）" if pub_s else "") + "；")
-            + "肉眼确认不是同一个的话，点下方按钮放行即可。"
-        )
+        if is_batch:
+            why_txt = "本批文件夹里有两条内容完全相同的视频；" if match_by == "content" else "本批文件夹里有两条标题相同的视频；"
+        elif match_by == "title":
+            why_txt = "系统检测到与以前发过的视频【标题相同】" + (f"（发于 {pub_s[:16]}）" if pub_s else "") + "；"
+        else:
+            why_txt = "系统检测到与以前发过的视频【文件内容指纹完全一致】" + (f"（发于 {pub_s[:16]}）" if pub_s else "") + "；"
+        sub_txt = f"账号：{account} · {why_txt}肉眼确认不是同一个的话，点下方按钮放行即可。"
         sub = QLabel(sub_txt)
         sub.setObjectName("muted")
         sub.setWordWrap(True)
@@ -276,7 +320,11 @@ class DupCompareDialog(QDialog):
         b_no.setFocus()
 
         # 后台异步抽帧，0ms 秒开弹窗不卡界面
-        self._loader = _ThumbLoader(self.cur_path, self.ref_path, self)
+        self._loader = _ThumbLoader(
+            self.cur_path, self.ref_path,
+            right_account=self.account, right_note=str(self.ref_info.get("note") or ""),
+            parent=self,
+        )
         self._loader.loaded.connect(self._on_loaded)
         self._loader.start()
 
@@ -375,6 +423,21 @@ class DupCompareDialog(QDialog):
         lb_meta = self.left_meta if side == "left" else self.right_meta
         thumbs = self.left_thumbs if side == "left" else self.right_thumbs
         if not meta.get("exists"):
+            if meta.get("online_cover") and frames:
+                lb_meta.setText("本地归档文件已被清理，已从企鹅号后台拉回线上封面供对比")
+                lbl, data = frames[0]
+                pm = QPixmap()
+                if data and pm.loadFromData(data):
+                    thumbs[0][0].setPixmap(pm.scaled(
+                        thumbs[0][0].width() - 4, thumbs[0][0].height() - 4,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    ))
+                    thumbs[0][1].setText(lbl)
+                for img, cap in thumbs[1:]:
+                    img.setText("本地已清理")
+                    cap.setText("-")
+                return
             lb_meta.setText("未找到本地视频文件")
             for img, _cap in thumbs:
                 img.setText("无本地文件")

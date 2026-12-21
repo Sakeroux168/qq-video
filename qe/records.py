@@ -115,10 +115,13 @@ def find_content_dups(entries, sent_fps_by_acc: dict[str, dict[str, dict]] | Non
             if detail is not None:
                 detail[key] = {
                     "kind": "history",
+                    "match_by": "content",
                     "title": str(hist.get("title") or ""),
                     "path": str(hist.get("path") or ""),
+                    "moved_pkey": str(hist.get("moved_pkey") or ""),
                     "date": str(hist.get("date") or ""),
                     "published_at": str(hist.get("published_at") or ""),
+                    "note": str(hist.get("note") or ""),
                     "account": str(acc or ""),
                 }
             continue
@@ -129,10 +132,13 @@ def find_content_dups(entries, sent_fps_by_acc: dict[str, dict[str, dict]] | Non
             if detail is not None:
                 detail[key] = {
                     "kind": "batch",
+                    "match_by": "content",
                     "title": b_title,
                     "path": b_path,
+                    "moved_pkey": "",
                     "date": "",
                     "published_at": "",
+                    "note": "",
                     "account": str(acc or ""),
                 }
             continue
@@ -314,18 +320,19 @@ class Records:
             if accs:
                 ph = ",".join("?" * len(accs))
                 cur = self.conn.execute(
-                    f"SELECT account, file_fp, title, date, path, published_at FROM posts WHERE status='已发' AND COALESCE(file_fp,'')!='' AND account IN ({ph})",
+                    f"SELECT account, file_fp, title, date, path, moved_pkey, published_at, note FROM posts WHERE status='已发' AND COALESCE(file_fp,'')!='' AND account IN ({ph})",
                     accs,
                 )
             else:
                 cur = self.conn.execute(
-                    "SELECT account, file_fp, title, date, path, published_at FROM posts WHERE status='已发' AND COALESCE(file_fp,'')!=''"
+                    "SELECT account, file_fp, title, date, path, moved_pkey, published_at, note FROM posts WHERE status='已发' AND COALESCE(file_fp,'')!=''"
                 )
-            for acc, fp, title, date_s, path_s, pub_at in cur:
+            for acc, fp, title, date_s, path_s, moved_pk, pub_at, note_s in cur:
                 if acc and fp:
                     out.setdefault(str(acc), {}).setdefault(str(fp), {
                         "title": str(title or ""), "date": str(date_s or ""),
-                        "path": str(path_s or ""), "published_at": str(pub_at or ""),
+                        "path": str(path_s or ""), "moved_pkey": str(moved_pk or ""),
+                        "published_at": str(pub_at or ""), "note": str(note_s or ""),
                     })
         return out
 
