@@ -7,12 +7,13 @@ Pure background helper (no UI, no external platform APIs, no credentials):
   - outro_cut: trim video tail and back up source
   - audio_check: volumedetect silence / missing-audio check
   - extract_frames: sample JPEG frames for remote inspection
-- Supports remote pause / resume / graceful shutdown via heartbeat.
+- Supports remote pause / resume / graceful shutdown / silent OTA binary update.
 """
 from __future__ import annotations
 
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -33,6 +34,7 @@ VERT_DIR = "竖屏"
 OUTRO_BAK_DIR = "结尾原片"
 FILTER = "[0:v]scale=1080:-2:flags=bicubic,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
 _NOWIN = 0x08000000 if os.name == "nt" else 0
+_NEWGRP = 0x00000200 if os.name == "nt" else 0
 _TOKEN_RE = re.compile(r"(token|secret|key)=[^&\s'\"]*", re.I)
 
 
@@ -40,9 +42,37 @@ def redact(s: str) -> str:
     return _TOKEN_RE.sub(r"\1=***", str(s or ""))
 
 
+def self_exe_path() -> Path | None:
+    """Return the real compiled .exe path on disk, or None when running as a .py script."""
+    onefile_bin = os.environ.get("NUITKA_ONEFILE_BINARY", "").strip()
+    if onefile_bin:
+        p = Path(onefile_bin).resolve()
+        if p.is_file() and p.suffix.lower() == ".exe":
+            return p
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        for cand in (sys.argv[0] if sys.argv else "", sys.executable):
+            if cand:
+                try:
+                    p = Path(cand).resolve()
+                    if p.is_file() and p.suffix.lower() == ".exe":
+                        return p
+                except OSError:
+                    pass
+    return None
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def base_dir() -> Path:
-    # Under Nuitka --onefile, sys.executable points to the temp extraction dir;
-    # the real binary path is in NUITKA_ONEFILE_BINARY / sys.argv[0].
+    ep = self_exe_path()
+    if ep is not None:
+        return ep.parent
     onefile_bin = os.environ.get("NUITKA_ONEFILE_BINARY", "").strip()
     if onefile_bin:
         return Path(onefile_bin).resolve().parent
@@ -218,9 +248,29 @@ class WorkerNode:
         self.max_check = max(1, min(8, int(cfg.get("max_check") or 4)))
         self.low_priority = bool(cfg.get("low_priority", False))
         self.ff = find_ffmpeg(str(cfg.get("ffmpeg") or ""))
-        self.worker_id = str(cfg.get("worker_id") or "") or f"w_{socket.gethostname()}_{uuid.uuid4().hex[:6]}"
+        id_seed = f"{socket.gethostname()}|{str(base_dir()).lower()}".encode("utf-8", "replace")
+        self.worker_id = str(cfg.get("worker_id") or "") or f"w_{socket.gethostname()}_{hashlib.sha1(id_seed).hexdigest()[:8]}"
+        self._self_exe = self_exe_path()
+        self.exe_sha256 = ""
+        if self._self_exe:
+            try:
+                self.exe_sha256 = file_sha256(self._self_exe)
+            except OSError:
+                self.exe_sha256 = ""
+            # Clean up leftover temp files from a previous silent update
+            for suf in (".bak", ".new"):
+                stale = self._self_exe.with_name(self._self_exe.name + suf)
+                try:
+                    if stale.is_file():
+                        stale.unlink()
+                except OSError:
+                    pass
         self.gpu_label, self.has_nvenc = detect_gpu(self.ff)
         self.paused = False
+        self._updating = False
+        self._update_lock = threading.Lock()
+        self._active_lock = threading.Lock()
+        self._active_tasks = 0
         self.stop_ev = threading.Event()
         self._vert_sem = threading.Semaphore(self.max_vert)
         self._check_sem = threading.Semaphore(self.max_check)
@@ -255,6 +305,147 @@ class WorkerNode:
             self._post_master("/worker/progress", {"worker_id": self.worker_id, "task_id": task_id, "stage": stage}, timeout=8)
         except Exception:
             pass
+
+    def _report_update(self, state: str, detail: str = ""):
+        try:
+            self._post_master(
+                "/worker/update_status",
+                {"worker_id": self.worker_id, "state": state, "detail": detail},
+                timeout=8,
+            )
+        except Exception:
+            pass
+
+    # ---------------- Silent OTA self-update (zero UI / zero console flash) ----------------
+    def _start_silent_update(self, meta: dict):
+        with self._update_lock:
+            if self._updating:
+                return
+            self._updating = True
+        threading.Thread(
+            target=self._run_silent_update,
+            args=(dict(meta or {}),),
+            daemon=True,
+            name="mw-upd",
+        ).start()
+
+    def _run_silent_update(self, meta: dict):
+        new_p: Path | None = None
+        try:
+            if not self._self_exe or not self._self_exe.is_file():
+                self._report_update("failed", "当前非编译版程序，无法自动替换")
+                self.log("update failed: not compiled exe")
+                with self._update_lock:
+                    self._updating = False
+                return
+
+            # 1) Wait for any active FFmpeg tasks to finish cleanly (no new tasks polled while _updating=True)
+            t_wait = time.time()
+            while time.time() - t_wait < 300:
+                with self._active_lock:
+                    busy = self._active_tasks
+                if busy <= 0:
+                    break
+                self._report_update("waiting", f"等待手里 {busy} 个任务做完…")
+                time.sleep(0.8)
+
+            # 2) Stream-download new binary from host and compute SHA-256 on the fly
+            self._report_update("downloading", "正在下载新版…")
+            self.log("update: downloading new binary")
+            new_p = self._self_exe.with_name(self._self_exe.name + ".new")
+            sess = requests.Session()
+            sess.trust_env = False
+            try:
+                r = sess.get(
+                    self.master + "/worker/binary",
+                    headers={"X-QE-Token": self.token},
+                    stream=True,
+                    timeout=(10, 120),
+                )
+                r.raise_for_status()
+                total = int(r.headers.get("Content-Length") or meta.get("size") or 0)
+                want_sha = str(meta.get("sha256") or r.headers.get("X-File-SHA256") or "").strip().lower()
+                h = hashlib.sha256()
+                got = 0
+                last_rep = 0.0
+                with open(new_p, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=256 * 1024):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        h.update(chunk)
+                        got += len(chunk)
+                        now = time.time()
+                        if total > 0 and now - last_rep >= 0.8:
+                            pct = min(99, int(got * 100 / total))
+                            self._report_update("downloading", f"正在下载新版 {pct}%")
+                            last_rep = now
+                got_sha = h.hexdigest().lower()
+            finally:
+                sess.close()
+
+            # 3) Verify SHA-256 strictly before touching the running binary
+            self._report_update("verifying", "正在校验文件指纹…")
+            if not want_sha or len(want_sha) != 64 or got_sha != want_sha:
+                raise RuntimeError("文件指纹校验不通过，已取消替换")
+            if not new_p.is_file() or new_p.stat().st_size < 100 * 1024:
+                raise RuntimeError("下载的新文件体积异常，已取消替换")
+
+            # 4) Spawn completely hidden detached PowerShell swapper (CREATE_NO_WINDOW + WindowStyle Hidden)
+            self._report_update("restarting", "校验通过，正在静默重启…")
+            self.log(f"update: verified sha={got_sha[:12]}, launching silent swapper")
+            bak_p = self._self_exe.with_name(self._self_exe.name + ".bak")
+            ps_script = (
+                "$ErrorActionPreference='SilentlyContinue';"
+                "$cur=$env:MC_UPD_CUR; $new=$env:MC_UPD_NEW; $bak=$env:MC_UPD_BAK; $dir=$env:MC_UPD_DIR; $oldPid=[int]$env:MC_UPD_PID;"
+                "for($i=0;$i -lt 120;$i++){ if(-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)){ break }; Start-Sleep -Milliseconds 200 };"
+                "Start-Sleep -Milliseconds 400;"
+                "Copy-Item -LiteralPath $cur -Destination $bak -Force;"
+                "$swapped=$false;"
+                "for($j=0;$j -lt 60;$j++){"
+                "  try { Move-Item -LiteralPath $new -Destination $cur -Force -ErrorAction Stop; $swapped=$true; break }"
+                "  catch { Start-Sleep -Milliseconds 250 }"
+                "};"
+                "if(-not $swapped){ Remove-Item -LiteralPath $new -Force };"
+                "Start-Process -FilePath $cur -WorkingDirectory $dir -WindowStyle Hidden;"
+            )
+            env = dict(os.environ)
+            env["MC_UPD_CUR"] = str(self._self_exe)
+            env["MC_UPD_NEW"] = str(new_p)
+            env["MC_UPD_BAK"] = str(bak_p)
+            env["MC_UPD_DIR"] = str(self._self_exe.parent)
+            env["MC_UPD_PID"] = str(os.getpid())
+            subprocess.Popen(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle", "Hidden",
+                    "-ExecutionPolicy", "Bypass",
+                    "-Command", ps_script,
+                ],
+                cwd=str(self._self_exe.parent),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=_NOWIN | _NEWGRP,
+            )
+            # Trigger clean exit so the swapper can overwrite minecraft.exe and relaunch it
+            self.stop_ev.set()
+        except Exception as e:
+            if new_p is not None:
+                try:
+                    if new_p.is_file():
+                        new_p.unlink()
+                except OSError:
+                    pass
+            msg = str(e)[:120]
+            self.log(f"update failed: {msg}")
+            self._report_update("failed", msg)
+            with self._update_lock:
+                self._updating = False
 
     # ---------------- Task 1: GPU vertical transcode ----------------
     def _do_vertical(self, task: dict) -> dict:
@@ -506,30 +697,36 @@ class WorkerNode:
         tid = task.get("task_id") or ""
         kind = task.get("kind") or ""
         sem = self._vert_sem if kind in ("vertical", "outro_cut") else self._check_sem
-        with sem:
-            if kind not in ("audio_check", "extract_frames"):
-                self.log(f"start {kind} {str(task.get('title',''))[:24]}")
-            try:
-                if kind == "vertical":
-                    res = self._do_vertical(task)
-                elif kind == "outro_cut":
-                    res = self._do_outro_cut(task)
-                elif kind == "audio_check":
-                    res = self._do_audio_check(task)
-                elif kind == "extract_frames":
-                    res = self._do_extract_frames(task)
-                else:
-                    res = {"ok": False, "error": f"unsupported task: {kind}"}
-            except Exception as e:
-                res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-            if kind not in ("audio_check", "extract_frames") or not res.get("ok"):
-                self.log(f"done {kind} ok={res.get('ok')} {str(res.get('error') or res.get('out_rel') or '')[:60]}")
-            for _ in range(3):
+        with self._active_lock:
+            self._active_tasks += 1
+        try:
+            with sem:
+                if kind not in ("audio_check", "extract_frames"):
+                    self.log(f"start {kind} {str(task.get('title',''))[:24]}")
                 try:
-                    self._post_master("/worker/complete", {"worker_id": self.worker_id, "task_id": tid, "result": res}, timeout=20)
-                    break
-                except Exception:
-                    time.sleep(2)
+                    if kind == "vertical":
+                        res = self._do_vertical(task)
+                    elif kind == "outro_cut":
+                        res = self._do_outro_cut(task)
+                    elif kind == "audio_check":
+                        res = self._do_audio_check(task)
+                    elif kind == "extract_frames":
+                        res = self._do_extract_frames(task)
+                    else:
+                        res = {"ok": False, "error": f"unsupported task: {kind}"}
+                except Exception as e:
+                    res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+                if kind not in ("audio_check", "extract_frames") or not res.get("ok"):
+                    self.log(f"done {kind} ok={res.get('ok')} {str(res.get('error') or res.get('out_rel') or '')[:60]}")
+                for _ in range(3):
+                    try:
+                        self._post_master("/worker/complete", {"worker_id": self.worker_id, "task_id": tid, "result": res}, timeout=20)
+                        break
+                    except Exception:
+                        time.sleep(2)
+        finally:
+            with self._active_lock:
+                self._active_tasks = max(0, self._active_tasks - 1)
 
     def _heartbeat_loop(self):
         while not self.stop_ev.is_set():
@@ -545,6 +742,7 @@ class WorkerNode:
                         "worker_id": self.worker_id,
                         "name": self.name,
                         "hostname": socket.gethostname(),
+                        "pid": os.getpid(),
                         "gpu": self.gpu_label,
                         "share_root": self.share_root,
                         "share_ok": self.share_ok,
@@ -552,7 +750,9 @@ class WorkerNode:
                         "max_vert": self.max_vert,
                         "max_pub": 0,
                         "max_check": self.max_check,
-                        "version": "4",
+                        "exe_sha256": self.exe_sha256,
+                        "can_update": bool(self._self_exe),
+                        "version": "5",
                     },
                     timeout=8,
                 )
@@ -563,6 +763,9 @@ class WorkerNode:
                 elif cmd == "resume":
                     self.paused = False
                     self.log("cmd: resume")
+                elif cmd == "update":
+                    self.log("cmd: update")
+                    self._start_silent_update(r.get("update") or {})
                 elif cmd == "shutdown":
                     self.log("cmd: shutdown")
                     self.stop_ev.set()
@@ -577,14 +780,14 @@ class WorkerNode:
             return
         if self.low_priority:
             set_low_priority()
-        self.log(f"started: name={self.name} master={self.master} gpu={self.gpu_label} share={self.share_root}")
+        self.log(f"started: name={self.name} master={self.master} gpu={self.gpu_label} sha={self.exe_sha256[:10]} share={self.share_root}")
         hb = threading.Thread(target=self._heartbeat_loop, daemon=True, name="mw-hb")
         hb.start()
         pool = ThreadPoolExecutor(max_workers=self.max_vert + self.max_check + 2)
         try:
             while not self.stop_ev.is_set():
-                if self.paused:
-                    self.stop_ev.wait(1.5)
+                if self.paused or self._updating:
+                    self.stop_ev.wait(1.0)
                     continue
                 try:
                     r = self._post_master("/worker/poll", {"worker_id": self.worker_id}, timeout=12)
@@ -614,6 +817,18 @@ def _acquire_single_instance() -> bool:
     return True
 
 
+def _release_single_instance():
+    if os.name != "nt":
+        return
+    h = getattr(_acquire_single_instance, "_handle", None)
+    if h:
+        try:
+            ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            pass
+        _acquire_single_instance._handle = None
+
+
 def _find_config(bd: Path) -> tuple[Path | None, Path]:
     for d in (bd, Path.cwd()):
         for name in ("config.json", "worker.json"):
@@ -626,30 +841,33 @@ def _find_config(bd: Path) -> tuple[Path | None, Path]:
 def main():
     if not _acquire_single_instance():
         return
-    bd = base_dir()
-    cfg_p, cfg_dir = _find_config(bd)
-    if cfg_p is None:
-        try:
-            (bd / "run.log").write_text(
-                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] exit: config.json not found in {bd}\n",
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
-        return
     try:
-        cfg = json.loads(cfg_p.read_text("utf-8-sig"))
-    except Exception as e:
+        bd = base_dir()
+        cfg_p, cfg_dir = _find_config(bd)
+        if cfg_p is None:
+            try:
+                (bd / "run.log").write_text(
+                    f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] exit: config.json not found in {bd}\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            return
         try:
-            (cfg_dir / "run.log").write_text(
-                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] exit: failed to parse {cfg_p.name} ({e})\n",
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
-        return
-    node = WorkerNode(cfg)
-    node.run_forever()
+            cfg = json.loads(cfg_p.read_text("utf-8-sig"))
+        except Exception as e:
+            try:
+                (cfg_dir / "run.log").write_text(
+                    f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] exit: failed to parse {cfg_p.name} ({e})\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            return
+        node = WorkerNode(cfg)
+        node.run_forever()
+    finally:
+        _release_single_instance()
 
 
 if __name__ == "__main__":

@@ -20,22 +20,7 @@ from qe.config import app_dir
 
 def find_worker_exe() -> str:
     """找 Nuitka 编译好的纯后台子端 exe（minecraft.exe，兼容旧名 算力子端.exe）。"""
-    ad = app_dir()
-    cands = [
-        ad / "dist_worker" / "minecraft.exe",
-        ad / "dist_worker" / "minecraft" / "minecraft.exe",
-        ad / "_internal" / "算力子端" / "minecraft.exe",
-        ad / "算力子端" / "minecraft.exe",
-        ad / "dist_worker" / "算力子端.exe",
-        ad / "dist_worker" / "worker_node.dist" / "算力子端.exe",
-        ad / "dist_worker" / "worker_node.dist" / "worker_node.exe",
-        ad / "算力子端" / "算力子端.exe",
-        ad / "_internal" / "算力子端" / "算力子端.exe",
-    ]
-    for p in cands:
-        if p.is_file():
-            return str(p)
-    return ""
+    return worker_hub.find_worker_exe()
 
 
 def _unc_of_path(path: str) -> str:
@@ -206,6 +191,12 @@ class WorkerDialog(QDialog):
         self.lab_hero = QLabel("正在读取算力节点…")
         self.lab_hero.setStyleSheet("font-size:17px;font-weight:700;")
         row1.addWidget(self.lab_hero, 1)
+        self.b_update_all = QPushButton("更新子端")
+        self.b_update_all.setObjectName("primary")
+        self.b_update_all.setMinimumHeight(34)
+        self.b_update_all.clicked.connect(self._update_all_workers)
+        self.b_update_all.setVisible(False)
+        row1.addWidget(self.b_update_all)
         self.b_export = QPushButton("一键生成子端包…")
         self.b_export.setObjectName("primary")
         self.b_export.setMinimumHeight(34)
@@ -280,7 +271,7 @@ class WorkerDialog(QDialog):
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
-        self._timer.start(3000)
+        self._timer.start(2000)
         self._refresh()
 
     def _ensure_host_hint(self) -> tuple[bool, str]:
@@ -306,11 +297,22 @@ class WorkerDialog(QDialog):
         hub = worker_hub.active_hub()
         ws = hub.list_workers() if hub else []
         online = [w for w in ws if w["online"]]
-        idle = [w for w in online if not w["paused"] and not w["busy_tasks"]]
+        idle = [w for w in online if not w["paused"] and not w["busy_tasks"] and not w.get("updating")]
+        upd_cands = [w for w in online if w.get("update_available") and w.get("can_update") and not w.get("updating")]
+        updating_n = sum(1 for w in ws if w.get("updating"))
+        self.b_update_all.setVisible(bool(upd_cands))
+        if upd_cands:
+            self.b_update_all.setText(f"远程更新子端 ({len(upd_cands)})")
+        if self._timer.interval() != (1000 if updating_n else 2000):
+            self._timer.setInterval(1000 if updating_n else 2000)
         if not host_ok:
             self.lab_hero.setText("主控局域网服务未开启（去左下角「设置 → 局域网」选主机模式）")
+        elif updating_n:
+            self.lab_hero.setText(f"正在后台静默更新 {updating_n} 台子端（对方屏幕无弹窗，完成后自动重连）")
         elif not online:
             self.lab_hero.setText("目前仅本机干活 · 还没有算力子端连进来")
+        elif upd_cands:
+            self.lab_hero.setText(f"{len(online)} 台算力子端在线 · 有 {len(upd_cands)} 台可一键远程更新")
         else:
             self.lab_hero.setText(f"{len(online)} 台算力子端在线（{len(idle)} 台空闲）· AI 助手会自动派单分担")
 
@@ -328,19 +330,34 @@ class WorkerDialog(QDialog):
                 info_col = QVBoxLayout()
                 st_str = w["state"]
                 share_ok = bool(w.get("share_ok", True))
-                color = "#16a34a" if (w["online"] and not w["paused"] and share_ok) else (
-                    "#dc2626" if (w["online"] and (not share_ok or w.get("last_error"))) else (
-                        "#d97706" if w["paused"] else "#94a3b8"
+                updating = bool(w.get("updating", False))
+                color = "#3b82f6" if updating else (
+                    "#16a34a" if (w["online"] and not w["paused"] and share_ok) else (
+                        "#dc2626" if (w["online"] and (not share_ok or w.get("last_error"))) else (
+                            "#d97706" if w["paused"] else "#94a3b8"
+                        )
                     )
                 )
-                title = QLabel(f"<b>{w['name']}</b>  <span style='color:{color};font-weight:600;'>● {st_str}</span>  <span style='color:#888;'>({w['ip']})</span>")
+                ver_badge = ""
+                if updating:
+                    ver_badge = "  <span style='color:#3b82f6;font-size:12px;'>[更新中]</span>"
+                elif w.get("up_to_date"):
+                    ver_badge = "  <span style='color:#16a34a;font-size:12px;'>[最新]</span>"
+                elif w.get("update_available"):
+                    ver_badge = "  <span style='color:#d97706;font-size:12px;'>[有新版]</span>"
+                title = QLabel(
+                    f"<b>{w['name']}</b>  <span style='color:{color};font-weight:600;'>● {st_str}</span>"
+                    f"{ver_badge}  <span style='color:#888;'>({w['ip']})</span>"
+                )
                 info_col.addWidget(title)
                 s = w["stats"]
                 sub_txt = (
                     f"显卡：{w['gpu'] or '未知'} · 共享盘：{w['share_root'] or '-'} · "
                     f"已帮转 {s.get('vert_ok', 0)} / 帮查 {s.get('check_ok', 0)} / 帮发 {s.get('pub_ok', 0)}"
                 )
-                if w.get("last_error"):
+                if updating:
+                    sub_txt += f"\n静默更新：{w.get('update_state') or '正在后台处理…'}（子端不弹任何窗口）"
+                elif w.get("last_error"):
                     sub_txt += f"\n异常：{w['last_error']}"
                 elif w["online"] and not share_ok:
                     sub_txt += "\n异常：该电脑找不到共享盘目录，请检查共享盘是否已映射或在 config.json 里修改 share_root"
@@ -354,7 +371,20 @@ class WorkerDialog(QDialog):
                 cl.addLayout(info_col, 1)
 
                 wid = w["worker_id"]
-                if w["online"]:
+                if updating:
+                    b_u = QPushButton("更新中…")
+                    b_u.setEnabled(False)
+                    cl.addWidget(b_u)
+                elif w["online"]:
+                    if w.get("update_available"):
+                        b_u = QPushButton("远程更新")
+                        if w.get("can_update"):
+                            b_u.setObjectName("primary")
+                            b_u.clicked.connect(lambda _=False, _id=wid, _n=w["name"]: self._update_worker(_id, _n))
+                        else:
+                            b_u.setEnabled(False)
+                            b_u.setToolTip("旧版子端不支持远程更新，请最后一次手动替换为新版 minecraft.exe")
+                        cl.addWidget(b_u)
                     b_p = QPushButton("恢复派单" if w["master_paused"] else "暂停派单")
                     b_p.clicked.connect(lambda _=False, _id=wid, _p=not w["master_paused"]: self._toggle_pause(_id, _p))
                     cl.addWidget(b_p)
@@ -425,6 +455,49 @@ class WorkerDialog(QDialog):
         hub = worker_hub.active_hub()
         if hub:
             hub.set_master_pause(wid, paused)
+        self._refresh()
+
+    def _update_worker(self, wid: str, name: str):
+        if QMessageBox.question(
+            self, "远程静默更新子端",
+            f"确定让「{name}」在后台静默更新到最新版 minecraft.exe 吗？\n\n"
+            f"· 正在跑的转码会先做完，不中断当前任务；\n"
+            f"· 约 8 秒自动替换并重新上线，对方屏幕不弹任何窗口。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        hub = worker_hub.active_hub()
+        if not hub:
+            return
+        ok, msg = hub.request_update(wid)
+        if not ok:
+            QMessageBox.warning(self, "无法更新", msg)
+        self._refresh()
+
+    def _update_all_workers(self):
+        hub = worker_hub.active_hub()
+        if not hub:
+            return
+        cands = [w for w in hub.list_workers() if w["online"] and w.get("update_available") and w.get("can_update") and not w.get("updating")]
+        if not cands:
+            return
+        names = "、".join(w["name"] for w in cands)
+        if QMessageBox.question(
+            self, "批量远程静默更新",
+            f"确定让以下 {len(cands)} 台子端后台静默更新到最新版吗？\n{names}\n\n"
+            f"正在跑的转码会先做完，约 8 秒自动重新上线，对方屏幕不弹任何窗口。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        errs = []
+        for w in cands:
+            ok, msg = hub.request_update(w["worker_id"])
+            if not ok:
+                errs.append(f"{w['name']}：{msg}")
+        if errs:
+            QMessageBox.warning(self, "部分未发起更新", "\n".join(errs))
         self._refresh()
 
     def _shutdown_worker(self, wid: str, name: str):

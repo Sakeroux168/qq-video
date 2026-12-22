@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import threading
 import time
@@ -21,11 +22,73 @@ import uuid
 from typing import Any, Callable
 
 from . import omapi
-from .config import data_dir
+from .config import app_dir, data_dir
 
 HEARTBEAT_TIMEOUT = 18.0
 MODE_FULL = "full"                      # 转码 + 发布全包
 MODE_TRANSCODE_ONLY = "transcode_only"  # 仅帮转竖屏 / 剪片尾，上传发布留本机
+
+_BIN_LOCK = threading.Lock()
+_BIN_CACHE: dict[str, Any] = {"key": None, "info": {}}
+_BIN_OVERRIDE: str = ""
+
+
+def set_binary_override(path: str = "") -> None:
+    """测试专用：临时指定主机分发的子端 exe 路径。"""
+    global _BIN_OVERRIDE
+    with _BIN_LOCK:
+        _BIN_OVERRIDE = str(path or "").strip()
+        _BIN_CACHE["key"] = None
+        _BIN_CACHE["info"] = {}
+
+
+def find_worker_exe() -> str:
+    """找 Nuitka 编译好的纯后台子端 exe（minecraft.exe，兼容旧名 算力子端.exe）。"""
+    if _BIN_OVERRIDE and os.path.isfile(_BIN_OVERRIDE):
+        return _BIN_OVERRIDE
+    ad = app_dir()
+    cands = [
+        ad / "dist_worker" / "minecraft.exe",
+        ad / "dist_worker" / "minecraft" / "minecraft.exe",
+        ad / "_internal" / "算力子端" / "minecraft.exe",
+        ad / "算力子端" / "minecraft.exe",
+        ad / "dist_worker" / "算力子端.exe",
+        ad / "dist_worker" / "worker_node.dist" / "算力子端.exe",
+        ad / "dist_worker" / "worker_node.dist" / "worker_node.exe",
+        ad / "算力子端" / "算力子端.exe",
+        ad / "_internal" / "算力子端" / "算力子端.exe",
+    ]
+    for p in cands:
+        if p.is_file():
+            return str(p)
+    return ""
+
+
+def worker_binary_info() -> dict[str, Any]:
+    """返回主机最新子端 exe 的路径、体积与 SHA-256（按 mtime+size 缓存，UI 刷新零开销）。"""
+    p = find_worker_exe()
+    if not p or not os.path.isfile(p):
+        return {"path": "", "sha256": "", "size": 0, "mtime": 0.0}
+    try:
+        st = os.stat(p)
+    except OSError:
+        return {"path": "", "sha256": "", "size": 0, "mtime": 0.0}
+    key = (p, int(st.st_size), float(st.st_mtime))
+    with _BIN_LOCK:
+        if _BIN_CACHE["key"] == key and _BIN_CACHE["info"]:
+            return dict(_BIN_CACHE["info"])
+    h = hashlib.sha256()
+    try:
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return {"path": "", "sha256": "", "size": 0, "mtime": 0.0}
+    info = {"path": p, "sha256": h.hexdigest().lower(), "size": int(st.st_size), "mtime": float(st.st_mtime)}
+    with _BIN_LOCK:
+        _BIN_CACHE["key"] = key
+        _BIN_CACHE["info"] = info
+    return dict(info)
 
 
 class WorkerLostError(RuntimeError):
@@ -138,6 +201,7 @@ class WorkerHub:
             raise ValueError("missing worker_id")
         now = time.time()
         changed = False
+        host_sha = str(worker_binary_info().get("sha256") or "")
         with self._lock:
             w = self._workers.get(wid)
             if w is None:
@@ -146,13 +210,20 @@ class WorkerHub:
                     "name": str(info.get("name") or info.get("hostname") or wid[:8]).strip(),
                     "hostname": str(info.get("hostname") or ""),
                     "ip": remote_ip or str(info.get("ip") or ""),
+                    "pid": int(info.get("pid") or 0),
                     "gpu": str(info.get("gpu") or ""),
                     "share_root": str(info.get("share_root") or ""),
                     "share_ok": bool(info.get("share_ok", True)),
                     "version": str(info.get("version") or "1"),
+                    "exe_sha256": str(info.get("exe_sha256") or "").strip().lower(),
+                    "can_update": bool(info.get("can_update", False)),
+                    "updating": False,
+                    "update_state": "",
+                    "update_ts": 0.0,
                     "self_paused": bool(info.get("paused", False)),
                     "master_paused": False,
                     "cmd": "",
+                    "cmd_meta": None,
                     "max_vert": max(1, min(5, int(info.get("max_vert") or 3))),
                     "max_pub": max(0, min(6, int(info["max_pub"]))) if "max_pub" in info and info["max_pub"] is not None else 2,
                     "max_check": max(0, min(8, int(info.get("max_check") or 0))),
@@ -168,7 +239,13 @@ class WorkerHub:
                 new_paused = bool(info.get("paused", False))
                 new_name = str(info.get("name") or w["name"]).strip()
                 new_share_ok = bool(info.get("share_ok", w.get("share_ok", True)))
+                new_sha = str(info.get("exe_sha256") or "").strip().lower()
+                old_sha = str(w.get("exe_sha256") or "").strip().lower()
+                new_pid = int(info.get("pid") or 0)
+                old_pid = int(w.get("pid") or 0)
                 if new_paused != w["self_paused"] or new_name != w["name"] or new_share_ok != w.get("share_ok", True):
+                    changed = True
+                if new_sha != old_sha:
                     changed = True
                 w["name"] = new_name
                 if info.get("hostname"):
@@ -183,6 +260,26 @@ class WorkerHub:
                     w["consec_env_fail"] = 0
                     w["last_error"] = ""
                 w["share_ok"] = new_share_ok
+                if "exe_sha256" in info:
+                    w["exe_sha256"] = new_sha
+                if "can_update" in info:
+                    w["can_update"] = bool(info.get("can_update", False))
+                if new_pid:
+                    w["pid"] = new_pid
+                if info.get("version"):
+                    w["version"] = str(info["version"])
+                # 若正在静默更新且指令已发出，新进程重新连入（或指纹变为最新版）时自动收口
+                if w.get("updating") and w.get("cmd") != "update":
+                    restarted = bool(new_pid and old_pid and new_pid != old_pid)
+                    sha_upgraded = bool(host_sha and new_sha and new_sha == host_sha and old_sha != new_sha)
+                    timed_out = (now - float(w.get("update_ts") or 0.0)) > 180.0
+                    if restarted or sha_upgraded or timed_out:
+                        w["updating"] = False
+                        w["update_state"] = ""
+                        w["cmd_meta"] = None
+                        if restarted or sha_upgraded:
+                            w["last_error"] = ""
+                        changed = True
                 w["max_vert"] = max(1, min(5, int(info.get("max_vert") or w["max_vert"])))
                 if "max_pub" in info and info["max_pub"] is not None:
                     w["max_pub"] = max(0, min(6, int(info["max_pub"])))
@@ -191,12 +288,16 @@ class WorkerHub:
                 w["self_paused"] = new_paused
                 w["last_seen"] = now
             cmd = w["cmd"]
-            if cmd in ("pause", "resume"):
+            cmd_meta = w.get("cmd_meta") if cmd == "update" else None
+            if cmd in ("pause", "resume", "update"):
                 w["cmd"] = ""
             pending_n = len(self._pending.get(wid) or [])
         if changed:
             self._emit_change()
-        return {"ok": True, "cmd": cmd, "pending": pending_n, "server_time": now}
+        resp: dict[str, Any] = {"ok": True, "cmd": cmd, "pending": pending_n, "server_time": now}
+        if cmd == "update" and isinstance(cmd_meta, dict):
+            resp["update"] = dict(cmd_meta)
+        return resp
 
     def set_master_pause(self, worker_id: str, paused: bool) -> bool:
         with self._lock:
@@ -210,6 +311,49 @@ class WorkerHub:
                 w["last_error"] = ""
         self._emit_change()
         return True
+
+    def request_update(self, worker_id: str) -> tuple[bool, str]:
+        """向指定在线子端下发静默热更新指令（方案 A：手动点击触发，子端零弹窗）。"""
+        bi = worker_binary_info()
+        if not bi.get("path") or not bi.get("sha256"):
+            return False, "主机未找到编译好的新版 minecraft.exe"
+        with self._lock:
+            w = self._workers.get(worker_id)
+            if not w or not self._is_online_locked(w):
+                return False, "该子端当前不在线"
+            if not w.get("can_update"):
+                return False, "该子端为旧版，尚不支持远程静默更新；请最后一次手动替换为新版 minecraft.exe"
+            if w.get("updating"):
+                return True, "该子端正在静默更新中"
+            w["cmd"] = "update"
+            w["cmd_meta"] = {"sha256": bi["sha256"], "size": bi["size"]}
+            w["updating"] = True
+            w["update_state"] = "已下发更新，等待子端接单…"
+            w["update_ts"] = time.time()
+            w["last_error"] = ""
+            # 释放尚未认领的排队任务，避免等更新卡住队列
+            self._fail_worker_tasks_locked(worker_id, "子端准备静默更新，任务改派本机", only_unclaimed=True)
+        self._emit_change()
+        return True, "已下发静默更新指令"
+
+    def report_update_status(self, worker_id: str, state: str, detail: str = "") -> dict:
+        st_s = str(state or "").strip().lower()
+        det = str(detail or st_s)[:120]
+        with self._lock:
+            w = self._workers.get(worker_id)
+            if not w:
+                return {"ok": False}
+            w["last_seen"] = time.time()
+            w["update_ts"] = time.time()
+            if st_s == "failed":
+                w["updating"] = False
+                w["update_state"] = ""
+                w["last_error"] = f"静默更新失败：{det}"
+            else:
+                w["updating"] = True
+                w["update_state"] = det
+        self._emit_change()
+        return {"ok": True}
 
     def request_shutdown(self, worker_id: str) -> bool:
         with self._lock:
@@ -297,6 +441,7 @@ class WorkerHub:
     def list_workers(self) -> list[dict[str, Any]]:
         self.reap_dead_workers()
         now = time.time()
+        host_sha = str(worker_binary_info().get("sha256") or "")
         out = []
         with self._lock:
             for wid, w in self._workers.items():
@@ -304,7 +449,13 @@ class WorkerHub:
                 vc, pc, cc, busy = self._active_counts_locked(wid)
                 paused = bool(w["self_paused"] or w["master_paused"])
                 share_ok = bool(w.get("share_ok", True))
-                if not online:
+                updating = bool(w.get("updating", False))
+                w_sha = str(w.get("exe_sha256") or "")
+                can_upd = bool(w.get("can_update", False))
+                upd_avail = bool(online and host_sha and (w_sha != host_sha))
+                if updating and (now - float(w.get("update_ts") or 0.0)) <= 45.0:
+                    state = "静默更新中"
+                elif not online:
                     state = "离线"
                 elif w.get("cmd") == "shutdown":
                     state = "关闭中"
@@ -329,6 +480,12 @@ class WorkerHub:
                     "paused": paused,
                     "self_paused": w["self_paused"],
                     "master_paused": w["master_paused"],
+                    "updating": updating,
+                    "update_state": str(w.get("update_state") or ""),
+                    "exe_sha256": w_sha,
+                    "can_update": can_upd,
+                    "update_available": upd_avail,
+                    "up_to_date": bool(online and host_sha and w_sha == host_sha),
                     "state": state,
                     "vert_busy": vc, "max_vert": w["max_vert"],
                     "pub_busy": pc, "max_pub": w["max_pub"],
@@ -360,7 +517,7 @@ class WorkerHub:
             if not w:
                 return None
             w["last_seen"] = time.time()
-            if w["self_paused"] or w["master_paused"] or w.get("cmd") == "shutdown":
+            if w["self_paused"] or w["master_paused"] or w.get("updating") or w.get("cmd") in ("shutdown", "update"):
                 return None
             q = self._pending.get(worker_id)
             while q:
@@ -489,7 +646,7 @@ class WorkerHub:
             for wid, w in self._workers.items():
                 if not self._is_online_locked(w, now):
                     continue
-                if w["self_paused"] or w["master_paused"]:
+                if w["self_paused"] or w["master_paused"] or w.get("updating") or w.get("cmd") in ("shutdown", "update"):
                     continue
                 if not w.get("share_ok", True):
                     continue

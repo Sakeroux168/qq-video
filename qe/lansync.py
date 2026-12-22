@@ -547,6 +547,24 @@ class HostServer:
                         self._send_json(404, {"ok": False, "err": "not found"})
                     elif u.path == "/worker/list":
                         self._send_json(200, {"ok": True, "workers": srv_ref.workers.list_workers()})
+                    elif u.path == "/worker/binary":
+                        from . import worker_hub as _wh
+                        bi = _wh.worker_binary_info()
+                        bp = bi.get("path") or ""
+                        if not bp or not os.path.isfile(bp):
+                            self._send_json(404, {"ok": False, "err": "worker binary not found"})
+                        else:
+                            sz = int(bi.get("size") or os.path.getsize(bp))
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(sz))
+                            if bi.get("sha256"):
+                                self.send_header("X-File-SHA256", bi["sha256"])
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            with open(bp, "rb") as f:
+                                for chunk in iter(lambda: f.read(256 * 1024), b""):
+                                    self.wfile.write(chunk)
                     else:
                         self._send_json(404, {"ok": False, "err": "unknown endpoint"})
                 finally:
@@ -650,6 +668,13 @@ class HostServer:
                             str(body.get("worker_id") or ""),
                             str(body.get("task_id") or ""),
                             body.get("result") or {},
+                        )
+                        self._send_json(200, res)
+                    elif u.path == "/worker/update_status":
+                        res = srv_ref.workers.report_update_status(
+                            str(body.get("worker_id") or ""),
+                            str(body.get("state") or ""),
+                            str(body.get("detail") or ""),
                         )
                         self._send_json(200, res)
                     else:

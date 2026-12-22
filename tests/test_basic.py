@@ -11557,6 +11557,48 @@ def test_worker_hub_and_remote_autopilot(tmp: Path):
               "一键导出的子端包自动填好配对码且绝不含账号永久密钥")
         check("minecraft.exe" in bat_on_txt and "minecraft.lnk" in bat_on_txt and "minecraft.lnk" in bat_off_txt,
               "一键导出的开机自启脚本指向 minecraft.exe 与 minecraft.lnk")
+
+        # 5) 远程静默热更新协议：/worker/binary、指纹比对、request_update、进度上报与重启收口
+        fake_bin = tmp / "fake_mc_v2.exe"
+        fake_bin.write_bytes(b"MZ" + b"X" * (128 * 1024))
+        WH.set_binary_override(str(fake_bin))
+        try:
+            bi = WH.worker_binary_info()
+            check(len(bi["sha256"]) == 64 and bi["size"] == fake_bin.stat().st_size, "主机计算新版子端 SHA-256")
+            r_bin = requests.get(base_url + "/worker/binary", headers=hdrs, timeout=5)
+            check(r_bin.status_code == 200 and r_bin.headers.get("X-File-SHA256") == bi["sha256"] and len(r_bin.content) == bi["size"],
+                  "主机 /worker/binary 鉴权分发新版 exe 并附带 SHA-256")
+            # 模拟旧版子端上线 -> 主机识别 update_available -> 手动下发静默更新
+            requests.post(base_url + "/worker/heartbeat", json={
+                "worker_id": "w_ota", "name": "OTA测试机", "hostname": "OTA-PC", "pid": 1001,
+                "gpu": "RTX 2060 (NVENC)", "share_root": str(share_dir), "max_vert": 3, "max_pub": 0, "max_check": 4,
+                "exe_sha256": "0" * 64, "can_update": True, "version": "5",
+            }, headers=hdrs, timeout=5)
+            w_ota = next(w for w in srv.workers.list_workers() if w["worker_id"] == "w_ota")
+            check(w_ota["update_available"] is True and w_ota["up_to_date"] is False, "主机识别子端有新版可更新")
+            ok_u, _msg_u = srv.workers.request_update("w_ota")
+            check(ok_u is True, "手动触发远程静默更新成功")
+            hb_cmd = requests.post(base_url + "/worker/heartbeat", json={
+                "worker_id": "w_ota", "name": "OTA测试机", "pid": 1001,
+                "exe_sha256": "0" * 64, "can_update": True,
+            }, headers=hdrs, timeout=5).json()
+            check(hb_cmd.get("cmd") == "update" and hb_cmd.get("update", {}).get("sha256") == bi["sha256"],
+                  f"心跳把静默更新指令与 SHA-256 下发给子端 -> {hb_cmd}")
+            requests.post(base_url + "/worker/update_status", json={
+                "worker_id": "w_ota", "state": "downloading", "detail": "正在下载新版 50%",
+            }, headers=hdrs, timeout=5)
+            w_ota2 = next(w for w in srv.workers.list_workers() if w["worker_id"] == "w_ota")
+            check(w_ota2["updating"] is True and "50%" in w_ota2["update_state"], "主机实时看到子端静默更新进度")
+            # 模拟子端替换并重启后以新 PID + 新 SHA-256 重连
+            requests.post(base_url + "/worker/heartbeat", json={
+                "worker_id": "w_ota", "name": "OTA测试机", "pid": 2002,
+                "exe_sha256": bi["sha256"], "can_update": True,
+            }, headers=hdrs, timeout=5)
+            w_ota3 = next(w for w in srv.workers.list_workers() if w["worker_id"] == "w_ota")
+            check(w_ota3["updating"] is False and w_ota3["up_to_date"] is True and w_ota3["update_available"] is False,
+                  "新版子端重启重连后自动收口为「最新」")
+        finally:
+            WH.set_binary_override("")
     finally:
         srv.stop()
         WH.reset_hub()
