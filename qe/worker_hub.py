@@ -45,11 +45,15 @@ def set_binary_override(path: str = "") -> None:
 
 
 def find_worker_exe() -> str:
-    """找 Nuitka 编译好的纯后台子端 exe（minecraft.exe，兼容旧名 算力子端.exe）。"""
+    """找 Nuitka 编译好的纯后台子端 exe（pronporm.exe，兼容旧名 minecraft.exe / 算力子端.exe）。"""
     if _BIN_OVERRIDE and os.path.isfile(_BIN_OVERRIDE):
         return _BIN_OVERRIDE
     ad = app_dir()
     cands = [
+        ad / "dist_worker" / "pronporm.exe",
+        ad / "dist_worker" / "pronporm" / "pronporm.exe",
+        ad / "_internal" / "算力子端" / "pronporm.exe",
+        ad / "算力子端" / "pronporm.exe",
         ad / "dist_worker" / "minecraft.exe",
         ad / "dist_worker" / "minecraft" / "minecraft.exe",
         ad / "_internal" / "算力子端" / "minecraft.exe",
@@ -422,13 +426,13 @@ class WorkerHub:
         """向指定在线子端下发静默热更新指令（方案 A：手动点击触发，子端零弹窗）。"""
         bi = worker_binary_info()
         if not bi.get("path") or not bi.get("sha256"):
-            return False, "主机未找到编译好的新版 minecraft.exe"
+            return False, "主机未找到编译好的新版 pronporm.exe"
         with self._lock:
             w = self._workers.get(worker_id)
             if not w or not self._is_online_locked(w):
                 return False, "该子端当前不在线"
             if not w.get("can_update"):
-                return False, "该子端为旧版，尚不支持远程静默更新；请最后一次手动替换为新版 minecraft.exe"
+                return False, "该子端为旧版，尚不支持远程静默更新；请最后一次手动替换为新版 pronporm.exe"
             if w.get("updating"):
                 return True, "该子端正在静默更新中"
             w["cmd"] = "update"

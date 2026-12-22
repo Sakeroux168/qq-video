@@ -10,7 +10,9 @@ datas = [
 ]
 if os.path.isfile('ffmpeg.exe'):
     datas.append(('ffmpeg.exe', '.'))
-if os.path.isfile('dist_worker/minecraft.exe'):
+if os.path.isfile('dist_worker/pronporm.exe'):
+    datas.append(('dist_worker/pronporm.exe', '算力子端'))
+elif os.path.isfile('dist_worker/minecraft.exe'):
     datas.append(('dist_worker/minecraft.exe', '算力子端'))
 elif os.path.isfile('dist_worker/算力子端.exe'):
     datas.append(('dist_worker/算力子端.exe', '算力子端'))

@@ -11552,12 +11552,13 @@ def test_worker_hub_and_remote_autopilot(tmp: Path):
 
         bundle_dir, _warns = export_worker_bundle(st, str(tmp / "bundle_spare"), worker_name="空置电脑")
         cfg_txt = (Path(bundle_dir) / "config.json").read_text("utf-8")
-        bat_on_txt = (Path(bundle_dir) / "开启开机自启.bat").read_text("ascii")
-        bat_off_txt = (Path(bundle_dir) / "取消开机自启.bat").read_text("ascii")
+        bat_on_txt = (Path(bundle_dir) / "run.bat").read_text("ascii")
+        bat_off_txt = (Path(bundle_dir) / "uninstall.bat").read_text("ascii")
         check("654321" in cfg_txt and "TOP_SECRET" not in cfg_txt and "client_secret" not in cfg_txt,
               "一键导出的子端包自动填好配对码且绝不含账号永久密钥")
-        check("minecraft.exe" in bat_on_txt and "minecraft.lnk" in bat_on_txt and "minecraft.lnk" in bat_off_txt,
-              "一键导出的开机自启脚本指向 minecraft.exe 与 minecraft.lnk")
+        check("pronporm.exe" in bat_on_txt and "pronporm.lnk" in bat_on_txt and "LOCALAPPDATA" in bat_on_txt
+              and "pronporm.lnk" in bat_off_txt,
+              "一键导出的 run.bat / uninstall.bat 自动装到本地盘并指向 pronporm.exe 与 pronporm.lnk")
 
         # 5) 远程静默热更新协议：/worker/binary、指纹比对、request_update、进度上报与重启收口
         fake_bin = tmp / "fake_mc_v2.exe"

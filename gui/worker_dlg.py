@@ -20,7 +20,7 @@ from qe.config import app_dir
 
 
 def find_worker_exe() -> str:
-    """找 Nuitka 编译好的纯后台子端 exe（minecraft.exe，兼容旧名 算力子端.exe）。"""
+    """找 Nuitka 编译好的纯后台子端 exe（pronporm.exe，兼容旧名 minecraft.exe / 算力子端.exe）。"""
     return worker_hub.find_worker_exe()
 
 
@@ -54,7 +54,7 @@ def export_worker_bundle(
     max_check: int = 4,
     low_priority: bool = False,
 ) -> tuple[str, list[str]]:
-    """一键生成绿色免安装子端目录（minecraft.exe + ffmpeg.exe + config.json + 一键开机自启脚本）。
+    """一键生成绿色免安装子端目录（pronporm.exe + ffmpeg.exe + config.json + 一键本地静默安装自启脚本）。
     返回 (目标目录, 提醒列表)。"""
     warns: list[str] = []
     out = Path(dst_dir)
@@ -72,7 +72,7 @@ def export_worker_bundle(
     master_addr = f"{master_ip}:{port}"
     sr = (share_root or worker_hub.common_share_root(st) or r"X:\2企鹅号视频").strip()
 
-    # 1) 拷贝 Nuitka 编译后的纯 FFmpeg 子端（minecraft.exe）
+    # 1) 拷贝 Nuitka 编译后的纯 FFmpeg 子端（pronporm.exe）
     exe_p = find_worker_exe()
     if exe_p:
         ep = Path(exe_p)
@@ -86,9 +86,9 @@ def export_worker_bundle(
                 else:
                     shutil.copy2(item, tgt)
         else:
-            shutil.copy2(ep, out / "minecraft.exe")
+            shutil.copy2(ep, out / "pronporm.exe")
     else:
-        warns.append("未找到编译好的「minecraft.exe」，已先生成配置与启动脚本")
+        warns.append("未找到编译好的「pronporm.exe」，已先生成配置与启动脚本")
 
     # 2) 拷贝 ffmpeg.exe（供子端显卡转竖屏 / 剪片尾 / 检音抽帧使用）
     ff = vertical.ffmpeg_path()
@@ -111,60 +111,79 @@ def export_worker_bundle(
     }
     (out / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 4) 生成「开启开机自启.bat」与「取消开机自启.bat」（写到 Windows 启动文件夹，免管理员、纯 ASCII 零乱码）
+    # 4) 生成「run.bat」（自动静默安装到本机 %LOCALAPPDATA%\pronporm 并开启开机自启；支持直接从共享盘双击，免手动拷本地）
     bat_on = (
         "@echo off\r\n"
-        "set \"DIR=%~dp0\"\r\n"
+        "set \"SRC=%~dp0\"\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
-        "$d = $env:DIR.TrimEnd('\\');"
-        "$exe = Join-Path $d 'minecraft.exe';"
-        "if (-not (Test-Path $exe)) { Write-Host 'ERROR: minecraft.exe not found:' $exe -ForegroundColor Red; exit 1 };"
-        "$startup = [Environment]::GetFolderPath('Startup');"
-        "$oldLnk = Join-Path $startup ([string][char]0x4F01+[char]0x9E45+[char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.lnk');"
-        "if (Test-Path $oldLnk) { Remove-Item -Force $oldLnk };"
+        "$s = $env:SRC.TrimEnd('\\');"
+        "$srcExe = Join-Path $s 'pronporm.exe';"
+        "if (-not (Test-Path $srcExe)) { Write-Host 'ERROR: pronporm.exe not found (please extract zip first):' $srcExe -ForegroundColor Red; exit 1 };"
+        "$dst = Join-Path $env:LOCALAPPDATA 'pronporm';"
+        "New-Item -ItemType Directory -Force -Path $dst | Out-Null;"
         "$oldProc = ([string][char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF);"
-        "Get-Process -Name $oldProc -ErrorAction SilentlyContinue | Stop-Process -Force;"
-        "$lnk = Join-Path $startup 'minecraft.lnk';"
+        "Get-Process -Name 'pronporm','minecraft',$oldProc -ErrorAction SilentlyContinue | Stop-Process -Force;"
+        "Start-Sleep -Milliseconds 400;"
+        "foreach ($f in @('pronporm.exe','ffmpeg.exe','config.json','uninstall.bat')) {"
+        "  $p = Join-Path $s $f;"
+        "  if (Test-Path $p) { Copy-Item -Force -LiteralPath $p -Destination (Join-Path $dst $f) }"
+        "};"
+        "$exe = Join-Path $dst 'pronporm.exe';"
+        "$startup = [Environment]::GetFolderPath('Startup');"
+        "$oldLnk1 = Join-Path $startup 'minecraft.lnk';"
+        "$oldLnk2 = Join-Path $startup ([string][char]0x4F01+[char]0x9E45+[char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.lnk');"
+        "foreach ($o in @($oldLnk1, $oldLnk2)) { if (Test-Path $o) { Remove-Item -Force $o } };"
+        "$lnk = Join-Path $startup 'pronporm.lnk';"
         "$ws = New-Object -ComObject WScript.Shell;"
         "$sc = $ws.CreateShortcut($lnk);"
         "$sc.TargetPath = $exe;"
-        "$sc.WorkingDirectory = $d;"
-        "$sc.Description = 'minecraft';"
+        "$sc.WorkingDirectory = $dst;"
+        "$sc.Description = 'pronporm';"
         "$sc.Save();"
-        "Start-Process -FilePath $exe -WorkingDirectory $d;"
-        "Write-Host ('OK -> ' + $lnk) -ForegroundColor Green;"
+        "Start-Process -FilePath $exe -WorkingDirectory $dst -WindowStyle Hidden;"
+        "Write-Host ('OK -> installed to ' + $dst) -ForegroundColor Green;"
+        "Write-Host ('OK -> startup ' + $lnk) -ForegroundColor Green;"
         "\"\r\n"
+        "if errorlevel 1 (\r\n"
+        "  echo.\r\n"
+        "  echo FAILED! Make sure you extracted the folder before running.\r\n"
+        "  pause\r\n"
+        "  exit /b 1\r\n"
+        ")\r\n"
         "echo.\r\n"
-        "echo Done! Auto-start enabled and minecraft started in background.\r\n"
+        "echo Done! Installed locally, auto-start enabled and running in background.\r\n"
         "pause\r\n"
     )
-    (out / "开启开机自启.bat").write_text(bat_on, encoding="ascii")
+    (out / "run.bat").write_text(bat_on, encoding="ascii")
 
     bat_off = (
         "@echo off\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
         "$startup = [Environment]::GetFolderPath('Startup');"
-        "$lnk = Join-Path $startup 'minecraft.lnk';"
-        "$oldLnk = Join-Path $startup ([string][char]0x4F01+[char]0x9E45+[char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.lnk');"
+        "$lnk = Join-Path $startup 'pronporm.lnk';"
+        "$oldLnk1 = Join-Path $startup 'minecraft.lnk';"
+        "$oldLnk2 = Join-Path $startup ([string][char]0x4F01+[char]0x9E45+[char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.lnk');"
         "$removed = $false;"
-        "foreach ($p in @($lnk, $oldLnk)) { if (Test-Path $p) { Remove-Item -Force $p; Write-Host ('Removed -> ' + $p) -ForegroundColor Yellow; $removed = $true } };"
+        "foreach ($p in @($lnk, $oldLnk1, $oldLnk2)) { if (Test-Path $p) { Remove-Item -Force $p; Write-Host ('Removed -> ' + $p) -ForegroundColor Yellow; $removed = $true } };"
         "if (-not $removed) { Write-Host 'No auto-start shortcut found.' };"
         "$oldProc = ([string][char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF);"
-        "Get-Process -Name 'minecraft', $oldProc -ErrorAction SilentlyContinue | Stop-Process -Force;"
-        "Write-Host 'Stopped.' -ForegroundColor Green;"
+        "Get-Process -Name 'pronporm','minecraft',$oldProc -ErrorAction SilentlyContinue | Stop-Process -Force;"
+        "Start-Sleep -Milliseconds 400;"
+        "$dst = Join-Path $env:LOCALAPPDATA 'pronporm';"
+        "if (Test-Path $dst) { Remove-Item -Recurse -Force $dst -ErrorAction SilentlyContinue; Write-Host ('Cleaned -> ' + $dst) -ForegroundColor Yellow };"
+        "Write-Host 'Stopped and cleaned.' -ForegroundColor Green;"
         "\"\r\n"
         "echo.\r\n"
         "pause\r\n"
     )
-    (out / "取消开机自启.bat").write_text(bat_off, encoding="ascii")
+    (out / "uninstall.bat").write_text(bat_off, encoding="ascii")
 
     # 5) 写一份精简中性说明（不含业务字眼）
     readme = (
-        f"minecraft ({cfg['name']})\n\n"
-        f"1. 首次使用双击「开启开机自启.bat」：自动加入开机启动并立刻后台运行（无窗口），重启登录桌面后自动上线。\n"
-        f"2. 临时跑一次、不开机自启：直接双击「minecraft.exe」。\n"
-        f"3. 停用并清理：双击「取消开机自启.bat」，再删掉本文件夹即可彻底清除。\n"
-        f"4. 盘符不一致会自动扫描 D:~Z:，也可在 config.json 中修改 share_root。\n"
+        f"pronporm ({cfg['name']})\n\n"
+        f"1. 支持直接放在共享盘：在任意电脑上打开本目录，双击「run.bat」即自动静默安装到该电脑本地 %LOCALAPPDATA%\\pronporm，开启开机自启并在后台运行。\n"
+        f"2. 停用并彻底清理：双击「uninstall.bat」，自动停止进程、删除开机自启并清空本地安装目录。\n"
+        f"3. 盘符不一致会自动扫描 D:~Z:，也可在 config.json 中修改 share_root。\n"
     )
     (out / "README.txt").write_text(readme, encoding="utf-8")
     return str(out), warns
@@ -333,7 +352,7 @@ class WorkerDialog(QDialog):
 
         self._clear_lay(self.nodes_lay)
         if not ws:
-            empty = QLabel("把「一键生成子端包」拷到空置电脑或同事电脑，双击「开启开机自启.bat」或「minecraft.exe」就会自动出现在这里。")
+            empty = QLabel("把「一键生成子端包」放到共享盘，在空置电脑上双击「run.bat」即自动装到本地盘并静默上线。")
             empty.setObjectName("muted")
             empty.setWordWrap(True)
             self.nodes_lay.addWidget(empty)
@@ -405,7 +424,7 @@ class WorkerDialog(QDialog):
                             b_u.clicked.connect(lambda _=False, _id=wid, _n=w["name"]: self._update_worker(_id, _n))
                         else:
                             b_u.setEnabled(False)
-                            b_u.setToolTip("旧版子端不支持远程更新，请最后一次手动替换为新版 minecraft.exe")
+                            b_u.setToolTip("旧版子端不支持远程更新，请最后一次手动替换为新版 pronporm.exe")
                         cl.addWidget(b_u)
                     if w["master_paused"] or w["paused"]:
                         b_p = QPushButton("启动")
@@ -493,9 +512,9 @@ class WorkerDialog(QDialog):
     def _update_worker(self, wid: str, name: str):
         if QMessageBox.question(
             self, "远程静默更新子端",
-            f"确定让「{name}」在后台静默更新到最新版 minecraft.exe 吗？\n\n"
+            f"确定让「{name}」在后台静默更新到最新版 pronporm.exe 吗？\n\n"
             f"· 正在跑的转码会先做完，不中断当前任务；\n"
-            f"· 约 8 秒自动替换并重新上线，对方屏幕不弹任何窗口。",
+            f"· 若对方原先跑在共享盘或旧名下，更新后会自动迁到本地盘并更新开机自启，约 8 秒重新上线，对方屏幕不弹任何窗口。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         ) != QMessageBox.StandardButton.Yes:
@@ -555,7 +574,7 @@ class WorkerDialog(QDialog):
         if QMessageBox.question(
             self, "彻底退出子端",
             f"确定彻底关闭「{name}」后台程序吗？\n\n"
-            f"· 彻底退出后程序不再运行，主机无法隔空再次启动（需等该电脑重启开机自启，或手动点开 minecraft.exe）；\n"
+            f"· 彻底退出后程序不再运行，主机无法隔空再次启动（需等该电脑重启开机自启，或手动点开 run.bat）；\n"
             f"· 如果只是暂时停用、以后想一键启动，建议点「No」改用「待机」。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -579,13 +598,13 @@ class WorkerDialog(QDialog):
         d = QFileDialog.getExistingDirectory(self, "选一个文件夹放子端包（可直接选桌面或 U 盘 / 共享盘）")
         if not d:
             return
-        target = os.path.join(d, "minecraft")
+        target = os.path.join(d, "pronporm")
         try:
             out_dir, warns = export_worker_bundle(self.st, target, worker_name=name.strip())
         except Exception as e:
             QMessageBox.warning(self, "生成失败", f"生成子端包失败：{e}")
             return
-        msg = f"已生成纯后台子端包：\n{out_dir}\n\n拷到「{name.strip()}」上，双击「开启开机自启.bat」（或「minecraft.exe」）即可静默连入主控。"
+        msg = f"已生成纯后台子端包：\n{out_dir}\n\n放到共享盘后，在「{name.strip()}」上双击「run.bat」即自动装到对方本地盘、开启开机自启并静默上线。"
         if warns:
             msg += "\n\n注意：\n· " + "\n· ".join(warns)
         QMessageBox.information(self, "生成完成", msg)
