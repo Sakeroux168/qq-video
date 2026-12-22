@@ -366,8 +366,9 @@ class WorkerHub:
                     w["pid"] = new_pid
                 if info.get("version"):
                     w["version"] = str(info["version"])
-                if not was_online and w.get("cmd") == "shutdown":
-                    # 离线后重新上线，清除旧的 shutdown 标记
+                timed_out_prev = (now - float(w.get("last_seen") or 0.0)) > HEARTBEAT_TIMEOUT
+                if w.get("cmd") == "shutdown" and (timed_out_prev or (new_pid and old_pid and new_pid != old_pid)):
+                    # 彻底退出后重启/再次手动打开上线，清除旧的 shutdown 标记
                     w["cmd"] = ""
                     w["master_paused"] = False
                 # 若正在静默更新且指令已发出，新进程重新连入（或指纹变为最新版）时自动收口

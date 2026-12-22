@@ -10477,13 +10477,14 @@ def test_vertical_gpu_and_ssd_staging(tmp: Path):
     print("\n[转竖屏提速:自适应码率 + SSD中转 + 全GPU管线]")
     from qe import vertical as V
 
-    # 1) 自适应码率 + CQ 24 肉眼无损压缩：常规 30fps 上限 4500k，60fps 游戏留足 5500k 余量不发糊
+    # 1) 自适应码率 + CQ 24 肉眼无损压缩：低码率原片紧跟原片防倒涨(最低兜 650k)，高码率 30fps 封顶 4500k、60fps 封顶 5500k
     check(V._target_max_kbps({"kbps": 0}) == 4500
-          and V._target_max_kbps({"kbps": 2200}) == 3000
-          and V._target_max_kbps({"kbps": 4000}) == 4200
+          and V._target_max_kbps({"kbps": 800}) == 920
+          and V._target_max_kbps({"kbps": 2200}) == 2530
+          and V._target_max_kbps({"kbps": 4000}) == 4500
           and V._target_max_kbps({"kbps": 10000}) == 4500
           and V._target_max_kbps({"kbps": 10000, "fps": 60}) == 5500,
-          "自适应码率上限精准(30fps/60fps分层)")
+          "自适应码率上限精准(低码率不倒涨 + 30fps/60fps分层)")
 
     # 2) 异盘（如 X:\）触发本机 SSD 临时中转，同盘不额外拷贝
     same_tmp = tmp / "_处理中_same.mp4"

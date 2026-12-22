@@ -135,17 +135,19 @@ def probe(path: str, ffmpeg: str = "") -> dict:
 
 
 def _target_max_kbps(info: dict | None, cq: int | None = None) -> int:
-    """按原片码率、帧率与所选 CQ 档位算 VBR 上限（CQ 越小给越充裕码率上限，60fps 额外留足余量不发糊）。"""
+    """按原片视频码率、帧率与所选 CQ 档位算 VBR 上限：
+    - 低码率原片(如 700~1500k 抖音/B站游戏片)严格跟原片码率封顶(最低仅兜 650k)，杜绝转竖屏体积倒涨 2~5 倍；
+    - 高码率原片(如 8000k+)仍按 CQ 档位上限(4500~6500k)稳健压缩，60fps 额外留足余量不发糊。"""
     d = info or {}
     src_k = int(d.get("kbps") or 0)
     fps_hi = float(d.get("fps") or 0) >= 45.0
     cq_v = clamp_cq(DEFAULT_CQ if cq is None else cq)
     # (30fps上限, 60fps上限, 下限, 原片倍率)
     table = {
-        21: (6000, 8000, 3500, 1.15),
-        22: (5500, 6500, 3500, 1.10),
-        23: (5000, 6000, 3200, 1.08),
-        24: (4500, 5500, 3000, 1.05),
+        21: (6000, 8000, 700, 1.30),
+        22: (5500, 6500, 700, 1.22),
+        23: (5000, 6000, 650, 1.18),
+        24: (4500, 5500, 650, 1.15),
     }
     hi30, hi60, lo, mult = table[cq_v]
     hi = hi60 if fps_hi else hi30
@@ -153,8 +155,8 @@ def _target_max_kbps(info: dict | None, cq: int | None = None) -> int:
         return hi
     if cq_v == 21:
         # CQ 21 允许极高码率原片保留到 8000k，跟旧版高画质策略一致
-        return max(lo, min(8000, int(src_k * mult)))
-    return max(lo, min(hi, int(src_k * mult)))
+        return max(lo, min(8000, int(round(src_k * mult))))
+    return max(lo, min(hi, int(round(src_k * mult))))
 
 
 def _gpu_full_mode(ff: str) -> str:
@@ -227,19 +229,24 @@ def is_squarish(info: dict) -> bool:
 
 def _cmd(ff: str, src: str, dst: str, nvenc: bool | str, progress: bool = False,
          max_kbps: int = 4500, fps: float = 30.0, cq: int = DEFAULT_CQ) -> list[str]:
-    cap = max(2500, int(max_kbps or 4500))
+    cap = max(650, int(max_kbps or 4500))
     cq_v = clamp_cq(cq)
     crf_map = {21: 21, 22: 21, 23: 22, 24: 23}
     crf_s = str(crf_map[cq_v])
     cq_s = str(cq_v)
     prog = ["-progress", "pipe:1", "-nostats"] if progress else []
+    nv_hq = [
+        "-c:v", "h264_nvenc", "-preset", "p4", "-profile:v", "high",
+        "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
+        "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+        "-spatial_aq", "1", "-rc-lookahead", "16",
+    ]
     if nvenc == "gpu_pad":
         return [
             ff, "-hide_banner", "-loglevel", "error", "-y",
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src,
             "-vf", "scale_cuda=1080:-2:interp_algo=bicubic,pad_cuda=1080:1920:(ow-iw)/2:(oh-ih)/2:black",
-            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
-            "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+            *nv_hq,
             "-c:a", "copy", "-movflags", "+faststart", *prog, dst,
         ]
     if nvenc == "gpu_scale_pad":
@@ -251,13 +258,17 @@ def _cmd(ff: str, src: str, dst: str, nvenc: bool | str, progress: bool = False,
             ff, "-hide_banner", "-loglevel", "error", "-y",
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src,
             "-vf", vf,
-            "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
-            "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+            *nv_hq,
             "-c:a", "copy", "-movflags", "+faststart", *prog, dst,
         ]
-    enc = (["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
-            "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"] if nvenc
-           else ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf_s])
+    if nvenc == "nvenc_basic":
+        enc = ["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
+               "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"]
+    elif nvenc:
+        enc = nv_hq
+    else:
+        enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf_s,
+               "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"]
     return [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-filter_complex", FILTER,
             *enc, "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", *prog, dst]
 
@@ -362,12 +373,12 @@ def _convert(src: Path, work_tmp: Path, dst_tmp: Path, ff: str, stop, keep_orig:
     rot_val = int(info.get("rot") or 0)
     sw, sh = int(info.get("w") or 0), int(info.get("h") or 0)
 
-    # 3 级编码管线：单流 GPU 加速(NVDEC+scale_cuda+pad+NVENC) → CPU 滤镜+NVENC → CPU 兜底(libx264)
+    # 4 级编码管线：单流 GPU 加速(NVDEC+scale_cuda+pad+NVENC High/AQ) → CPU 滤镜+NVENC High/AQ → 基础 NVENC → CPU 兜底(libx264)
     modes: list[bool | str] = []
     gmode = _gpu_full_mode(ff)
     if gmode and rot_val == 0 and (sw <= 0 or sh <= 0 or (sw * 1920 >= sh * 1080)):
         modes.append("gpu_pad" if gmode == "pad" else "gpu_scale_pad")
-    modes.extend([True, False])
+    modes.extend([True, "nvenc_basic", False])
 
     for nvenc in modes:
         reader_th = None

@@ -211,6 +211,27 @@ def safe_move(src: str, dst: str) -> str:
             raise
 
 
+def _target_max_kbps(info: dict | None, cq: int = 24) -> int:
+    """Match source video bitrate to avoid inflating low-bitrate clips while capping high-bitrate ones."""
+    d = info or {}
+    src_k = int(d.get("kbps") or 0)
+    fps_hi = float(d.get("fps") or 0) >= 45.0
+    cq_v = max(21, min(24, int(cq or 24)))
+    table = {
+        21: (6000, 8000, 700, 1.30),
+        22: (5500, 6500, 700, 1.22),
+        23: (5000, 6000, 650, 1.18),
+        24: (4500, 5500, 650, 1.15),
+    }
+    hi30, hi60, lo, mult = table[cq_v]
+    hi = hi60 if fps_hi else hi30
+    if src_k <= 0:
+        return hi
+    if cq_v == 21:
+        return max(lo, min(8000, int(round(src_k * mult))))
+    return max(lo, min(hi, int(round(src_k * mult))))
+
+
 def resolve_share_root(cfg_root: str, cfg_unc: str = "") -> tuple[str, bool]:
     """Locate shared media directory:
     1) Try configured share_root directly;
@@ -459,34 +480,47 @@ class WorkerNode:
         keep_orig = bool(task.get("keep_orig", True))
         crf_map = {21: "21", 22: "21", 23: "22", 24: "23"}
         src_p = Path(src)
+        info = self._probe_media(str(src_p))
+        cap = max(650, _target_max_kbps(info, cq))
         vert_dir = src_p.parent / VERT_DIR
         vert_dir.mkdir(parents=True, exist_ok=True)
         out_p = vert_dir / (src_p.stem + ".mp4")
         tmp_local = Path(tempfile.gettempdir()) / f"mw_v_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4"
         self._progress(tid, "显卡转竖屏中")
         try:
-            enc = (
-                ["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
-                 "-maxrate", "4500k", "-bufsize", "9000k"]
-                if self.has_nvenc
-                else ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf_map[cq]]
-            )
-            cmd = [
-                self.ff, "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(src_p), "-filter_complex", FILTER,
-                *enc, "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(tmp_local),
-            ]
-            p = subprocess.run(cmd, capture_output=True, timeout=600, creationflags=_NOWIN)
-            if p.returncode != 0 and self.has_nvenc:
-                cmd_cpu = [
+            enc_plans = []
+            if self.has_nvenc:
+                enc_plans.append([
+                    "-c:v", "h264_nvenc", "-preset", "p4", "-profile:v", "high",
+                    "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
+                    "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+                    "-spatial_aq", "1", "-rc-lookahead", "16",
+                ])
+                enc_plans.append([
+                    "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
+                    "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+                ])
+            enc_plans.append([
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", crf_map[cq],
+                "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+            ])
+            p = None
+            for enc in enc_plans:
+                cmd = [
                     self.ff, "-hide_banner", "-loglevel", "error", "-y",
                     "-i", str(src_p), "-filter_complex", FILTER,
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", crf_map[cq],
-                    "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(tmp_local),
+                    *enc, "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(tmp_local),
                 ]
-                p = subprocess.run(cmd_cpu, capture_output=True, timeout=600, creationflags=_NOWIN)
-            if p.returncode != 0 or not tmp_local.is_file() or tmp_local.stat().st_size < 1024:
-                err = (p.stderr or b"").decode("utf-8", "replace")[-200:]
+                p = subprocess.run(cmd, capture_output=True, timeout=600, creationflags=_NOWIN)
+                if p.returncode == 0 and tmp_local.is_file() and tmp_local.stat().st_size >= 1024:
+                    break
+                try:
+                    if tmp_local.exists():
+                        tmp_local.unlink()
+                except OSError:
+                    pass
+            if p is None or p.returncode != 0 or not tmp_local.is_file() or tmp_local.stat().st_size < 1024:
+                err = ((p.stderr if p else b"") or b"").decode("utf-8", "replace")[-200:]
                 return {"ok": False, "error": f"transcode failed: {err or 'empty output'}"}
             dst_tmp = out_p.with_suffix(".mp4.part")
             shutil.copy2(str(tmp_local), str(dst_tmp))
@@ -555,7 +589,7 @@ class WorkerNode:
 
     # ---------------- Task 3: Audio level inspection ----------------
     def _probe_media(self, path: str) -> dict:
-        out = {"dur": 0.0, "w": 0, "h": 0, "has_audio": None}
+        out = {"dur": 0.0, "w": 0, "h": 0, "has_audio": None, "fps": 0.0, "kbps": 0}
         if not self.ff:
             return out
         try:
@@ -566,6 +600,27 @@ class WorkerNode:
         m_d = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", txt)
         if m_d:
             out["dur"] = int(m_d.group(1)) * 3600 + int(m_d.group(2)) * 60 + float(m_d.group(3))
+        m_vl = re.search(r"Stream #\S+.*?Video:[^\r\n]+", txt)
+        if m_vl:
+            vl = m_vl.group(0)
+            m_f = re.search(r"(\d+(?:\.\d+)?)\s*fps", vl) or re.search(r"(\d+(?:\.\d+)?)\s*tbr", vl)
+            if m_f:
+                try:
+                    out["fps"] = float(m_f.group(1))
+                except ValueError:
+                    pass
+            m_b = re.search(r"(\d+)\s*kb/s", vl)
+            if m_b:
+                out["kbps"] = int(m_b.group(1))
+        if not out["kbps"]:
+            m_b2 = re.search(r"bitrate:\s*(\d+)\s*kb/s", txt)
+            if m_b2:
+                out["kbps"] = int(m_b2.group(1))
+        if not out["kbps"] and out["dur"] > 0.5:
+            try:
+                out["kbps"] = int(os.path.getsize(path) * 8 / out["dur"] / 1000)
+            except OSError:
+                pass
         m_v = re.search(r"Stream #\S+.*?Video:.*?,\s*(\d{2,5})x(\d{2,5})", txt)
         if m_v:
             w, h = int(m_v.group(1)), int(m_v.group(2))
