@@ -11626,6 +11626,97 @@ def test_worker_hub_and_remote_autopilot(tmp: Path):
         rec.close()
 
 
+def test_structured_video_ledger_and_log_dialog(tmp: Path):
+    """结构化留痕账本(2026-12-22):
+    - 精准区分 大幅压缩 / 保真转竖屏 / 原片直发(未压)，合并改名前后为同一条视频档案；
+    - 统计累计省体积、本机/子端分工、全自动/手动来源；
+    - 弹窗默认全部收起按账号折叠、支持压缩状态筛选、全部展开/收起与切回原始时间线。"""
+    print("\n[结构化留痕账本: 压缩实情 + 按账号折叠 + 筛选与兼容]")
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from qe import aplog, config as _cfg
+    from gui.assistant_panel import AutopilotLogDialog, _AccountLedgerCard, _VideoLedgerRow
+
+    old_ctx = getattr(_cfg._LOCAL_CTX, "data_dir", "")
+    _cfg._LOCAL_CTX.data_dir = str(tmp / "ledger_data")
+    try:
+        day = "2026-12-22"
+        # 1) 高码率原片大幅压缩 + 改名 + 剪片尾 + 子端转码 + 发布
+        aplog.record_event(
+            "三角洲密探君", "老标题 #a #b", "vertical", source="全自动", ok=True,
+            path=str(tmp / "arc" / "竖屏" / "老标题 #a #b.mp4"),
+            orig_bytes=15 * 1024 * 1024, new_bytes=5 * 1024 * 1024,
+            orig_res="1920×1080", new_res="1080×1920", orig_kbps=8200, new_kbps=2700,
+            cq=23, worker="靠窗2060", elapsed_sec=4.2, day_iso=day,
+        )
+        aplog.record_event(
+            "三角洲密探君", "新标题 #a", "rename", source="全自动", ok=True,
+            old_title="老标题 #a #b", new_title="新标题 #a", reason="整理话题", day_iso=day,
+        )
+        aplog.record_event(
+            "三角洲密探君", "新标题 #a", "outro", source="全自动", ok=True,
+            cut_sec=3.5, worker="本机", day_iso=day,
+        )
+        aplog.record_event(
+            "三角洲密探君", "新标题 #a", "publish", source="全自动", ok=True,
+            path=str(tmp / "arc" / "竖屏" / "新标题 #a.mp4"),
+            worker="本机", elapsed_sec=2.6, article_id="AID_COMP", day_iso=day,
+        )
+        # 2) 低码率原片保真转竖屏（手动）
+        aplog.record_event(
+            "云顶上分情报局", "低码率棋局", "vertical", source="手动", ok=True,
+            orig_bytes=4 * 1024 * 1024, new_bytes=int(4.5 * 1024 * 1024),
+            orig_res="720×960", new_res="1080×1920", orig_kbps=1600, new_kbps=1800,
+            cq=23, worker="本机", elapsed_sec=2.1, day_iso=day,
+        )
+        aplog.record_event(
+            "云顶上分情报局", "低码率棋局", "publish", source="手动", ok=True,
+            worker="本机", elapsed_sec=1.9, article_id="AID_LOSSLESS", day_iso=day,
+        )
+        # 3) 本来就是竖屏：原片直发(未压)
+        aplog.record_event(
+            "国漫解说馆z", "原生竖屏动画", "publish", source="全自动", ok=True,
+            new_bytes=6 * 1024 * 1024, orig_res="1080×1920", orig_kbps=2400,
+            worker="本机", elapsed_sec=2.2, article_id="AID_DIRECT", day_iso=day,
+        )
+        # 4) 拦截跳过
+        aplog.record_event(
+            "国漫解说馆z", "含平台词视频", "skip", source="全自动", ok=False,
+            reason="标题含别的平台名(抖音)", day_iso=day,
+        )
+
+        ledger = aplog.load_video_ledger(day)
+        kpi = ledger["kpi"]
+        check(kpi["total_videos"] == 4 and kpi["published"] == 3 and kpi["compressed"] == 1
+              and kpi["lossless_vert"] == 1 and kpi["direct"] == 2 and kpi["problems"] == 1
+              and kpi["saved_bytes"] == 10 * 1024 * 1024 and kpi["remote_vert"] == 1 and kpi["local_vert"] == 1
+              and kpi["manual_count"] == 1,
+              f"账本汇总与压缩分类/省体积/分工精准 -> {kpi}")
+        v_comp = next(v for v in ledger["videos"] if v["title"] == "新标题 #a")
+        check(v_comp["orig_title"] == "老标题 #a #b" and "大幅压缩 -67%" in v_comp["comp_label"]
+              and v_comp["vert_worker"] == "靠窗2060" and v_comp["outro_cut_sec"] == 3.5,
+              f"改名前后合并为同一条完整视频档案 -> {v_comp}")
+
+        dlg = AutopilotLogDialog(day_iso=day)
+        cards = dlg.findChildren(_AccountLedgerCard)
+        check(len(cards) == 3 and all(not c._expanded for c in cards),
+              f"弹窗默认按账号折叠且全部收起 -> cards={len(cards)}")
+        dlg._expand_all()
+        rows = dlg.findChildren(_VideoLedgerRow)
+        check(len(rows) == 4, f"全部展开后显示 4 条完整视频行 -> {len(rows)}")
+        dlg._set_comp_filter("compressed")
+        rows_c = dlg.findChildren(_VideoLedgerRow)
+        check(len(rows_c) == 1 and rows_c[0]._v["title"] == "新标题 #a", "筛选「大幅压缩」精准命中 1 条")
+        dlg._set_comp_filter("problem")
+        rows_p = dlg.findChildren(_VideoLedgerRow)
+        check(len(rows_p) == 1 and rows_p[0]._v["title"] == "含平台词视频", "筛选「仅看异常/跳过」精准命中 1 条")
+        dlg._set_view_mode("timeline")
+        check(dlg.stack.currentIndex() == 1, "可一键切换到原始时间线视图")
+        dlg.close()
+    finally:
+        _cfg._LOCAL_CTX.data_dir = old_ctx
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -11757,6 +11848,7 @@ if __name__ == "__main__":
     test_edu_direct_and_big_first(tmp)
     test_title_promo_clean_and_ai(tmp)
     test_worker_hub_and_remote_autopilot(tmp)
+    test_structured_video_ledger_and_log_dialog(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

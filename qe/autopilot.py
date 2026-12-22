@@ -67,6 +67,36 @@ def _adaptive_vert_workers(deps: dict | None = None) -> int:
     return 3
 
 
+def _safe_size(p: str) -> int:
+    try:
+        return int(os.path.getsize(p)) if p and os.path.isfile(p) else 0
+    except OSError:
+        return 0
+
+
+def _video_meta(path: str, chk: dict | None = None) -> tuple[int, str, int, float]:
+    sz = _safe_size(path)
+    c = chk or {}
+    w, h = int(c.get("w") or 0), int(c.get("h") or 0)
+    dur = float(c.get("dur") or 0.0)
+    kbps = int(c.get("kbps") or 0)
+    if not kbps and sz > 0 and dur > 0.5:
+        kbps = int(sz * 8 / dur / 1000)
+    res = f"{w}×{h}" if (w > 0 and h > 0) else ""
+    return sz, res, kbps, dur
+
+
+def _fmt_vert_delta(orig_b: int, new_b: int, elapsed: float) -> str:
+    parts = []
+    if orig_b > 0 and new_b > 0:
+        pct = (orig_b - new_b) / orig_b * 100.0
+        tag = f"大幅压缩 -{pct:.0f}%" if pct >= 15.0 else (f"保真 -{pct:.0f}%" if pct >= 1.0 else (f"保真 +{abs(pct):.0f}%" if pct <= -1.0 else "保真"))
+        parts.append(f"{aplog.fmt_mb(orig_b)}→{aplog.fmt_mb(new_b)}，{tag}")
+    if elapsed > 0:
+        parts.append(f"{elapsed:.1f}s")
+    return f"（{' · '.join(parts)}）" if parts else ""
+
+
 _ACC_LOCK = threading.Lock()
 _ACC_LISTENERS: list[Callable[[dict], None]] = []
 _TASK_LOCK = threading.Lock()
@@ -1287,6 +1317,8 @@ class _StreamPublisher:
 
                 r = None
                 _used_worker = ""
+                _t_pub0 = time.monotonic()
+                _pub_bytes, _pub_res, _pub_kbps, _pub_dur = _video_meta(v.path, v.checks)
                 _hub = self.deps.get("worker_hub") or worker_hub.active_hub()
                 _wid = _hub.pick_worker(nick, "publish_video", self.st) if (_hub is not None and hasattr(cl, "token")) else None
                 if _wid and _hub is not None:
@@ -1356,6 +1388,11 @@ class _StreamPublisher:
                 with self.slock:
                     self.unsure.append({"account": nick, "title": v.title, "path": v.path, "error": str(e)[:80]})
                 aplog.write("④发布", f"结果不明：《{v.title}》—— {str(e)[:80]}", level="WARN", account=nick, day_iso=self.day_iso)
+                aplog.record_event(
+                    nick, v.title, "unsure", source="全自动", ok=False, path=v.path,
+                    new_bytes=_pub_bytes, orig_res=_pub_res, orig_kbps=_pub_kbps,
+                    reason=str(e)[:120], day_iso=self.day_iso,
+                )
                 self._upd_acc(nick, detail=f"结果不明：《{v.title[:20]}》")
                 return "unsure"
             except Exception as e:
@@ -1375,6 +1412,11 @@ class _StreamPublisher:
                     "④发布",
                     f"{'密钥失效/' if is_fatal else ''}发布失败：《{v.title}》—— {raw[:100]}",
                     level="ERROR", account=nick, day_iso=self.day_iso,
+                )
+                aplog.record_event(
+                    nick, v.title, "fail", source="全自动", ok=False, path=v.path,
+                    new_bytes=_pub_bytes, orig_res=_pub_res, orig_kbps=_pub_kbps,
+                    reason=raw[:120], day_iso=self.day_iso,
                 )
                 if is_fatal:
                     self._upd_acc(nick, status="error", stage="密钥失效", detail=f"密钥失效：{raw[:40]}", fail_delta=1)
@@ -1424,10 +1466,17 @@ class _StreamPublisher:
             _wtag = f"[{_used_worker}] " if _used_worker else ""
             _emit_task({"op": "done", "id": tid_pub, "account": nick, "title": v.title, "summary": f"{_wtag}已发布"}, self.deps)
             _emit_task({"op": "phase", "stage_idx": 4, "label": self.stage_short, "done": dn_now, "total": tot_now, "unit": "条"}, self.deps)
+            _pub_elapsed = max(0.1, time.monotonic() - _t_pub0)
             aplog.write(
                 self.stage_tag,
                 f"{_wtag}发布成功：《{v.title}》（article_id={r.get('article_id', '')}）",
                 level="OK", account=nick, day_iso=self.day_iso,
+            )
+            aplog.record_event(
+                nick, v.title, "publish", source="全自动", ok=True, path=v.path,
+                new_bytes=_pub_bytes, orig_res=_pub_res, orig_kbps=_pub_kbps,
+                worker=_used_worker or "本机", elapsed_sec=_pub_elapsed,
+                article_id=str(r.get("article_id") or ""), day_iso=self.day_iso,
             )
             self._upd_acc(nick, status="running", stage=self.stage_short, detail=f"已发：《{v.title[:22]}》", sent_delta=1)
             return "ok"
@@ -1875,6 +1924,10 @@ def _run_impl(
                 sk_entry["target_account"] = gamecheck.account_of_game(gw_one)
             skipped_items.append(sk_entry)
             aplog.write("②检查", f"拦截跳过：《{v.title}》—— {'、'.join(reasons)}", level="SKIP", account=v.account, day_iso=day_iso)
+            aplog.record_event(
+                v.account, v.title, "skip", source="全自动", ok=False, path=v.path,
+                reason="、".join(reasons), day_iso=day_iso,
+            )
             _set_acc(v.account, detail=f"跳过：《{v.title[:18]}》", skip_delta=1)
         else:
             if nt:
@@ -1908,12 +1961,20 @@ def _run_impl(
                 for v, dup_reason, _nv, _op in cands_d:
                     skipped_items.append({"account": nick, "title": v.title, "reasons": [dup_reason], "path": v.path})
                     aplog.write("②检查", f"拦截跳过：《{v.title}》—— {dup_reason}（该号同名共 {total_dups} 条，超 {AUTO_RENAME_DUP_MAX} 条需拍板）", level="SKIP", account=nick, day_iso=day_iso)
+                    aplog.record_event(
+                        nick, v.title, "skip", source="全自动", ok=False, path=v.path,
+                        reason=f"{dup_reason}（同批 {total_dups} 条超限需拍板）", day_iso=day_iso,
+                    )
                     _set_acc(nick, detail=f"跳过：《{v.title[:18]}》", skip_delta=1)
                 continue
             if dup_asker is None and not ai_cfg_dup.key:
                 for v, dup_reason, _nv, _op in cands_d:
                     skipped_items.append({"account": nick, "title": v.title, "reasons": [dup_reason], "path": v.path})
                     aplog.write("②检查", f"拦截跳过：《{v.title}》—— {dup_reason}（未配 AI Key 无法自动改名）", level="SKIP", account=nick, day_iso=day_iso)
+                    aplog.record_event(
+                        nick, v.title, "skip", source="全自动", ok=False, path=v.path,
+                        reason=f"{dup_reason}（未配 AI Key）", day_iso=day_iso,
+                    )
                     _set_acc(nick, detail=f"跳过：《{v.title[:18]}》", skip_delta=1)
                 continue
             used_set = set(sent_title_keys.get(nick, set())) | set(seen_batch_titles.get(nick, set()))
@@ -1987,6 +2048,10 @@ def _run_impl(
                             "②重名自动改",
                             f"同号同名共 {total_dups} 条（≤{AUTO_RENAME_DUP_MAX}），自动改名并继续发布：《{old_title}》→《{new_t}》",
                             level="OK", account=nick, day_iso=day_iso,
+                        )
+                        aplog.record_event(
+                            nick, new_t, "rename", source="全自动", ok=True, path=new_p,
+                            old_title=old_title, new_title=new_t, reason="防重名自动改名", day_iso=day_iso,
                         )
                         continue
                     except Exception as e:
@@ -2090,6 +2155,10 @@ def _run_impl(
                         renamed_count += 1
                     extra_s = f"（{promo_note}）" if promo_note else ""
                     aplog.write("③改标题", f"《{old_title}》 → 《{v.title}》{extra_s}", level="OK", account=v.account, day_iso=day_iso)
+                    aplog.record_event(
+                        v.account, v.title, "rename", source="全自动", ok=True, path=v.path,
+                        old_title=old_title, new_title=v.title, reason=promo_note or "整理标题/话题", day_iso=day_iso,
+                    )
                 except Exception as e:
                     aplog.write("③改标题", f"改名失败：《{v.title}》—— {e}", level="WARN", account=v.account, day_iso=day_iso)
 
@@ -2133,12 +2202,14 @@ def _run_impl(
             # 1) 横屏 / 偏方转竖屏（优先派给空闲远程子端显卡，不占本机显卡槽；掉线自动回退本机）
             if id(v) in needs_vert_ids:
                 tid_v = f"vert:{id(v)}"
-                v_dur = float((v.checks or {}).get("dur") or 0.0)
+                _orig_b, _orig_res, _orig_k, v_dur = _video_meta(v.path, v.checks)
+                _cq_used = vertical.clamp_cq(st.get("vertical_cq", vertical.DEFAULT_CQ))
                 init_full, init_short, _ = fmt_dur_progress(0.0, v_dur)
                 _rem_ok = False
                 _rwid = _whub.pick_worker(v.account, "vertical", st) if _whub is not None else None
                 if _rwid and _whub is not None:
                     _rwname = _whub.worker_name(_rwid)
+                    _t_v0 = time.monotonic()
                     _emit_task({
                         "op": "start", "id": tid_v, "stage": f"{_rwname}转竖屏", "tone": "acc",
                         "account": v.account, "title": v.title, "metric": f"派给[{_rwname}]", "pct": None,
@@ -2148,12 +2219,21 @@ def _run_impl(
                     try:
                         new_p, _orig = _whub.run_vertical(
                             st, v.path, account=v.account, title=v.title,
-                            cq=vertical.clamp_cq(st.get("vertical_cq", vertical.DEFAULT_CQ)),
+                            cq=_cq_used,
                             keep_orig=True, worker_id=_rwid, stopped=stopped,
                         )
                         v.path = new_p
                         _rem_ok = True
-                        aplog.write("③转竖屏", f"[{_rwname}] 转竖屏成功：《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
+                        _v_el = max(0.1, time.monotonic() - _t_v0)
+                        _new_b = _safe_size(new_p)
+                        _new_k = int(_new_b * 8 / v_dur / 1000) if (_new_b > 0 and v_dur > 0.5) else 0
+                        aplog.write("③转竖屏", f"[{_rwname}] 转竖屏成功：《{v.title}》{_fmt_vert_delta(_orig_b, _new_b, _v_el)}", level="OK", account=v.account, day_iso=day_iso)
+                        aplog.record_event(
+                            v.account, v.title, "vertical", source="全自动", ok=True, path=new_p,
+                            orig_bytes=_orig_b, new_bytes=_new_b, orig_res=_orig_res, new_res="1080×1920",
+                            orig_kbps=_orig_k, new_kbps=_new_k, cq=_cq_used, worker=_rwname,
+                            elapsed_sec=_v_el, day_iso=day_iso,
+                        )
                         _set_acc(v.account, status="running", stage="转竖屏", detail=f"[{_rwname}]已转竖屏：《{v.title[:18]}》")
                         with p_lock:
                             v_done[0] += 1
@@ -2188,6 +2268,7 @@ def _run_impl(
                             }, deps)
                             _set_acc(_v.account, status="running", stage=f"转竖屏·{short_s}", detail=f"正在转 {full_s}：《{_v.title[:18]}》")
 
+                        _t_v0 = time.monotonic()
                         try:
                             v_kw: dict[str, Any] = {"stop": stopped, "keep_orig": False}
                             if _fn_accepts(to_vert_fn, "out_subdir"):
@@ -2197,10 +2278,19 @@ def _run_impl(
                             if _fn_accepts(to_vert_fn, "total_dur"):
                                 v_kw["total_dur"] = v_dur
                             if _fn_accepts(to_vert_fn, "cq"):
-                                v_kw["cq"] = vertical.clamp_cq(st.get("vertical_cq", vertical.DEFAULT_CQ))
+                                v_kw["cq"] = _cq_used
                             new_p, _orig = to_vert_fn(v.path, ff, **v_kw)
                             v.path = new_p
-                            aplog.write("③转竖屏", f"转竖屏成功：《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
+                            _v_el = max(0.1, time.monotonic() - _t_v0)
+                            _new_b = _safe_size(new_p)
+                            _new_k = int(_new_b * 8 / v_dur / 1000) if (_new_b > 0 and v_dur > 0.5) else 0
+                            aplog.write("③转竖屏", f"转竖屏成功：《{v.title}》{_fmt_vert_delta(_orig_b, _new_b, _v_el)}", level="OK", account=v.account, day_iso=day_iso)
+                            aplog.record_event(
+                                v.account, v.title, "vertical", source="全自动", ok=True, path=new_p,
+                                orig_bytes=_orig_b, new_bytes=_new_b, orig_res=_orig_res, new_res="1080×1920",
+                                orig_kbps=_orig_k, new_kbps=_new_k, cq=_cq_used, worker="本机",
+                                elapsed_sec=_v_el, day_iso=day_iso,
+                            )
                             _set_acc(v.account, status="running", stage="转竖屏", detail=f"已转竖屏：《{v.title[:20]}》")
                             with p_lock:
                                 v_done[0] += 1
@@ -2212,6 +2302,11 @@ def _run_impl(
                         except Exception as e:
                             _emit_task({"op": "done", "id": tid_v, "account": v.account, "title": v.title, "summary": "转竖屏失败"}, deps)
                             aplog.write("③转竖屏", f"转竖屏失败：《{v.title}》—— {str(e)[:80]}", level="ERROR", account=v.account, day_iso=day_iso)
+                            aplog.record_event(
+                                v.account, v.title, "vertical", source="全自动", ok=False, path=v.path,
+                                orig_bytes=_orig_b, orig_res=_orig_res, orig_kbps=_orig_k, worker="本机",
+                                reason=str(e)[:120], day_iso=day_iso,
+                            )
                             _set_acc(v.account, detail=f"转竖屏失败：《{v.title[:16]}》", skip_delta=1)
                             with p_lock:
                                 skipped_items.append({"account": v.account, "title": v.title, "reasons": [f"转竖屏失败:{str(e)[:40]}"], "path": v.path})
@@ -2246,6 +2341,10 @@ def _run_impl(
                             "day_iso": day_iso,
                         }
                         aplog.write("③剪结尾", f"剪片尾成功（剪掉末尾 {gone:.1f} 秒）：《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
+                        aplog.record_event(
+                            v.account, v.title, "outro", source="全自动", ok=True, path=new_p,
+                            cut_sec=float(gone or 0), worker="本机", day_iso=day_iso,
+                        )
                         _set_acc(v.account, status="running", stage="剪片尾", detail=f"已剪片尾 {gone:.1f}s：《{v.title[:18]}》", outro_delta=1)
                         with p_lock:
                             o_done[0] += 1
@@ -2259,6 +2358,10 @@ def _run_impl(
                     except Exception as e:
                         _emit_task({"op": "done", "id": tid_o, "account": v.account, "title": v.title, "summary": "剪片尾失败"}, deps)
                         aplog.write("③剪结尾", f"剪片尾失败：《{v.title}》—— {str(e)[:80]}", level="ERROR", account=v.account, day_iso=day_iso)
+                        aplog.record_event(
+                            v.account, v.title, "outro", source="全自动", ok=False, path=v.path,
+                            reason=str(e)[:120], day_iso=day_iso,
+                        )
                         _set_acc(v.account, detail=f"剪片尾失败：《{v.title[:16]}》", skip_delta=1)
                         with p_lock:
                             skipped_items.append({"account": v.account, "title": v.title, "reasons": [f"自动剪片尾失败:{str(e)[:40]}"], "path": v.path})

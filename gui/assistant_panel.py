@@ -10,9 +10,9 @@ import re as _re
 import time
 
 from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter,
-                               QTextBrowser, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+                               QLineEdit, QMenu, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+                               QSplitter, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget)
 
 from gui import theme as TH
 from qe import aplog, assistant as A, autopilot as AP, redo
@@ -50,35 +50,305 @@ class _TaskWorker(QThread):
             self.finished_err.emit(str(e))
 
 
+class _VideoLedgerRow(QFrame):
+    """单条视频完整留痕行：支持双击打开所在文件夹、右键打开文件夹/复制标题/复制参数。"""
+
+    def __init__(self, v: dict, t: dict, on_open_dir, on_copy_title, parent=None):
+        super().__init__(parent)
+        self._v = v
+        self._on_open_dir = on_open_dir
+        self._on_copy_title = on_copy_title
+        self.setObjectName("logVidRow")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        st = v.get("status") or ""
+        if st in ("失败", "结果不明"):
+            bg = t["rows"]["red"]
+        elif st == "跳过":
+            bg = t["rows"]["yellow"]
+        else:
+            bg = t["card"]
+        self.setStyleSheet(
+            f"QFrame#logVidRow {{ background:{bg}; border:1px solid {t['line2']}; border-radius:10px; }}"
+            f"QFrame#logVidRow:hover {{ border-color:{t['acc']}; }}"
+        )
+
+        # 构造鼠标悬停完整技术提示
+        tip_lines = [f"标题：{v.get('title', '')}"]
+        if v.get("orig_title"):
+            tip_lines.append(f"原标题：{v['orig_title']}")
+        if v.get("orig_res") or v.get("new_res"):
+            tip_lines.append(f"分辨率：{v.get('orig_res') or '?'} → {v.get('new_res') or v.get('orig_res') or '?'}")
+        if v.get("orig_kbps") or v.get("new_kbps"):
+            tip_lines.append(f"码率：{v.get('orig_kbps') or '?'} kbps → {v.get('new_kbps') or v.get('orig_kbps') or '?'} kbps")
+        if v.get("cq"):
+            tip_lines.append(f"转码档位：CQ {v['cq']}")
+        if v.get("path"):
+            tip_lines.append(f"位置：{v['path']}")
+        tip_lines.append("（双击直接打开所在文件夹，右键可复制标题）")
+        self.setToolTip("\n".join(tip_lines))
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 7, 10, 7)
+        lay.setSpacing(4)
+
+        # 第一行：压缩标签 + 标题（含改名前后）+ 来源 + 结果状态 + 时间
+        r1 = QHBoxLayout()
+        r1.setSpacing(7)
+
+        ck = v.get("comp_kind") or "direct"
+        clab = v.get("comp_label") or "原片直发(未压)"
+        if ck == "compressed":
+            cfg, cbg = t["ok"], t["ok_bg"]
+        elif ck == "lossless_vert":
+            cfg, cbg = t["acc"], t["acc_bg"]
+        else:
+            cfg, cbg = t["dim"], t["soft"]
+        badge = QLabel(clab)
+        badge.setStyleSheet(
+            f"color:{cfg}; background:{cbg}; border-radius:6px; padding:2px 7px; font-size:11px; font-weight:bold;"
+        )
+        r1.addWidget(badge)
+
+        title_txt = v.get("title") or ""
+        if v.get("orig_title") and v["orig_title"] != title_txt:
+            t_html = (
+                f"<b>{_html.escape(title_txt)}</b> "
+                f"<span style='color:{t['dim']}; font-size:11px;'>（原：{_html.escape(v['orig_title'][:26])}）</span>"
+            )
+        else:
+            t_html = f"<b>{_html.escape(title_txt)}</b>"
+        lab_t = QLabel(t_html)
+        lab_t.setWordWrap(True)
+        lab_t.setStyleSheet(f"color:{t['tx']}; font-size:12px; background:transparent;")
+        r1.addWidget(lab_t, 1)
+
+        src_s = v.get("source") or "全自动"
+        lab_src = QLabel(src_s)
+        lab_src.setStyleSheet(
+            f"color:{t['tx2']}; background:{t['soft']}; border-radius:5px; padding:1px 6px; font-size:10px;"
+        )
+        r1.addWidget(lab_src)
+
+        if st == "已发":
+            s_fg, s_bg, s_txt = t["ok"], t["ok_bg"], f"✓ 已发 {v.get('last_ts') or ''}".strip()
+        elif st == "跳过":
+            s_fg, s_bg, s_txt = t["warn"], t["warn_bg"], "跳过"
+        elif st in ("失败", "结果不明"):
+            s_fg, s_bg, s_txt = t["bad"], t["bad_bg"], st
+        else:
+            s_fg, s_bg, s_txt = t["acc"], t["acc_bg"], st or "处理中"
+        lab_st = QLabel(s_txt)
+        lab_st.setStyleSheet(
+            f"color:{s_fg}; background:{s_bg}; border-radius:6px; padding:2px 7px; font-size:11px; font-weight:bold;"
+        )
+        r1.addWidget(lab_st)
+        lay.addLayout(r1)
+
+        # 第二行：前后体积 + 执行节点 + 耗时 + 剪片尾 + 画质参数 / 失败跳过原因
+        meta_parts: list[str] = []
+        ob, nb = int(v.get("orig_bytes") or 0), int(v.get("new_bytes") or 0)
+        if v.get("converted") and ob > 0 and nb > 0:
+            meta_parts.append(f"体积 {aplog.fmt_mb(ob)} → {aplog.fmt_mb(nb)}")
+        elif nb > 0:
+            meta_parts.append(f"体积 {aplog.fmt_mb(nb)}")
+        elif ob > 0:
+            meta_parts.append(f"体积 {aplog.fmt_mb(ob)}")
+
+        wk_parts = []
+        if v.get("converted"):
+            vw = v.get("vert_worker") or "本机"
+            vs = float(v.get("vert_sec") or 0)
+            wk_parts.append(f"{vw}转码{f' {vs:.1f}s' if vs > 0 else ''}")
+        if v.get("status") == "已发":
+            pw = v.get("pub_worker") or "本机"
+            ps = float(v.get("pub_sec") or 0)
+            wk_parts.append(f"{pw}上传{f' {ps:.1f}s' if ps > 0 else ''}")
+        if wk_parts:
+            meta_parts.append(" · ".join(wk_parts))
+
+        if float(v.get("outro_cut_sec") or 0) > 0:
+            meta_parts.append(f"剪片尾 -{v['outro_cut_sec']:.1f}s")
+        if v.get("rename_note"):
+            meta_parts.append(str(v["rename_note"]))
+
+        # 画质参数明细（分辨率 / 码率 / CQ）
+        tech_parts = []
+        if v.get("orig_res"):
+            tech_parts.append(f"{v['orig_res']}→{v['new_res']}" if (v.get("new_res") and v["new_res"] != v["orig_res"]) else v["orig_res"])
+        if v.get("orig_kbps"):
+            if v.get("new_kbps") and v.get("converted"):
+                tech_parts.append(f"{v['orig_kbps']}k→{v['new_kbps']}k")
+            else:
+                tech_parts.append(f"{v['orig_kbps']}k")
+        if v.get("cq"):
+            tech_parts.append(f"CQ{v['cq']}")
+        if tech_parts:
+            meta_parts.append(" ".join(tech_parts))
+
+        if v.get("reason"):
+            meta_parts.append(f"原因：{v['reason']}")
+
+        if meta_parts:
+            lab_m = QLabel("  ·  ".join(meta_parts))
+            lab_m.setWordWrap(True)
+            m_col = t["bad"] if st in ("失败", "结果不明") else (t["warn"] if st == "跳过" else t["dim"])
+            lab_m.setStyleSheet(f"color:{m_col}; font-size:11px; background:transparent;")
+            lay.addWidget(lab_m)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._on_open_dir(self._v)
+        super().mouseDoubleClickEvent(e)
+
+    def contextMenuEvent(self, e):
+        m = QMenu(self)
+        a_dir = m.addAction("打开所在文件夹")
+        a_dir.setEnabled(bool(self._v.get("path")))
+        a_dir.triggered.connect(lambda: self._on_open_dir(self._v))
+        a_cp = m.addAction("复制视频标题")
+        a_cp.triggered.connect(lambda: self._on_copy_title(self._v.get("title") or ""))
+        if self._v.get("orig_title"):
+            a_cpo = m.addAction("复制原标题")
+            a_cpo.triggered.connect(lambda: self._on_copy_title(self._v.get("orig_title") or ""))
+        m.exec(e.globalPos())
+
+
+class _AccountLedgerCard(QFrame):
+    """按账号折叠的汇总卡片：默认收起显示一行总览，点击展开按需渲染该号每条视频明细。"""
+
+    def __init__(self, group: dict, expanded: bool, t: dict, on_toggle, on_open_dir, on_copy_title, parent=None):
+        super().__init__(parent)
+        self._group = group
+        self._expanded = expanded
+        self._t = t
+        self._on_toggle = on_toggle
+        self._on_open_dir = on_open_dir
+        self._on_copy_title = on_copy_title
+        self._built_body = False
+        self.setObjectName("logAccCard")
+        self.setStyleSheet(
+            f"QFrame#logAccCard {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:12px; }}"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 9, 12, 9)
+        root.setSpacing(8)
+
+        # 顶部可点击汇总条
+        hdr = QFrame()
+        hdr.setCursor(Qt.CursorShape.PointingHandCursor)
+        hdr.setStyleSheet("background:transparent;")
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+
+        self.lab_arrow = QLabel("▾" if expanded else "▸")
+        self.lab_arrow.setFixedWidth(14)
+        self.lab_arrow.setStyleSheet(f"color:{t['dim']}; font-size:13px; font-weight:bold;")
+        hl.addWidget(self.lab_arrow)
+
+        lab_acc = QLabel(f"<b>{_html.escape(group['account'])}</b>")
+        lab_acc.setStyleSheet(f"color:{t['tx']}; font-size:13px;")
+        hl.addWidget(lab_acc)
+
+        def _pill(txt: str, fg: str, bg: str):
+            p = QLabel(txt)
+            p.setStyleSheet(f"color:{fg}; background:{bg}; border-radius:6px; padding:2px 7px; font-size:11px; font-weight:bold;")
+            hl.addWidget(p)
+
+        _pill(f"共 {group['total']} 条", t["tx2"], t["soft"])
+        if group["published"]:
+            _pill(f"已发 {group['published']}", t["ok"], t["ok_bg"])
+        if group["compressed"]:
+            _pill(f"大幅压缩 {group['compressed']}", t["ok"], t["ok_bg"])
+        if group["lossless_vert"]:
+            _pill(f"保真转竖屏 {group['lossless_vert']}", t["acc"], t["acc_bg"])
+        if group["direct"]:
+            _pill(f"原片直发 {group['direct']}", t["dim"], t["soft"])
+        if group["saved_bytes"] > 0:
+            _pill(f"省 {aplog.fmt_mb(group['saved_bytes'])}", t["ok"], t["ok_bg"])
+        if group["problems"]:
+            _pill(f"异常/跳过 {group['problems']}", t["bad"], t["bad_bg"])
+        hl.addStretch(1)
+        if group.get("last_ts"):
+            lt = QLabel(group["last_ts"])
+            lt.setStyleSheet(f"color:{t['dim']}; font-size:11px;")
+            hl.addWidget(lt)
+
+        hdr.mousePressEvent = self._clicked_header
+        root.addWidget(hdr)
+
+        self.body = QWidget()
+        self.body.setStyleSheet("background:transparent;")
+        self.body_lay = QVBoxLayout(self.body)
+        self.body_lay.setContentsMargins(16, 2, 0, 2)
+        self.body_lay.setSpacing(6)
+        self.body.setVisible(expanded)
+        root.addWidget(self.body)
+        if expanded:
+            self._ensure_body()
+
+    def _ensure_body(self):
+        if self._built_body:
+            return
+        self._built_body = True
+        for v in self._group["videos"]:
+            self.body_lay.addWidget(_VideoLedgerRow(v, self._t, self._on_open_dir, self._on_copy_title))
+
+    def _clicked_header(self, _e):
+        self._expanded = not self._expanded
+        self.lab_arrow.setText("▾" if self._expanded else "▸")
+        if self._expanded:
+            self._ensure_body()
+        self.body.setVisible(self._expanded)
+        self._on_toggle(self._group["account"], self._expanded)
+
+
 class AutopilotLogDialog(QDialog):
-    """全自动运行留痕查看窗口：顶部 4 枚统计卡 + 级别筛选胶囊 + 折叠空巡检 + 彩色时间线自动换行排版。"""
+    """运行留痕驾驶舱窗口（2026-12-22 升级）：
+    - 默认「按账号折叠账本」（全自动 + 16 个号手动统一入账），清晰标出「大幅压缩 / 保真转竖屏 / 原片直发(未压)」、前后体积、分工耗时、画质参数；
+    - 顶部 4 枚总账 KPI 卡 + 压缩状态胶囊筛选 + 一键展开/收起 + 双击/右键打开文件夹或复制标题；
+    - 右上可随时切回「原始时间线」并保留空巡检折叠与只看异常筛选。"""
     LEVEL_FILTERS = (
         ("all", "全部"),
         ("ok", "成功"),
         ("skip", "跳过"),
         ("err", "异常/警告"),
     )
+    COMP_FILTERS = (
+        ("all", "全部"),
+        ("compressed", "大幅压缩"),
+        ("lossless_vert", "保真转竖屏"),
+        ("direct", "原片直发"),
+        ("problem", "仅看异常/跳过"),
+    )
 
     def __init__(self, day_iso: str = "", parent=None):
         super().__init__(parent)
-        self.setWindowTitle("全自动运行留痕")
-        self.resize(980, 650)
+        self.setWindowTitle("运行留痕账本")
+        self.resize(1060, 690)
+        self._view_mode = "accounts"   # accounts | timeline
+        self._comp_filter = "all"
         self._lvl_filter = "all"
+        self._expanded_accounts: set[str] = set()  # 默认全部收起
+        self._visible_accounts: list[str] = []
         self._stat_tiles: dict[str, tuple[QFrame, QLabel, QLabel, str]] = {}
+        self._stat_subs: dict[str, QLabel] = {}
 
         v = QVBoxLayout(self)
         v.setContentsMargins(18, 16, 18, 14)
-        v.setSpacing(12)
+        v.setSpacing(10)
 
-        # 1. 顶栏：标题 + 日期切换 + 实时刷新 + 打开原文件
+        # 1. 顶栏：标题 + 日期切换 + 视图切换（按账号账本 / 原始时间线）+ 实时刷新 + 打开原文件
         head = QHBoxLayout()
-        head.setSpacing(10)
-        self.lab_head = QLabel("全自动运行留痕")
+        head.setSpacing(8)
+        self.lab_head = QLabel("运行留痕账本")
         self.lab_head.setObjectName("pageTitle")
         head.addWidget(self.lab_head)
 
         self.c_day = QComboBox()
-        self.c_day.setMinimumWidth(130)
+        self.c_day.setMinimumWidth(125)
         days = aplog.list_days(30)
         want_day = (day_iso or "").strip() or (days[0] if days else aplog.log_path().stem)
         if want_day and want_day not in days:
@@ -90,6 +360,23 @@ class AutopilotLogDialog(QDialog):
             self.c_day.setCurrentIndex(idx)
         self.c_day.currentIndexChanged.connect(lambda _i: self.reload(force=True))
         head.addWidget(self.c_day)
+
+        self.b_mode_acc = QPushButton("按账号账本")
+        self.b_mode_acc.setCheckable(True)
+        self.b_mode_acc.setChecked(True)
+        self.b_mode_acc.setObjectName("logLvlBtn")
+        self.b_mode_acc.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.b_mode_acc.clicked.connect(lambda: self._set_view_mode("accounts"))
+        head.addWidget(self.b_mode_acc)
+
+        self.b_mode_tl = QPushButton("原始时间线")
+        self.b_mode_tl.setCheckable(True)
+        self.b_mode_tl.setChecked(False)
+        self.b_mode_tl.setObjectName("logLvlBtn")
+        self.b_mode_tl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.b_mode_tl.clicked.connect(lambda: self._set_view_mode("timeline"))
+        head.addWidget(self.b_mode_tl)
+
         head.addStretch(1)
 
         self.k_live = QCheckBox("实时刷新")
@@ -110,36 +397,77 @@ class AutopilotLogDialog(QDialog):
         head.addWidget(b_open)
         v.addLayout(head)
 
-        # 2. 顶部 4 枚统计 KPI 卡片
+        # 2. 顶部 4 枚总账 KPI 卡片（保留 published/processed/skipped/errors 键兼容）
         sr = QHBoxLayout()
         sr.setSpacing(10)
         for key, lbl, tone in (
             ("published", "已发布成功", "ok"),
-            ("processed", "转竖屏 / 剪片尾", "acc"),
-            ("skipped", "拦截跳过", "warn"),
-            ("errors", "出错 / 警告", "bad"),
+            ("processed", "转竖屏 / 省体积", "acc"),
+            ("workers", "本机 / 子端分工", "ok"),
+            ("skipped", "异常 / 拦截跳过", "warn"),
         ):
             box = QFrame()
             box.setObjectName("logStatBox")
-            bl = QHBoxLayout(box)
-            bl.setContentsMargins(14, 10, 14, 10)
-            bl.setSpacing(8)
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(13, 9, 13, 9)
+            bl.setSpacing(3)
+            top_r = QHBoxLayout()
+            top_r.setSpacing(8)
             lv = QLabel("0")
             ll = QLabel(lbl)
-            bl.addWidget(lv)
-            bl.addWidget(ll)
-            bl.addStretch(1)
+            top_r.addWidget(lv)
+            top_r.addWidget(ll)
+            top_r.addStretch(1)
+            bl.addLayout(top_r)
+            lsub = QLabel("")
+            lsub.setObjectName("muted")
+            bl.addWidget(lsub)
             sr.addWidget(box, 1)
             self._stat_tiles[key] = (box, lv, ll, tone)
+            self._stat_subs[key] = lsub
         v.addLayout(sr)
 
-        # 3. 筛选栏卡片：级别胶囊 + 只看异常 + 折叠空巡检 + 账号搜索
+        # 3. 筛选栏卡片：按视图自动切换对应胶囊 + 公共搜索框
         self.filter_bar = QFrame()
         self.filter_bar.setObjectName("logFilterBar")
         fl = QHBoxLayout(self.filter_bar)
         fl.setContentsMargins(12, 8, 12, 8)
         fl.setSpacing(8)
 
+        # 账本视图筛选胶囊
+        self._comp_wrap = QWidget()
+        self._comp_wrap.setStyleSheet("background:transparent;")
+        cwl = QHBoxLayout(self._comp_wrap)
+        cwl.setContentsMargins(0, 0, 0, 0)
+        cwl.setSpacing(6)
+        self._comp_btns: dict[str, QPushButton] = {}
+        for k, lab in self.COMP_FILTERS:
+            b = QPushButton(lab)
+            b.setCheckable(True)
+            b.setChecked(k == "all")
+            b.setObjectName("logLvlBtn")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, ck=k: self._set_comp_filter(ck))
+            cwl.addWidget(b)
+            self._comp_btns[k] = b
+        self.b_exp_all = QPushButton("全部展开")
+        self.b_exp_all.setObjectName("pill")
+        self.b_exp_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.b_exp_all.clicked.connect(self._expand_all)
+        cwl.addWidget(self.b_exp_all)
+        self.b_col_all = QPushButton("全部收起")
+        self.b_col_all.setObjectName("pill")
+        self.b_col_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.b_col_all.clicked.connect(self._collapse_all)
+        cwl.addWidget(self.b_col_all)
+        fl.addWidget(self._comp_wrap)
+
+        # 时间线视图筛选胶囊
+        self._tl_wrap = QWidget()
+        self._tl_wrap.setStyleSheet("background:transparent;")
+        twl = QHBoxLayout(self._tl_wrap)
+        twl.setContentsMargins(0, 0, 0, 0)
+        twl.setSpacing(6)
         self._lvl_btns: dict[str, QPushButton] = {}
         for k, lab in self.LEVEL_FILTERS:
             b = QPushButton(lab)
@@ -148,34 +476,51 @@ class AutopilotLogDialog(QDialog):
             b.setObjectName("logLvlBtn")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda _c=False, lk=k: self._set_level_filter(lk))
-            fl.addWidget(b)
+            twl.addWidget(b)
             self._lvl_btns[k] = b
-
         self.k_err = QCheckBox("只看异常 / 失败 / 跳过")
         self.k_err.toggled.connect(self._on_k_err_toggled)
-        fl.addWidget(self.k_err)
-
+        twl.addWidget(self.k_err)
         self.k_fold = QCheckBox("折叠空巡检")
         self.k_fold.setChecked(True)
         self.k_fold.setToolTip("把连续多轮「无新落稳视频」的静默巡检合并成一行，重要记录一目了然")
         self.k_fold.toggled.connect(lambda _c: self.reload(force=True))
-        fl.addWidget(self.k_fold)
+        twl.addWidget(self.k_fold)
+        self._tl_wrap.setVisible(False)
+        fl.addWidget(self._tl_wrap)
+
         fl.addStretch(1)
 
         self.ed_acc = QLineEdit()
         self.ed_acc.setObjectName("search")
-        self.ed_acc.setPlaceholderText("按账号或关键词筛选…")
-        self.ed_acc.setFixedWidth(210)
+        self.ed_acc.setPlaceholderText("按账号或标题关键词筛选…")
+        self.ed_acc.setFixedWidth(220)
         self.ed_acc.textChanged.connect(lambda _t: self.reload(force=True))
         fl.addWidget(self.ed_acc)
         v.addWidget(self.filter_bar)
 
-        # 4. 彩色结构化时间线浏览区（自动换行绝不截断、支持复制、兼容 toPlainText）
+        # 4. 主内容切换区：Page 0 按账号折叠账本 / Page 1 原始时间线
+        self.stack = QStackedWidget()
+
+        self.acc_scroll = QScrollArea()
+        self.acc_scroll.setWidgetResizable(True)
+        self.acc_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.acc_box = QWidget()
+        self.acc_lay = QVBoxLayout(self.acc_box)
+        self.acc_lay.setContentsMargins(2, 2, 2, 6)
+        self.acc_lay.setSpacing(8)
+        self.acc_lay.addStretch(1)
+        self.acc_scroll.setWidget(self.acc_box)
+        self.stack.addWidget(self.acc_scroll)
+
         self.ed_log = QTextBrowser()
         self.ed_log.setObjectName("logTimeline")
         self.ed_log.setOpenLinks(False)
         self.ed_log.setLineWrapMode(QTextBrowser.LineWrapMode.WidgetWidth)
-        v.addWidget(self.ed_log, 1)
+        self.stack.addWidget(self.ed_log)
+
+        self.stack.setCurrentIndex(0)
+        v.addWidget(self.stack, 1)
 
         # 5. 底栏
         bot = QHBoxLayout()
@@ -206,23 +551,81 @@ class AutopilotLogDialog(QDialog):
             "warn": (t["warn"], t["warn_bg"]),
             "bad": (t["bad"], t["bad_bg"]),
         }
-        for _k, (box, lv, ll, tone) in self._stat_tiles.items():
+        for k, (box, lv, ll, tone) in self._stat_tiles.items():
             fg, bg = tone_map[tone]
             box.setStyleSheet(f"QFrame#logStatBox {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:12px; }}")
-            lv.setStyleSheet(f"color:{fg}; background:{bg}; border-radius:8px; padding:2px 9px; font-size:16px; font-weight:bold;")
+            lv.setStyleSheet(f"color:{fg}; background:{bg}; border-radius:8px; padding:2px 9px; font-size:15px; font-weight:bold;")
             ll.setStyleSheet(f"color:{t['tx2']}; font-size:12px; font-weight:bold; background:transparent;")
+            self._stat_subs[k].setStyleSheet(f"color:{t['dim']}; font-size:11px; background:transparent;")
         self.filter_bar.setStyleSheet(
             f"QFrame#logFilterBar {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:12px; }}"
         )
-        for b in self._lvl_btns.values():
-            b.setStyleSheet(
-                f"QPushButton#logLvlBtn {{ background:{t['soft']}; border:none; border-radius:13px; padding:4px 12px; font-size:12px; color:{t['tx2']}; }}"
-                f"QPushButton#logLvlBtn:hover {{ background:{t['soft_h']}; }}"
-                f"QPushButton#logLvlBtn:checked {{ background:{t['acc']}; color:#ffffff; font-weight:bold; }}"
-            )
+        pill_ss = (
+            f"QPushButton#logLvlBtn {{ background:{t['soft']}; border:none; border-radius:13px; padding:4px 12px; font-size:12px; color:{t['tx2']}; }}"
+            f"QPushButton#logLvlBtn:hover {{ background:{t['soft_h']}; }}"
+            f"QPushButton#logLvlBtn:checked {{ background:{t['acc']}; color:#ffffff; font-weight:bold; }}"
+        )
+        for b in (*self._lvl_btns.values(), *self._comp_btns.values(), self.b_mode_acc, self.b_mode_tl):
+            b.setStyleSheet(pill_ss)
         self.ed_log.setStyleSheet(
             f"QTextBrowser#logTimeline {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:14px; padding:6px; }}"
         )
+
+    def _set_view_mode(self, mode: str):
+        self._view_mode = mode
+        is_acc = (mode == "accounts")
+        self.b_mode_acc.setChecked(is_acc)
+        self.b_mode_tl.setChecked(not is_acc)
+        self._comp_wrap.setVisible(is_acc)
+        self._tl_wrap.setVisible(not is_acc)
+        self.stack.setCurrentIndex(0 if is_acc else 1)
+        self.reload(force=True)
+
+    def _set_comp_filter(self, ck: str):
+        self._comp_filter = ck
+        for k, b in self._comp_btns.items():
+            b.setChecked(k == ck)
+        self.reload(force=True)
+
+    def _expand_all(self):
+        self._expanded_accounts = set(self._visible_accounts)
+        self.reload(force=True)
+
+    def _collapse_all(self):
+        self._expanded_accounts.clear()
+        self.reload(force=True)
+
+    def _on_acc_toggled(self, acc: str, is_open: bool):
+        if is_open:
+            self._expanded_accounts.add(acc)
+        else:
+            self._expanded_accounts.discard(acc)
+
+    def _open_video_dir(self, v: dict):
+        p = str(v.get("path") or "").strip()
+        if not p:
+            self.lab_info.setText("这条记录没有保存文件路径（历史旧日志）")
+            return
+        target = p if os.path.isdir(p) else os.path.dirname(p)
+        if os.path.isfile(p):
+            try:
+                import subprocess as _sp
+                _sp.Popen(["explorer", "/select,", os.path.normpath(p)])
+                return
+            except OSError:
+                pass
+        if target and os.path.isdir(target):
+            try:
+                os.startfile(target)
+                return
+            except OSError:
+                pass
+        self.lab_info.setText(f"文件夹已不存在：{target or p}")
+
+    def _copy_title(self, text: str):
+        if text:
+            QApplication.clipboard().setText(text)
+            self.lab_info.setText(f"已复制标题：{text[:40]}")
 
     def _set_level_filter(self, lk: str):
         self._lvl_filter = lk
@@ -251,6 +654,73 @@ class AutopilotLogDialog(QDialog):
         if self._live_timer.isActive():
             self._live_timer.stop()
         super().closeEvent(e)
+
+    def _clear_acc_lay(self):
+        while self.acc_lay.count():
+            it = self.acc_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+    def _render_account_cards(self, ledger: dict, query: str):
+        t = TH.cur()
+        self._clear_acc_lay()
+        q = query.casefold()
+        cf = self._comp_filter
+        shown_groups: list[dict] = []
+        shown_vids = 0
+        for g in ledger["groups"]:
+            acc_match = bool(q and q in g["account"].casefold())
+            vids = []
+            for v in g["videos"]:
+                if cf == "compressed" and v["comp_kind"] != "compressed":
+                    continue
+                if cf == "lossless_vert" and v["comp_kind"] != "lossless_vert":
+                    continue
+                if cf == "direct" and v["comp_kind"] != "direct":
+                    continue
+                if cf == "problem" and v["status"] not in ("跳过", "失败", "结果不明"):
+                    continue
+                if q and not acc_match:
+                    hay = f"{v.get('title', '')} {v.get('orig_title', '')} {v.get('reason', '')} {v.get('vert_worker', '')}".casefold()
+                    if q not in hay:
+                        continue
+                vids.append(v)
+            if not vids:
+                continue
+            shown_vids += len(vids)
+            fg = dict(g)
+            fg["videos"] = vids
+            fg["total"] = len(vids)
+            fg["published"] = sum(1 for x in vids if x["status"] == "已发")
+            fg["compressed"] = sum(1 for x in vids if x["comp_kind"] == "compressed")
+            fg["lossless_vert"] = sum(1 for x in vids if x["comp_kind"] == "lossless_vert")
+            fg["direct"] = sum(1 for x in vids if x["comp_kind"] == "direct")
+            fg["problems"] = sum(1 for x in vids if x["status"] in ("跳过", "失败", "结果不明"))
+            fg["saved_bytes"] = sum(x["saved_bytes"] for x in vids if x["saved_bytes"] > 0)
+            shown_groups.append(fg)
+
+        self._visible_accounts = [g["account"] for g in shown_groups]
+        if not shown_groups:
+            empty_msg = (
+                "当前筛选条件下没有匹配的视频记录。"
+                if (cf != "all" or q)
+                else "这一天还没有全自动或手动发布/转竖屏留痕记录。"
+            )
+            lab = QLabel(empty_msg)
+            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lab.setStyleSheet(f"color:{t['dim']}; padding:48px 16px; font-size:13px;")
+            self.acc_lay.addWidget(lab)
+        else:
+            for g in shown_groups:
+                is_open = g["account"] in self._expanded_accounts
+                card = _AccountLedgerCard(
+                    g, is_open, t, self._on_acc_toggled, self._open_video_dir, self._copy_title
+                )
+                self.acc_lay.addWidget(card)
+        self.acc_lay.addStretch(1)
+        return len(shown_groups), shown_vids
 
     def _render_html(self, rows: list[dict]) -> str:
         t = TH.cur()
@@ -285,7 +755,6 @@ class AutopilotLogDialog(QDialog):
             acc = _html.escape(r.get("account") or "系统")
             acc_col = t["tx"] if r.get("account") else t["dim"]
             msg_raw = r.get("message") or ""
-            # 把尾部 article_id=... 调成柔和辅助色，让视频标题更突出
             msg_esc = _html.escape(msg_raw)
             msg_esc = _re.sub(
                 r"（(article_id=[^）]+)）",
@@ -315,20 +784,49 @@ class AutopilotLogDialog(QDialog):
         fold_on = self.k_fold.isChecked()
         acc_q = self.ed_acc.text().strip()
 
-        # 先读全天数据算顶部统计，再做筛选与折叠
-        all_res = aplog.read(day, errors_only=False, account="", limit=2000)
-        full_sum = aplog.summarize_and_fold(all_res["lines"], fold_empty=False)
-        st_d = full_sum["stats"]
-        for k, (_box, lv, _ll, _tone) in self._stat_tiles.items():
-            lv.setText(str(st_d.get(k, 0)))
-
-        res = aplog.read(day, errors_only=err_on, account=acc_q, limit=1500)
-        sig = (day, err_on, self._lvl_filter, fold_on, acc_q, res["total_lines"], len(res["lines"]))
+        ep = aplog.events_path(day)
+        lp = aplog.log_path(day)
+        ep_sig = (ep.stat().st_size, ep.stat().st_mtime) if ep.is_file() else (0, 0.0)
+        lp_sig = (lp.stat().st_size, lp.stat().st_mtime) if lp.is_file() else (0, 0.0)
+        sig = (day, self._view_mode, self._comp_filter, err_on, self._lvl_filter, fold_on, acc_q, ep_sig, lp_sig)
         if not force and sig == self._last_sig:
             return
         self._last_sig = sig
-        self._cur_path = res["path"]
 
+        # 1) 加载结构化账本 + 原始日志（保持时间线始终就绪）
+        ledger = aplog.load_video_ledger(day)
+        all_res = aplog.read(day, errors_only=False, account="", limit=2000)
+        full_sum = aplog.summarize_and_fold(all_res["lines"], fold_empty=False)
+        st_d = full_sum["stats"]
+        kpi = ledger["kpi"]
+
+        pub_n = max(int(kpi["published"]), int(st_d.get("published", 0)))
+        vert_tot = int(kpi["compressed"] + kpi["lossless_vert"])
+        proc_n = vert_tot if vert_tot > 0 else int(st_d.get("processed", 0))
+        skip_n = max(int(kpi["problems"]), int(st_d.get("skipped", 0)))
+
+        self._stat_tiles["published"][1].setText(str(pub_n))
+        self._stat_subs["published"].setText(
+            f"全自动 {kpi['auto_count']} · 手动 {kpi['manual_count']}" if (kpi["auto_count"] or kpi["manual_count"]) else "今日暂无记录"
+        )
+        self._stat_tiles["processed"][1].setText(str(proc_n))
+        saved_s = f"累计省 {aplog.fmt_mb(kpi['saved_bytes'])}" if kpi["saved_bytes"] > 0 else "暂无明显压缩体积"
+        self._stat_subs["processed"].setText(f"{saved_s} · 大幅压 {kpi['compressed']} / 保真 {kpi['lossless_vert']}")
+
+        loc_n, rem_n = int(kpi["local_vert"]), int(kpi["remote_vert"])
+        self._stat_tiles["workers"][1].setText(f"{loc_n} / {rem_n}")
+        rem_sorted = sorted(kpi["remote_names"].items(), key=lambda x: -x[1])
+        rem_detail = "、".join(f"{n}{c}条" for n, c in rem_sorted[:3])
+        self._stat_subs["workers"].setText(
+            f"子端：{rem_detail}" if rem_detail else f"原片直发(未压) {kpi['direct']} 条"
+        )
+
+        self._stat_tiles["skipped"][1].setText(str(skip_n))
+        self._stat_subs["skipped"].setText(f"拦截跳过 {st_d.get('skipped', 0)} · 警告/失败 {st_d.get('errors', 0)}")
+
+        # 2) 刷新时间线文本（确保切页即显且兼容历史测试）
+        res = aplog.read(day, errors_only=err_on, account=acc_q, limit=1500)
+        self._cur_path = ledger["events_path"] if (self._view_mode == "accounts" and ep.is_file()) else res["path"]
         folded = aplog.summarize_and_fold(res["lines"], fold_empty=fold_on)
         rows = folded["rows"]
         if self._lvl_filter == "ok":
@@ -337,13 +835,22 @@ class AutopilotLogDialog(QDialog):
             rows = [r for r in rows if r["level"] == "SKIP"]
         elif self._lvl_filter == "err":
             rows = [r for r in rows if r["level"] in ("ERROR", "FAIL", "WARN")]
-
         self.ed_log.setHtml(self._render_html(rows))
-        QTimer.singleShot(0, self._scroll_bottom)
-        fold_note = f"（已折叠 {folded['folded_count']} 条空巡检）" if folded["folded_count"] else ""
-        self.lab_info.setText(
-            f"共 {res['total_lines']} 行，当前显示 {len(rows)} 条{fold_note} · {res['path']}"
-        )
+        if self._view_mode == "timeline":
+            QTimer.singleShot(0, self._scroll_bottom)
+
+        # 3) 刷新按账号折叠卡片
+        n_acc, n_vid = self._render_account_cards(ledger, acc_q)
+        self.acc_box.adjustSize()
+        if self._view_mode == "accounts":
+            self.lab_info.setText(
+                f"共 {n_acc} 个账号 · {n_vid} 条视频（点账号标题展开明细，双击视频打开文件夹，右键可复制标题）"
+            )
+        else:
+            fold_note = f"（已折叠 {folded['folded_count']} 条空巡检）" if folded["folded_count"] else ""
+            self.lab_info.setText(
+                f"共 {res['total_lines']} 行，当前显示 {len(rows)} 条{fold_note} · {res['path']}"
+            )
 
     def _scroll_bottom(self):
         sb = self.ed_log.verticalScrollBar()

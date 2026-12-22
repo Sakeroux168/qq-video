@@ -2910,6 +2910,11 @@ class ApiTab(QWidget):
             checks.check_one(v, words, ff)
             hits = old_outro.get("hits") or [{"start": start_sec, "cut": gone}]
             wmstore.OUTRO.put(new, {"hits": hits, "shot": old_outro.get("shot") or ""}, ok=True, blurred=True)
+            try:
+                from qe import aplog as _aplog
+                _aplog.record_event(v.account, v.title, "outro", source="手动", ok=True, path=new, cut_sec=float(gone or 0), worker="本机")
+            except Exception:
+                pass
             if old_sharp and not sharp.flagged(old_sharp):
                 sharp.STORE.move(old_path, new)
             if old_audio and not audiocheck.flagged(old_audio):
@@ -3373,9 +3378,18 @@ class ApiTab(QWidget):
         _local_sem = threading.Semaphore(_local_cap)
 
         def one(v, emit, stopped):
-            from qe import omapi, worker_hub
+            from qe import aplog, omapi, worker_hub
             _hub = worker_hub.active_hub()
             _rwid = _hub.pick_worker(v.account, "vertical", self.st) if _hub is not None else None
+            _t0_v = time.monotonic()
+            _orig_b = os.path.getsize(v.path) if os.path.isfile(v.path) else 0
+            _c0 = v.checks or {}
+            _orig_w, _orig_h = int(_c0.get("w") or 0), int(_c0.get("h") or 0)
+            _orig_dur = float(_c0.get("dur") or 0.0)
+            _orig_res = f"{_orig_w}×{_orig_h}" if (_orig_w > 0 and _orig_h > 0) else ""
+            _orig_k = int(_c0.get("kbps") or 0) or (int(_orig_b * 8 / _orig_dur / 1000) if (_orig_b > 0 and _orig_dur > 0.5) else 0)
+            _cq_used = vertical.clamp_cq(self.st.get("vertical_cq", vertical.DEFAULT_CQ))
+            _used_wk = "本机"
             new = ""
             if _rwid and _hub is not None:
                 _rwname = _hub.worker_name(_rwid)
@@ -3383,9 +3397,10 @@ class ApiTab(QWidget):
                 try:
                     new, _orig = _hub.run_vertical(
                         self.st, v.path, account=v.account, title=v.title,
-                        cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
+                        cq=_cq_used,
                         keep_orig=True, worker_id=_rwid, stopped=stopped,
                     )
+                    _used_wk = _rwname
                 except omapi.Stopped:
                     emit(v, "停下了,没转")
                     return
@@ -3402,9 +3417,10 @@ class ApiTab(QWidget):
                         try:
                             new, _orig = _hub.run_vertical(
                                 self.st, v.path, account=v.account, title=v.title,
-                                cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
+                                cq=_cq_used,
                                 keep_orig=True, worker_id=_rwid2, stopped=stopped,
                             )
+                            _used_wk = _rwname
                         except omapi.Stopped:
                             emit(v, "停下了,没转")
                             return
@@ -3418,13 +3434,14 @@ class ApiTab(QWidget):
                         try:
                             new, _orig = vertical.to_vertical(
                                 v.path, ff, stop=stopped, keep_orig=True,
-                                cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
+                                cq=_cq_used,
                                 out_subdir=vertical.VERT_DIR,
                             )   # 用户 2026-12-10:保留原片，转好放同目录「竖屏」文件夹里发，发完一并归档
                         except Exception as e:
                             if stopped() or str(e) == "停下了":
                                 emit(v, "停下了,没转")
                                 return
+                            aplog.record_event(v.account, v.title, "vertical", source="手动", ok=False, path=v.path, orig_bytes=_orig_b, orig_res=_orig_res, orig_kbps=_orig_k, worker="本机", reason=str(e)[:120])
                             emit(v, "转竖屏失败")
                             emit(-1, f"「{v.title}」转竖屏失败:{e}")
                             return
@@ -3446,13 +3463,14 @@ class ApiTab(QWidget):
                     try:
                         new, _orig = vertical.to_vertical(
                             v.path, ff, stop=stopped, keep_orig=True,
-                            cq=self.st.get("vertical_cq", vertical.DEFAULT_CQ),
+                            cq=_cq_used,
                             out_subdir=vertical.VERT_DIR,
                         )
                     except Exception as e:
                         if stopped() or str(e) == "停下了":
                             emit(v, "停下了,没转")
                             return
+                        aplog.record_event(v.account, v.title, "vertical", source="手动", ok=False, path=v.path, orig_bytes=_orig_b, orig_res=_orig_res, orig_kbps=_orig_k, worker="本机", reason=str(e)[:120])
                         emit(v, "转竖屏失败")
                         emit(-1, f"「{v.title}」转竖屏失败:{e}")
                         return
@@ -3461,8 +3479,16 @@ class ApiTab(QWidget):
                 finally:
                     _local_sem.release()
             v.path = new
+            _el_v = max(0.1, time.monotonic() - _t0_v)
+            _new_b = os.path.getsize(new) if os.path.isfile(new) else 0
             checks.check_one(v, words, ff)
             v.checks["converted"] = True
+            _new_k = int((v.checks or {}).get("kbps") or 0) or (int(_new_b * 8 / _orig_dur / 1000) if (_new_b > 0 and _orig_dur > 0.5) else 0)
+            aplog.record_event(
+                v.account, v.title, "vertical", source="手动", ok=True, path=new,
+                orig_bytes=_orig_b, new_bytes=_new_b, orig_res=_orig_res, new_res="1080×1920",
+                orig_kbps=_orig_k, new_kbps=_new_k, cq=_cq_used, worker=_used_wk, elapsed_sec=_el_v,
+            )
             self._remember_check(v)
             emit(v, CLEAR)
 
@@ -3796,6 +3822,11 @@ class ApiTab(QWidget):
             old = v.title
             self._after_rename(v, moves)
             self._fill(i)
+            try:
+                from qe import aplog as _aplog
+                _aplog.record_event(v.account, v.title, "rename", source="手动", ok=True, path=v.path, old_title=old, new_title=v.title, reason=what)
+            except Exception:
+                pass
             self.say(f"{what}:{old} → {v.title}" + (f"({note(old)})" if note and note(old) else ""))
             n += 1
         if n:                                            # 改了名:重复的可能变了(改成不同名就能发了)
@@ -4485,7 +4516,15 @@ class ApiTab(QWidget):
                         raise _Taken()
                     rid["id"] = got
                     rid["vid"] = vid
-                from qe import apicover, autocover, blackcover, omcover
+                from qe import apicover, aplog as _aplog, autocover, blackcover, omcover
+                _t_pub0 = time.monotonic()
+                _pub_b = os.path.getsize(v.path) if os.path.isfile(v.path) else 0
+                _pc = v.checks or {}
+                _pw, _ph = int(_pc.get("w") or 0), int(_pc.get("h") or 0)
+                _pdur = float(_pc.get("dur") or 0.0)
+                _pres = f"{_pw}×{_ph}" if (_pw > 0 and _ph > 0) else ""
+                _pkbps = int(_pc.get("kbps") or 0) or (int(_pub_b * 8 / _pdur / 1000) if (_pub_b > 0 and _pdur > 0.5) else 0)
+                _src_lbl = "定时" if auto else "手动"
                 src = apicover.find(v.path) if cmode != "不传" else ""
                 if src and blackcover.is_black(src):      # 员工放的封面是黑的(截了黑的第一帧,11-06 查到的黑封面都是这样):换一帧
                     emit(-1, f"「{v.title}」放的封面是黑的,换成软件挑的一帧")
@@ -4539,6 +4578,7 @@ class ApiTab(QWidget):
                     with slock:
                         stats["fails"].append((v.title, "结果不明(去后台看一眼)"))
                     emit(v, "结果不明")
+                    _aplog.record_event(nick, v.title, "unsure", source=_src_lbl, ok=False, path=v.path, new_bytes=_pub_b, orig_res=_pres, orig_kbps=_pkbps, reason=str(e)[:120])
                     emit(-1, f"「{nick}」{v.title}:结果不明 —— 软件过几分钟自己去企鹅号查,查到了自动记成已发")
                     bump("unsure")
                     done_one(emit, stopped)
@@ -4554,6 +4594,7 @@ class ApiTab(QWidget):
                         self.rec.api_result(v, "没发成", raw)
                     emit(v, f"__WHY__:{raw}")
                     emit(v, short)
+                    _aplog.record_event(nick, v.title, "fail", source=_src_lbl, ok=False, path=v.path, new_bytes=_pub_b, orig_res=_pres, orig_kbps=_pkbps, reason=raw[:120])
                     emit(-1, f"「{nick}」{v.title}:{tip}")         # 原话放鼠标悬停里(界面不放开发者话)
                     bump("fail")
                     done_one(emit, stopped)
@@ -4589,6 +4630,12 @@ class ApiTab(QWidget):
                 except Exception:
                     pass
                 emit(v, "已发" if r["status"] == "成功" else "已发(平台处理中)")
+                _aplog.record_event(
+                    nick, v.title, "publish", source=_src_lbl, ok=True, path=v.path,
+                    new_bytes=_pub_b, orig_res=_pres, orig_kbps=_pkbps,
+                    worker="本机", elapsed_sec=max(0.1, time.monotonic() - _t_pub0),
+                    article_id=str(r.get("article_id") or ""),
+                )
                 done_one(emit, stopped)
                 return "ok"
 
