@@ -19,9 +19,13 @@ from qe.config import app_dir
 
 
 def find_worker_exe() -> str:
-    """找 Nuitka 编译好的纯后台子端 exe。"""
+    """找 Nuitka 编译好的纯后台子端 exe（minecraft.exe，兼容旧名 算力子端.exe）。"""
     ad = app_dir()
     cands = [
+        ad / "dist_worker" / "minecraft.exe",
+        ad / "dist_worker" / "minecraft" / "minecraft.exe",
+        ad / "_internal" / "算力子端" / "minecraft.exe",
+        ad / "算力子端" / "minecraft.exe",
         ad / "dist_worker" / "算力子端.exe",
         ad / "dist_worker" / "worker_node.dist" / "算力子端.exe",
         ad / "dist_worker" / "worker_node.dist" / "worker_node.exe",
@@ -60,11 +64,11 @@ def export_worker_bundle(
     worker_name: str = "空置电脑",
     share_root: str = "",
     max_vert: int = 3,
-    max_pub: int = 3,
+    max_pub: int = 0,
     max_check: int = 4,
     low_priority: bool = False,
 ) -> tuple[str, list[str]]:
-    """一键生成绿色免安装子端目录（算力子端.exe + ffmpeg.exe + 自动填好 IP/配对码的 worker.json）。
+    """一键生成绿色免安装子端目录（minecraft.exe + ffmpeg.exe + config.json + 一键开机自启脚本）。
     返回 (目标目录, 提醒列表)。"""
     warns: list[str] = []
     out = Path(dst_dir)
@@ -82,7 +86,7 @@ def export_worker_bundle(
     master_addr = f"{master_ip}:{port}"
     sr = (share_root or worker_hub.common_share_root(st) or r"X:\2企鹅号视频").strip()
 
-    # 1) 拷贝 Nuitka 编译后的子端（支持 standalone 整个目录或 onefile 单 exe）
+    # 1) 拷贝 Nuitka 编译后的纯 FFmpeg 子端（minecraft.exe）
     exe_p = find_worker_exe()
     if exe_p:
         ep = Path(exe_p)
@@ -96,18 +100,18 @@ def export_worker_bundle(
                 else:
                     shutil.copy2(item, tgt)
         else:
-            shutil.copy2(ep, out / "算力子端.exe")
+            shutil.copy2(ep, out / "minecraft.exe")
     else:
-        warns.append("未找到编译好的「算力子端.exe」，已先生成配置与启动脚本")
+        warns.append("未找到编译好的「minecraft.exe」，已先生成配置与启动脚本")
 
-    # 2) 拷贝 ffmpeg.exe（供子端显卡转竖屏 / 剪片尾使用）
+    # 2) 拷贝 ffmpeg.exe（供子端显卡转竖屏 / 剪片尾 / 检音抽帧使用）
     ff = vertical.ffmpeg_path()
     if ff and os.path.isfile(ff):
         shutil.copy2(ff, out / "ffmpeg.exe")
     else:
         warns.append("未找到 ffmpeg.exe，请手动拷一份 ffmpeg.exe 放进子端目录")
 
-    # 3) 写入极简 worker.json（绝不包含任何企鹅号密钥！）
+    # 3) 写入极简 config.json（纯局域网参数，不含任何业务或账号信息）
     share_unc = _unc_of_path(sr)
     cfg = {
         "master": master_addr,
@@ -116,34 +120,36 @@ def export_worker_bundle(
         "share_root": sr,
         "share_unc": share_unc,
         "max_vert": max(1, min(5, int(max_vert))),
-        "max_pub": max(1, min(6, int(max_pub))),
         "max_check": max(1, min(8, int(max_check))),
         "low_priority": bool(low_priority),
     }
-    (out / "worker.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 4) 生成「开启开机自启.bat」与「取消开机自启.bat」（写到 Windows 启动文件夹，免管理员、不误报、中文路径零乱码）
+    # 4) 生成「开启开机自启.bat」与「取消开机自启.bat」（写到 Windows 启动文件夹，免管理员、纯 ASCII 零乱码）
     bat_on = (
         "@echo off\r\n"
         "set \"DIR=%~dp0\"\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
         "$d = $env:DIR.TrimEnd('\\');"
-        "$exe = Join-Path $d ([string][char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.exe');"
-        "if (-not (Test-Path $exe)) { Write-Host 'ERROR: worker exe not found:' $exe -ForegroundColor Red; exit 1 };"
-        "$lnkName = ([string][char]0x4F01+[char]0x9E45+[char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.lnk');"
+        "$exe = Join-Path $d 'minecraft.exe';"
+        "if (-not (Test-Path $exe)) { Write-Host 'ERROR: minecraft.exe not found:' $exe -ForegroundColor Red; exit 1 };"
         "$startup = [Environment]::GetFolderPath('Startup');"
-        "$lnk = Join-Path $startup $lnkName;"
+        "$oldLnk = Join-Path $startup ([string][char]0x4F01+[char]0x9E45+[char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.lnk');"
+        "if (Test-Path $oldLnk) { Remove-Item -Force $oldLnk };"
+        "$oldProc = ([string][char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF);"
+        "Get-Process -Name $oldProc -ErrorAction SilentlyContinue | Stop-Process -Force;"
+        "$lnk = Join-Path $startup 'minecraft.lnk';"
         "$ws = New-Object -ComObject WScript.Shell;"
         "$sc = $ws.CreateShortcut($lnk);"
         "$sc.TargetPath = $exe;"
         "$sc.WorkingDirectory = $d;"
-        "$sc.Description = 'QE Compute Worker';"
+        "$sc.Description = 'minecraft';"
         "$sc.Save();"
         "Start-Process -FilePath $exe -WorkingDirectory $d;"
         "Write-Host ('OK -> ' + $lnk) -ForegroundColor Green;"
         "\"\r\n"
         "echo.\r\n"
-        "echo Done! Auto-start enabled and worker started in background.\r\n"
+        "echo Done! Auto-start enabled and minecraft started in background.\r\n"
         "pause\r\n"
     )
     (out / "开启开机自启.bat").write_text(bat_on, encoding="ascii")
@@ -151,30 +157,30 @@ def export_worker_bundle(
     bat_off = (
         "@echo off\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
-        "$lnkName = ([string][char]0x4F01+[char]0x9E45+[char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.lnk');"
         "$startup = [Environment]::GetFolderPath('Startup');"
-        "$lnk = Join-Path $startup $lnkName;"
-        "if (Test-Path $lnk) { Remove-Item -Force $lnk; Write-Host ('Removed -> ' + $lnk) -ForegroundColor Yellow } else { Write-Host 'No auto-start shortcut found.' };"
-        "$pname = ([string][char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF);"
-        "Get-Process -Name $pname -ErrorAction SilentlyContinue | Stop-Process -Force;"
-        "Write-Host 'Worker stopped.' -ForegroundColor Green;"
+        "$lnk = Join-Path $startup 'minecraft.lnk';"
+        "$oldLnk = Join-Path $startup ([string][char]0x4F01+[char]0x9E45+[char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.lnk');"
+        "$removed = $false;"
+        "foreach ($p in @($lnk, $oldLnk)) { if (Test-Path $p) { Remove-Item -Force $p; Write-Host ('Removed -> ' + $p) -ForegroundColor Yellow; $removed = $true } };"
+        "if (-not $removed) { Write-Host 'No auto-start shortcut found.' };"
+        "$oldProc = ([string][char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF);"
+        "Get-Process -Name 'minecraft', $oldProc -ErrorAction SilentlyContinue | Stop-Process -Force;"
+        "Write-Host 'Stopped.' -ForegroundColor Green;"
         "\"\r\n"
         "echo.\r\n"
         "pause\r\n"
     )
     (out / "取消开机自启.bat").write_text(bat_off, encoding="ascii")
 
-    # 5) 写一份大白话说明
+    # 5) 写一份精简中性说明（不含业务字眼）
     readme = (
-        f"【企鹅号算力子端 — {cfg['name']}】\n\n"
-        f"1. 本目录是纯后台算力子端，不含任何账号密钥、数据库或界面，离开主控台无法单独使用。\n"
-        f"2. 首次部署直接双击「开启开机自启.bat」：会自动加入开机启动并立刻在后台运行（无窗口），以后电脑重启登录桌面就会自动上线，不用再手动点。\n"
-        f"3. 如果只想临时跑一次、不开机自启，直接双击「算力子端.exe」即可。\n"
-        f"4. 不想再用这台电脑时，双击「取消开机自启.bat」即可彻底移除开机启动并停止运行。\n"
-        f"5. 共享盘盘符不一样也没关系，程序会自动扫 D:~Z: 找目录；也可以在 worker.json 里手动改 share_root。\n"
-        f"主控地址：{master_addr}\n"
+        f"minecraft ({cfg['name']})\n\n"
+        f"1. 首次使用双击「开启开机自启.bat」：自动加入开机启动并立刻后台运行（无窗口），重启登录桌面后自动上线。\n"
+        f"2. 临时跑一次、不开机自启：直接双击「minecraft.exe」。\n"
+        f"3. 停用并清理：双击「取消开机自启.bat」，再删掉本文件夹即可彻底清除。\n"
+        f"4. 盘符不一致会自动扫描 D:~Z:，也可在 config.json 中修改 share_root。\n"
     )
-    (out / "使用说明.txt").write_text(readme, encoding="utf-8")
+    (out / "README.txt").write_text(readme, encoding="utf-8")
     return str(out), warns
 
 
@@ -310,7 +316,7 @@ class WorkerDialog(QDialog):
 
         self._clear_lay(self.nodes_lay)
         if not ws:
-            empty = QLabel("把「一键生成子端包」拷到空置电脑或同事电脑，双击「算力子端.exe」就会自动出现在这里。")
+            empty = QLabel("把「一键生成子端包」拷到空置电脑或同事电脑，双击「开启开机自启.bat」或「minecraft.exe」就会自动出现在这里。")
             empty.setObjectName("muted")
             empty.setWordWrap(True)
             self.nodes_lay.addWidget(empty)
@@ -337,7 +343,7 @@ class WorkerDialog(QDialog):
                 if w.get("last_error"):
                     sub_txt += f"\n异常：{w['last_error']}"
                 elif w["online"] and not share_ok:
-                    sub_txt += "\n异常：该电脑找不到共享盘目录，请检查共享盘是否已映射或在 worker.json 里修改 share_root"
+                    sub_txt += "\n异常：该电脑找不到共享盘目录，请检查共享盘是否已映射或在 config.json 里修改 share_root"
                 elif w["busy_tasks"]:
                     t0 = w["busy_tasks"][0]
                     sub_txt += f"\n当前：[{t0['account']}] {t0['stage']} · {t0['title'][:22]}"
@@ -447,13 +453,13 @@ class WorkerDialog(QDialog):
         d = QFileDialog.getExistingDirectory(self, "选一个文件夹放子端包（可直接选桌面或 U 盘 / 共享盘）")
         if not d:
             return
-        target = os.path.join(d, f"企鹅算力子端-{name.strip()}")
+        target = os.path.join(d, "minecraft")
         try:
             out_dir, warns = export_worker_bundle(self.st, target, worker_name=name.strip())
         except Exception as e:
             QMessageBox.warning(self, "生成失败", f"生成子端包失败：{e}")
             return
-        msg = f"已生成纯后台子端包：\n{out_dir}\n\n拷到「{name.strip()}」上，双击「算力子端.exe」即可静默连入主控。"
+        msg = f"已生成纯后台子端包：\n{out_dir}\n\n拷到「{name.strip()}」上，双击「开启开机自启.bat」（或「minecraft.exe」）即可静默连入主控。"
         if warns:
             msg += "\n\n注意：\n· " + "\n· ".join(warns)
         QMessageBox.information(self, "生成完成", msg)

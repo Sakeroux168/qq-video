@@ -154,7 +154,7 @@ class WorkerHub:
                     "master_paused": False,
                     "cmd": "",
                     "max_vert": max(1, min(5, int(info.get("max_vert") or 3))),
-                    "max_pub": max(1, min(6, int(info.get("max_pub") or 2))),
+                    "max_pub": max(0, min(6, int(info["max_pub"]))) if "max_pub" in info and info["max_pub"] is not None else 2,
                     "max_check": max(0, min(8, int(info.get("max_check") or 0))),
                     "last_seen": now,
                     "connected_at": now,
@@ -184,7 +184,8 @@ class WorkerHub:
                     w["last_error"] = ""
                 w["share_ok"] = new_share_ok
                 w["max_vert"] = max(1, min(5, int(info.get("max_vert") or w["max_vert"])))
-                w["max_pub"] = max(1, min(6, int(info.get("max_pub") or w["max_pub"])))
+                if "max_pub" in info and info["max_pub"] is not None:
+                    w["max_pub"] = max(0, min(6, int(info["max_pub"])))
                 if "max_check" in info:
                     w["max_check"] = max(0, min(8, int(info.get("max_check") or 0)))
                 w["self_paused"] = new_paused
@@ -506,9 +507,10 @@ class WorkerHub:
                         continue
                     load = cc / mc
                 else:
-                    if pc >= w["max_pub"]:
+                    mp = int(w.get("max_pub") or 0)
+                    if mp <= 0 or pc >= mp:
                         continue
-                    load = pc / max(1, w["max_pub"])
+                    load = pc / mp
                 cands.append((load, wid))
             if not cands:
                 return None

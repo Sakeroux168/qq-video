@@ -11550,9 +11550,13 @@ def test_worker_hub_and_remote_autopilot(tmp: Path):
         check(r_pa["ok"] and srv.workers.pick_worker("CSGO战神君", "vertical", st) is None, "暂停子端后立刻停止向其派单")
 
         bundle_dir, _warns = export_worker_bundle(st, str(tmp / "bundle_spare"), worker_name="空置电脑")
-        cfg_txt = (Path(bundle_dir) / "worker.json").read_text("utf-8")
+        cfg_txt = (Path(bundle_dir) / "config.json").read_text("utf-8")
+        bat_on_txt = (Path(bundle_dir) / "开启开机自启.bat").read_text("ascii")
+        bat_off_txt = (Path(bundle_dir) / "取消开机自启.bat").read_text("ascii")
         check("654321" in cfg_txt and "TOP_SECRET" not in cfg_txt and "client_secret" not in cfg_txt,
               "一键导出的子端包自动填好配对码且绝不含账号永久密钥")
+        check("minecraft.exe" in bat_on_txt and "minecraft.lnk" in bat_on_txt and "minecraft.lnk" in bat_off_txt,
+              "一键导出的开机自启脚本指向 minecraft.exe 与 minecraft.lnk")
     finally:
         srv.stop()
         WH.reset_hub()
