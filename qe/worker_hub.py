@@ -589,10 +589,19 @@ class WorkerHub:
                 paused = bool(w["self_paused"] or w["master_paused"])
                 share_ok = bool(w.get("share_ok", True))
                 updating = bool(w.get("updating", False))
+                upd_age = now - float(w.get("update_ts") or 0.0)
+                if updating and not online and upd_age > 60.0:
+                    # 超过 60 秒仍未重连，自动收口不再死卡「更新中…」按钮
+                    w["updating"] = False
+                    w["update_state"] = ""
+                    w["cmd_meta"] = None
+                    if not w.get("last_error"):
+                        w["last_error"] = "静默重启超时未重连（可能原跑在共享盘路径被拦截），请在该电脑双击一次 run.bat"
+                    updating = False
                 w_sha = str(w.get("exe_sha256") or "")
                 can_upd = bool(w.get("can_update", False))
                 upd_avail = bool(online and host_sha and (w_sha != host_sha))
-                if updating and (now - float(w.get("update_ts") or 0.0)) <= 45.0:
+                if updating and upd_age <= 60.0:
                     state = "静默更新中"
                 elif not online:
                     state = "离线"
