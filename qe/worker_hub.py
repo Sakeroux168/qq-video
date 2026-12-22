@@ -15,10 +15,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable
 
 from . import omapi
@@ -177,15 +179,92 @@ class _TaskSlot:
 
 
 class WorkerHub:
-    """主控算力节点注册表与同步派单中心。"""
+    """主控算力节点注册表与同步派单中心（支持持久化记忆节点与自定义备注名）。"""
 
-    def __init__(self, on_change: Callable[[], None] | None = None):
+    def __init__(self, on_change: Callable[[], None] | None = None, store_path: str | Path | None = None):
         self._lock = threading.RLock()
         self._workers: dict[str, dict[str, Any]] = {}
         self._tasks: dict[str, _TaskSlot] = {}
         self._pending: dict[str, list[str]] = {}    # worker_id -> [task_id, ...]
         self._rr_idx = 0
         self.on_change = on_change
+        self._store_path = Path(store_path) if store_path else (data_dir() / "known_workers.json")
+        self._load_known()
+
+    def _load_known(self):
+        if not self._store_path.is_file():
+            return
+        try:
+            raw = json.loads(self._store_path.read_text("utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        for wid, item in raw.items():
+            if not wid or not isinstance(item, dict):
+                continue
+            alias = str(item.get("alias") or "").strip()
+            raw_name = str(item.get("raw_name") or item.get("name") or "").strip()
+            hostname = str(item.get("hostname") or "").strip()
+            disp = alias or raw_name or hostname or wid[:8]
+            self._workers[wid] = {
+                "worker_id": wid,
+                "alias": alias,
+                "raw_name": raw_name or disp,
+                "name": disp,
+                "hostname": hostname,
+                "ip": str(item.get("ip") or ""),
+                "pid": 0,
+                "gpu": str(item.get("gpu") or ""),
+                "share_root": str(item.get("share_root") or ""),
+                "share_ok": True,
+                "version": str(item.get("version") or ""),
+                "exe_sha256": str(item.get("exe_sha256") or ""),
+                "can_update": bool(item.get("can_update", False)),
+                "updating": False,
+                "update_state": "",
+                "update_ts": 0.0,
+                "self_paused": False,
+                "master_paused": False,
+                "cmd": "",
+                "cmd_meta": None,
+                "max_vert": max(1, min(5, int(item.get("max_vert") or 3))),
+                "max_pub": max(0, min(6, int(item["max_pub"]))) if "max_pub" in item and item["max_pub"] is not None else 0,
+                "max_check": max(0, min(8, int(item.get("max_check") or 0))),
+                "last_seen": float(item.get("last_seen") or 0.0),
+                "connected_at": float(item.get("last_seen") or 0.0),
+                "consec_env_fail": 0,
+                "last_error": "",
+                "stats": {"vert_ok": 0, "check_ok": 0, "pub_ok": 0, "fail": 0},
+            }
+
+    def _save_known_locked(self):
+        data = {}
+        for wid, w in self._workers.items():
+            data[wid] = {
+                "worker_id": wid,
+                "alias": str(w.get("alias") or ""),
+                "raw_name": str(w.get("raw_name") or w.get("name") or ""),
+                "name": str(w.get("name") or ""),
+                "hostname": str(w.get("hostname") or ""),
+                "ip": str(w.get("ip") or ""),
+                "gpu": str(w.get("gpu") or ""),
+                "share_root": str(w.get("share_root") or ""),
+                "version": str(w.get("version") or ""),
+                "exe_sha256": str(w.get("exe_sha256") or ""),
+                "can_update": bool(w.get("can_update", False)),
+                "max_vert": int(w.get("max_vert") or 3),
+                "max_pub": int(w.get("max_pub") or 0),
+                "max_check": int(w.get("max_check") or 0),
+                "last_seen": float(w.get("last_seen") or 0.0),
+            }
+        try:
+            self._store_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._store_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._store_path)
+        except OSError:
+            pass
 
     def _emit_change(self):
         if self.on_change:
@@ -201,13 +280,17 @@ class WorkerHub:
             raise ValueError("missing worker_id")
         now = time.time()
         changed = False
+        need_save = False
         host_sha = str(worker_binary_info().get("sha256") or "")
         with self._lock:
             w = self._workers.get(wid)
             if w is None:
+                raw_name = str(info.get("name") or info.get("hostname") or wid[:8]).strip()
                 w = {
                     "worker_id": wid,
-                    "name": str(info.get("name") or info.get("hostname") or wid[:8]).strip(),
+                    "alias": "",
+                    "raw_name": raw_name,
+                    "name": raw_name,
                     "hostname": str(info.get("hostname") or ""),
                     "ip": remote_ip or str(info.get("ip") or ""),
                     "pid": int(info.get("pid") or 0),
@@ -235,27 +318,42 @@ class WorkerHub:
                 }
                 self._workers[wid] = w
                 changed = True
+                need_save = True
             else:
+                was_online = self._is_online_locked(w, now)
                 new_paused = bool(info.get("paused", False))
-                new_name = str(info.get("name") or w["name"]).strip()
+                in_raw_name = str(info.get("name") or w.get("raw_name") or w["name"]).strip()
+                alias = str(w.get("alias") or "").strip()
+                new_name = alias or in_raw_name
                 new_share_ok = bool(info.get("share_ok", w.get("share_ok", True)))
                 new_sha = str(info.get("exe_sha256") or "").strip().lower()
                 old_sha = str(w.get("exe_sha256") or "").strip().lower()
                 new_pid = int(info.get("pid") or 0)
                 old_pid = int(w.get("pid") or 0)
-                if new_paused != w["self_paused"] or new_name != w["name"] or new_share_ok != w.get("share_ok", True):
+                if (
+                    not was_online
+                    or new_paused != w["self_paused"]
+                    or new_name != w["name"]
+                    or new_share_ok != w.get("share_ok", True)
+                    or new_sha != old_sha
+                ):
                     changed = True
-                if new_sha != old_sha:
-                    changed = True
+                if not was_online or in_raw_name != w.get("raw_name", "") or new_sha != old_sha:
+                    need_save = True
+                w["raw_name"] = in_raw_name
                 w["name"] = new_name
-                if info.get("hostname"):
+                if info.get("hostname") and str(info["hostname"]) != w.get("hostname", ""):
                     w["hostname"] = str(info["hostname"])
-                if remote_ip:
+                    need_save = True
+                if remote_ip and remote_ip != w.get("ip", ""):
                     w["ip"] = remote_ip
-                if info.get("gpu"):
+                    need_save = True
+                if info.get("gpu") and str(info["gpu"]) != w.get("gpu", ""):
                     w["gpu"] = str(info["gpu"])
-                if info.get("share_root"):
+                    need_save = True
+                if info.get("share_root") and str(info["share_root"]) != w.get("share_root", ""):
                     w["share_root"] = str(info["share_root"])
+                    need_save = True
                 if new_share_ok and not w.get("share_ok", True):
                     w["consec_env_fail"] = 0
                     w["last_error"] = ""
@@ -268,6 +366,10 @@ class WorkerHub:
                     w["pid"] = new_pid
                 if info.get("version"):
                     w["version"] = str(info["version"])
+                if not was_online and w.get("cmd") == "shutdown":
+                    # 离线后重新上线，清除旧的 shutdown 标记
+                    w["cmd"] = ""
+                    w["master_paused"] = False
                 # 若正在静默更新且指令已发出，新进程重新连入（或指纹变为最新版）时自动收口
                 if w.get("updating") and w.get("cmd") != "update":
                     restarted = bool(new_pid and old_pid and new_pid != old_pid)
@@ -280,6 +382,7 @@ class WorkerHub:
                         if restarted or sha_upgraded:
                             w["last_error"] = ""
                         changed = True
+                        need_save = True
                 w["max_vert"] = max(1, min(5, int(info.get("max_vert") or w["max_vert"])))
                 if "max_pub" in info and info["max_pub"] is not None:
                     w["max_pub"] = max(0, min(6, int(info["max_pub"])))
@@ -287,6 +390,8 @@ class WorkerHub:
                     w["max_check"] = max(0, min(8, int(info.get("max_check") or 0)))
                 w["self_paused"] = new_paused
                 w["last_seen"] = now
+            if need_save:
+                self._save_known_locked()
             cmd = w["cmd"]
             cmd_meta = w.get("cmd_meta") if cmd == "update" else None
             if cmd in ("pause", "resume", "update"):
@@ -367,6 +472,34 @@ class WorkerHub:
         self._emit_change()
         return True
 
+    def rename_worker(self, worker_id: str, new_name: str, st=None) -> tuple[bool, str]:
+        """给子端起主机端永久备注名（在线/离线都能改，重连与更新后自动保持），并同步按账号指派表。"""
+        clean = str(new_name or "").strip()[:32]
+        with self._lock:
+            w = self._workers.get(worker_id)
+            if not w:
+                return False, "未找到该子端"
+            old_name = str(w.get("name") or "")
+            w["alias"] = clean
+            final_name = clean or str(w.get("raw_name") or "") or str(w.get("hostname") or "") or worker_id[:8]
+            w["name"] = final_name
+            self._save_known_locked()
+        if st is not None and old_name and old_name != final_name:
+            try:
+                cur_map = dict(st.get("worker_assign") or {})
+                touched = False
+                for acc, target in list(cur_map.items()):
+                    if target == old_name:
+                        cur_map[acc] = final_name
+                        touched = True
+                if touched:
+                    st["worker_assign"] = cur_map
+                    st.save()
+            except Exception:
+                pass
+        self._emit_change()
+        return True, final_name
+
     def remove_offline(self, worker_id: str) -> bool:
         with self._lock:
             w = self._workers.get(worker_id)
@@ -376,6 +509,7 @@ class WorkerHub:
                 return False
             self._workers.pop(worker_id, None)
             self._pending.pop(worker_id, None)
+            self._save_known_locked()
         self._emit_change()
         return True
 
@@ -462,7 +596,7 @@ class WorkerHub:
                 elif not share_ok:
                     state = "共享盘未连通"
                 elif paused:
-                    state = "暂停"
+                    state = "待机"
                 elif busy:
                     state = f"干活中({len(busy)})"
                 else:
@@ -470,6 +604,8 @@ class WorkerHub:
                 out.append({
                     "worker_id": wid,
                     "name": w["name"],
+                    "alias": str(w.get("alias") or ""),
+                    "raw_name": str(w.get("raw_name") or w["name"]),
                     "hostname": w["hostname"],
                     "ip": w["ip"],
                     "gpu": w["gpu"],
@@ -492,6 +628,7 @@ class WorkerHub:
                     "check_busy": cc, "max_check": int(w.get("max_check") or 0),
                     "busy_tasks": busy,
                     "stats": dict(w["stats"]),
+                    "last_seen": float(w.get("last_seen") or 0.0),
                     "last_seen_ago": round(max(0.0, now - float(w["last_seen"])), 1),
                 })
         out.sort(key=lambda x: (0 if x["online"] else 1, x["name"]))
@@ -503,10 +640,20 @@ class WorkerHub:
             return ""
         with self._lock:
             for wid, w in self._workers.items():
-                if wid.casefold() == kw or w["name"].casefold() == kw or w["hostname"].casefold() == kw:
+                if (
+                    wid.casefold() == kw
+                    or w["name"].casefold() == kw
+                    or str(w.get("alias") or "").casefold() == kw
+                    or str(w.get("raw_name") or "").casefold() == kw
+                    or w["hostname"].casefold() == kw
+                ):
                     return wid
             for wid, w in self._workers.items():
-                if kw in w["name"].casefold() or kw in w["hostname"].casefold():
+                if (
+                    kw in w["name"].casefold()
+                    or kw in str(w.get("raw_name") or "").casefold()
+                    or kw in w["hostname"].casefold()
+                ):
                     return wid
         return ""
 
@@ -944,17 +1091,22 @@ _HUB: WorkerHub | None = None
 _HUB_DATA = ""
 
 
-def active_hub(create: bool = False, on_change: Callable[[], None] | None = None) -> WorkerHub | None:
+def active_hub(
+    create: bool = False,
+    on_change: Callable[[], None] | None = None,
+    store_path: str | Path | None = None,
+) -> WorkerHub | None:
     global _HUB, _HUB_DATA
-    cur = str(data_dir())
+    sp = Path(store_path) if store_path else (data_dir() / "known_workers.json")
+    cur = str(sp)
     with _HUB_LOCK:
-        if _HUB is not None and _HUB_DATA == cur:
+        if _HUB is not None and (_HUB_DATA == cur or (store_path is None and _HUB is not None)):
             if on_change is not None:
                 _HUB.on_change = on_change
             return _HUB
         if not create:
             return None
-        _HUB = WorkerHub(on_change=on_change)
+        _HUB = WorkerHub(on_change=on_change, store_path=sp)
         _HUB_DATA = cur
         return _HUB
 

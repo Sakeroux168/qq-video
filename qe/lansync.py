@@ -420,7 +420,9 @@ class HostServer:
         self._thr: threading.Thread | None = None
         self.bound_port = 0
         from . import worker_hub
-        self.workers = worker_hub.active_hub(create=True, on_change=lambda: self._notify("workers"))
+        st_p = getattr(st, "path", None)
+        w_store = (Path(st_p).parent / "known_workers.json") if st_p else (data_dir() / "known_workers.json")
+        self.workers = worker_hub.active_hub(create=True, on_change=lambda: self._notify("workers"), store_path=w_store)
 
     def bump(self, kind: str) -> int:
         with self._lock:

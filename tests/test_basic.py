@@ -11597,6 +11597,26 @@ def test_worker_hub_and_remote_autopilot(tmp: Path):
             w_ota3 = next(w for w in srv.workers.list_workers() if w["worker_id"] == "w_ota")
             check(w_ota3["updating"] is False and w_ota3["up_to_date"] is True and w_ota3["update_available"] is False,
                   "新版子端重启重连后自动收口为「最新」")
+
+            # 6) 持久化记住子端 + 双击备注改名（重连不丢失 + 同步按账号指派 + 重建 Hub 仍记住离线卡片）
+            st["worker_assign"] = {"CSGO战神君": "OTA测试机"}
+            st.save()
+            ok_rn, new_n = srv.workers.rename_worker("w_ota", "靠窗2060", st=st)
+            check(ok_rn and new_n == "靠窗2060" and st["worker_assign"].get("CSGO战神君") == "靠窗2060",
+                  "给子端改备注名并同步更新按账号指派表")
+            # 模拟子端再次心跳发旧 raw_name：主机必须保持自定义备注名
+            requests.post(base_url + "/worker/heartbeat", json={
+                "worker_id": "w_ota", "name": "OTA测试机", "pid": 2002,
+                "exe_sha256": bi["sha256"], "can_update": True,
+            }, headers=hdrs, timeout=5)
+            w_ota4 = next(w for w in srv.workers.list_workers() if w["worker_id"] == "w_ota")
+            check(w_ota4["name"] == "靠窗2060" and w_ota4["raw_name"] == "OTA测试机",
+                  "子端重连后仍保持主机备注名")
+            # 模拟主机重启：新开 WorkerHub 从 known_workers.json 恢复记住的节点与备注名
+            hub_reloaded = WH.WorkerHub(store_path=srv.workers._store_path)
+            w_mem = next((w for w in hub_reloaded.list_workers() if w["worker_id"] == "w_ota"), None)
+            check(w_mem is not None and w_mem["name"] == "靠窗2060" and w_mem["gpu"] == "RTX 2060 (NVENC)",
+                  f"主机重启后仍记住历史子端及备注名 -> {w_mem}")
         finally:
             WH.set_binary_override("")
     finally:

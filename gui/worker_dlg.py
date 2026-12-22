@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
@@ -169,6 +170,20 @@ def export_worker_bundle(
     return str(out), warns
 
 
+class _NameLabel(QLabel):
+    """支持双击改名的节点标题标签。"""
+    doubleClicked = Signal()
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("双击可修改这台电脑的备注名（重连与更新后自动记住）")
+
+    def mouseDoubleClickEvent(self, ev):
+        self.doubleClicked.emit()
+        super().mouseDoubleClickEvent(ev)
+
+
 class WorkerDialog(QDialog):
     """驾驶舱风 · 算力节点管理弹窗。"""
 
@@ -227,8 +242,8 @@ class WorkerDialog(QDialog):
         mrow.addWidget(self.b_refresh)
         root.addLayout(mrow)
 
-        # 在线子端卡片区
-        g_nodes = QGroupBox("已连接的算力子端（每 5 秒心跳，失联 18 秒自动回收任务给本机）")
+        # 在线与已记住子端卡片区
+        g_nodes = QGroupBox("已记住的算力子端（双击名字可改名 · 平时停用点「待机」，随时一键「启动」）")
         nl = QVBoxLayout(g_nodes)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -345,10 +360,12 @@ class WorkerDialog(QDialog):
                     ver_badge = "  <span style='color:#16a34a;font-size:12px;'>[最新]</span>"
                 elif w.get("update_available"):
                     ver_badge = "  <span style='color:#d97706;font-size:12px;'>[有新版]</span>"
-                title = QLabel(
+                title = _NameLabel(
                     f"<b>{w['name']}</b>  <span style='color:{color};font-weight:600;'>● {st_str}</span>"
-                    f"{ver_badge}  <span style='color:#888;'>({w['ip']})</span>"
+                    f"{ver_badge}  <span style='color:#888;'>({w['ip'] or '未记录IP'})</span>"
                 )
+                wid = w["worker_id"]
+                title.doubleClicked.connect(lambda _id=wid, _n=w["name"]: self._rename_worker(_id, _n))
                 info_col.addWidget(title)
                 s = w["stats"]
                 sub_txt = (
@@ -357,10 +374,16 @@ class WorkerDialog(QDialog):
                 )
                 if updating:
                     sub_txt += f"\n静默更新：{w.get('update_state') or '正在后台处理…'}（子端不弹任何窗口）"
+                elif not w["online"]:
+                    ls = float(w.get("last_seen") or 0.0)
+                    ls_str = time.strftime("%m-%d %H:%M", time.localtime(ls)) if ls > 0 else "未知"
+                    sub_txt += f"\n上次在线：{ls_str} · 若已配开机自启，重启电脑会自动上线；若被彻底退出需手动再开"
                 elif w.get("last_error"):
                     sub_txt += f"\n异常：{w['last_error']}"
                 elif w["online"] and not share_ok:
                     sub_txt += "\n异常：该电脑找不到共享盘目录，请检查共享盘是否已映射或在 config.json 里修改 share_root"
+                elif w["paused"]:
+                    sub_txt += "\n已待机（0% 显卡/CPU 占用），随时点右侧「启动」立刻恢复干活"
                 elif w["busy_tasks"]:
                     t0 = w["busy_tasks"][0]
                     sub_txt += f"\n当前：[{t0['account']}] {t0['stage']} · {t0['title'][:22]}"
@@ -370,7 +393,6 @@ class WorkerDialog(QDialog):
                 info_col.addWidget(sub)
                 cl.addLayout(info_col, 1)
 
-                wid = w["worker_id"]
                 if updating:
                     b_u = QPushButton("更新中…")
                     b_u.setEnabled(False)
@@ -385,14 +407,25 @@ class WorkerDialog(QDialog):
                             b_u.setEnabled(False)
                             b_u.setToolTip("旧版子端不支持远程更新，请最后一次手动替换为新版 minecraft.exe")
                         cl.addWidget(b_u)
-                    b_p = QPushButton("恢复派单" if w["master_paused"] else "暂停派单")
-                    b_p.clicked.connect(lambda _=False, _id=wid, _p=not w["master_paused"]: self._toggle_pause(_id, _p))
+                    if w["master_paused"] or w["paused"]:
+                        b_p = QPushButton("启动")
+                        b_p.setObjectName("primary")
+                        b_p.setToolTip("1 秒唤醒这台电脑恢复接单")
+                        b_p.clicked.connect(lambda _=False, _id=wid: self._toggle_pause(_id, False))
+                    else:
+                        b_p = QPushButton("待机")
+                        b_p.setToolTip("停止派单并保持后台休眠（0% 显卡/CPU），随时可再点「启动」")
+                        b_p.clicked.connect(lambda _=False, _id=wid: self._toggle_pause(_id, True))
                     cl.addWidget(b_p)
-                    b_q = QPushButton("远程退出")
+                    b_q = QPushButton("彻底退出")
+                    b_q.setToolTip("完全关闭对方电脑上的后台程序（关闭后无法隔空拉起）")
                     b_q.clicked.connect(lambda _=False, _id=wid, _n=w["name"]: self._shutdown_worker(_id, _n))
                     cl.addWidget(b_q)
                 else:
-                    b_rm = QPushButton("移除记录")
+                    b_rn = QPushButton("改名")
+                    b_rn.clicked.connect(lambda _=False, _id=wid, _n=w["name"]: self._rename_worker(_id, _n))
+                    cl.addWidget(b_rn)
+                    b_rm = QPushButton("移除")
                     b_rm.clicked.connect(lambda _=False, _id=wid: self._remove_offline(_id))
                     cl.addWidget(b_rm)
                 self.nodes_lay.addWidget(card)
@@ -500,10 +533,30 @@ class WorkerDialog(QDialog):
             QMessageBox.warning(self, "部分未发起更新", "\n".join(errs))
         self._refresh()
 
+    def _rename_worker(self, wid: str, cur_name: str):
+        new_name, ok = QInputDialog.getText(
+            self, "给子端起个备注名",
+            "输入好认的名字（如 靠窗2060 / 2号空置机；留空可恢复默认名）：",
+            text=cur_name,
+        )
+        if not ok:
+            return
+        hub = worker_hub.active_hub()
+        if not hub:
+            return
+        ok_r, res = hub.rename_worker(wid, new_name, st=self.st)
+        if not ok_r:
+            QMessageBox.warning(self, "改名失败", res)
+            return
+        self._assign_sig = None
+        self._refresh()
+
     def _shutdown_worker(self, wid: str, name: str):
         if QMessageBox.question(
-            self, "远程退出子端",
-            f"确定让「{name}」停止接单并退出后台程序吗？\n\n（已经在排队但还没跑的任务会自动收归本机；以后想用需在该电脑重新双击启动）",
+            self, "彻底退出子端",
+            f"确定彻底关闭「{name}」后台程序吗？\n\n"
+            f"· 彻底退出后程序不再运行，主机无法隔空再次启动（需等该电脑重启开机自启，或手动点开 minecraft.exe）；\n"
+            f"· 如果只是暂时停用、以后想一键启动，建议点「No」改用「待机」。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
