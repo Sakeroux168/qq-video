@@ -122,13 +122,56 @@ def export_worker_bundle(
     }
     (out / "worker.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 4) 写一份大白话说明
+    # 4) 生成「开启开机自启.bat」与「取消开机自启.bat」（写到 Windows 启动文件夹，免管理员、不误报、中文路径零乱码）
+    bat_on = (
+        "@echo off\r\n"
+        "set \"DIR=%~dp0\"\r\n"
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
+        "$d = $env:DIR.TrimEnd('\\');"
+        "$exe = Join-Path $d ([string][char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.exe');"
+        "if (-not (Test-Path $exe)) { Write-Host 'ERROR: worker exe not found:' $exe -ForegroundColor Red; exit 1 };"
+        "$lnkName = ([string][char]0x4F01+[char]0x9E45+[char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.lnk');"
+        "$startup = [Environment]::GetFolderPath('Startup');"
+        "$lnk = Join-Path $startup $lnkName;"
+        "$ws = New-Object -ComObject WScript.Shell;"
+        "$sc = $ws.CreateShortcut($lnk);"
+        "$sc.TargetPath = $exe;"
+        "$sc.WorkingDirectory = $d;"
+        "$sc.Description = 'QE Compute Worker';"
+        "$sc.Save();"
+        "Start-Process -FilePath $exe -WorkingDirectory $d;"
+        "Write-Host ('OK -> ' + $lnk) -ForegroundColor Green;"
+        "\"\r\n"
+        "echo.\r\n"
+        "echo Done! Auto-start enabled and worker started in background.\r\n"
+        "pause\r\n"
+    )
+    (out / "开启开机自启.bat").write_text(bat_on, encoding="ascii")
+
+    bat_off = (
+        "@echo off\r\n"
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
+        "$lnkName = ([string][char]0x4F01+[char]0x9E45+[char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF+'.lnk');"
+        "$startup = [Environment]::GetFolderPath('Startup');"
+        "$lnk = Join-Path $startup $lnkName;"
+        "if (Test-Path $lnk) { Remove-Item -Force $lnk; Write-Host ('Removed -> ' + $lnk) -ForegroundColor Yellow } else { Write-Host 'No auto-start shortcut found.' };"
+        "$pname = ([string][char]0x7B97+[char]0x529B+[char]0x5B50+[char]0x7AEF);"
+        "Get-Process -Name $pname -ErrorAction SilentlyContinue | Stop-Process -Force;"
+        "Write-Host 'Worker stopped.' -ForegroundColor Green;"
+        "\"\r\n"
+        "echo.\r\n"
+        "pause\r\n"
+    )
+    (out / "取消开机自启.bat").write_text(bat_off, encoding="ascii")
+
+    # 5) 写一份大白话说明
     readme = (
         f"【企鹅号算力子端 — {cfg['name']}】\n\n"
         f"1. 本目录是纯后台算力子端，不含任何账号密钥、数据库或界面，离开主控台无法单独使用。\n"
-        f"2. 直接双击「算力子端.exe」即可静默在后台待命（无窗口），主控台里会立刻显示「{cfg['name']} · 空闲」。\n"
-        f"3. 如果这台电脑的共享盘盘符不是「{sr}」，用记事本打开 worker.json 改一下 share_root 保存重开即可。\n"
-        f"4. 不想让它跑时，在主控台「算力节点」里点「暂停」或「远程退出」即可。\n"
+        f"2. 首次部署直接双击「开启开机自启.bat」：会自动加入开机启动并立刻在后台运行（无窗口），以后电脑重启登录桌面就会自动上线，不用再手动点。\n"
+        f"3. 如果只想临时跑一次、不开机自启，直接双击「算力子端.exe」即可。\n"
+        f"4. 不想再用这台电脑时，双击「取消开机自启.bat」即可彻底移除开机启动并停止运行。\n"
+        f"5. 共享盘盘符不一样也没关系，程序会自动扫 D:~Z: 找目录；也可以在 worker.json 里手动改 share_root。\n"
         f"主控地址：{master_addr}\n"
     )
     (out / "使用说明.txt").write_text(readme, encoding="utf-8")
