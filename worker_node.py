@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -861,6 +862,75 @@ class WorkerNode:
             return {"ok": False, "error": "frame extraction failed"}
         return {"ok": True, "dur": dur, "w": w, "h": h, "frames": frames}
 
+    # ---------------- Task 5: Uplink bandwidth diagnostic ----------------
+    def _do_uplink_bench(self, task: dict) -> dict:
+        url = str(task.get("url") or "http://speedtest1.online.sh.cn:8080/speedtest/upload.php")
+        duration = max(2.0, min(30.0, float(task.get("duration") or 12.0)))
+        threads = max(1, min(24, int(task.get("threads") or 16)))
+        chunk_bytes = max(65536, min(4 * 1024 * 1024, int(task.get("chunk_bytes") or (1024 * 1024))))
+        probe_ip = bool(task.get("probe_ip", True))
+        delay = max(0.0, min(5.0, float(task.get("delay") or 0.0)))
+
+        def _probe_ips() -> list[str]:
+            ips: list[str] = []
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            ip_urls = ("http://ip.3322.net/", "https://myip.ipip.net/s")
+            for i in range(6):
+                u = ip_urls[i % len(ip_urls)]
+                try:
+                    req = urllib.request.Request(u, headers={"User-Agent": "curl/8.0"})
+                    with op.open(req, timeout=4) as r:
+                        txt = r.read(128).decode("utf-8", "replace").strip()
+                    m = re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", txt)
+                    if m and m.group(0) not in ips:
+                        ips.append(m.group(0))
+                except Exception:
+                    pass
+            return ips
+
+        public_ips = _probe_ips() if probe_ip else []
+        if delay > 0:
+            time.sleep(delay)
+
+        payload = b"0" * chunk_bytes
+        t_start = time.perf_counter()
+        deadline = t_start + duration
+
+        def _up_worker() -> int:
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            sent = 0
+            while time.perf_counter() < deadline and not self.stop_ev.is_set():
+                try:
+                    req = urllib.request.Request(
+                        url,
+                        data=payload,
+                        method="POST",
+                        headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/octet-stream"},
+                    )
+                    with op.open(req, timeout=12) as r:
+                        r.read(64)
+                        if getattr(r, "status", 200) == 200:
+                            sent += len(payload)
+                except Exception:
+                    time.sleep(0.1)
+            return sent
+
+        with ThreadPoolExecutor(max_workers=threads) as ex:
+            totals = list(ex.map(lambda _: _up_worker(), range(threads)))
+
+        elapsed = max(time.perf_counter() - t_start, 0.01)
+        total_bytes = sum(totals)
+        mbs = (total_bytes / (1024 * 1024)) / elapsed
+        mbps = (total_bytes * 8 / 1_000_000) / elapsed
+        return {
+            "ok": True,
+            "bytes": total_bytes,
+            "elapsed": round(elapsed, 2),
+            "mbs": round(mbs, 2),
+            "mbps": round(mbps, 1),
+            "public_ips": public_ips,
+        }
+
     def _run_task(self, task: dict):
         tid = task.get("task_id") or ""
         kind = task.get("kind") or ""
@@ -880,6 +950,8 @@ class WorkerNode:
                         res = self._do_audio_check(task)
                     elif kind == "extract_frames":
                         res = self._do_extract_frames(task)
+                    elif kind == "uplink_bench":
+                        res = self._do_uplink_bench(task)
                     else:
                         res = {"ok": False, "error": f"unsupported task: {kind}"}
                 except Exception as e:
@@ -920,7 +992,7 @@ class WorkerNode:
                         "max_check": self.max_check,
                         "exe_sha256": self.exe_sha256,
                         "can_update": bool(self._self_exe),
-                        "version": "6",
+                        "version": "7",
                     },
                     timeout=8,
                 )

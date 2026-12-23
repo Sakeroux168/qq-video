@@ -11619,6 +11619,60 @@ def test_worker_hub_and_remote_autopilot(tmp: Path):
             w_mem = next((w for w in hub_reloaded.list_workers() if w["worker_id"] == "w_ota"), None)
             check(w_mem is not None and w_mem["name"] == "靠窗2060" and w_mem["gpu"] == "RTX 2060 (NVENC)",
                   f"主机重启后仍记住历史子端及备注名 -> {w_mem}")
+
+            # 7) 上行宽带三轮对照测速（验证独立宽带与共用宽带两种判定 + 报告生成）
+            def _fake_worker_poll_loop(stop_ev, mode_holder):
+                while not stop_ev.is_set():
+                    try:
+                        pr = requests.post(base_url + "/worker/poll", json={"worker_id": "w_ota"}, headers=hdrs, timeout=3).json()
+                        t = pr.get("task")
+                        if isinstance(t, dict) and t.get("kind") == "uplink_bench":
+                            if mode_holder[0] == "indep":
+                                res_u = {"ok": True, "bytes": 96_000_000, "elapsed": 12.0, "mbs": 7.6, "mbps": 63.8,
+                                         "public_ips": ["113.251.99.88"] if t.get("probe_ip") else []}
+                            else:
+                                mbs_v = 7.4 if t.get("probe_ip") else 3.2
+                                res_u = {"ok": True, "bytes": 40_000_000, "elapsed": 12.0, "mbs": mbs_v, "mbps": round(mbs_v * 8.39, 1),
+                                         "public_ips": ["113.249.12.235"] if t.get("probe_ip") else []}
+                            requests.post(base_url + "/worker/complete",
+                                          json={"worker_id": "w_ota", "task_id": t["task_id"], "result": res_u},
+                                          headers=hdrs, timeout=5)
+                            continue
+                    except Exception:
+                        pass
+                    stop_ev.wait(0.05)
+
+            import threading as _th
+            ev_sp = _th.Event()
+            m_hold = ["indep"]
+            th_sp = _th.Thread(target=_fake_worker_poll_loop, args=(ev_sp, m_hold), daemon=True)
+            th_sp.start()
+            try:
+                # a) 独立宽带场景：主机 7.0 + 子端 7.6 -> 同跑 6.8 + 7.6 = 14.4 MB/s (~1.97x)
+                r_ind = srv.workers.test_uplink_isolation(
+                    "w_ota", duration=2.0, threads=2,
+                    local_bench_fn=lambda **kw: {"ok": True, "mbs": 7.0 if kw.get("probe_ip") else 6.8,
+                                                 "mbps": 58.7 if kw.get("probe_ip") else 57.0,
+                                                 "public_ips": ["113.249.12.235"] if kw.get("probe_ip") else []},
+                )
+                check(r_ind["verdict_kind"] == "independent" and r_ind["sum_mbs"] == 14.4
+                      and not r_ind["ip_overlap"] and "独立上行宽带" in r_ind["report"],
+                      f"三轮测速准确识别独立上行宽带 -> {r_ind['verdict_short']}")
+
+                # b) 共用宽带场景：主机 7.0 + 子端 7.4 -> 同跑 4.3 + 3.2 = 7.5 MB/s (~1.01x)
+                m_hold[0] = "shared"
+                r_sh = srv.workers.test_uplink_isolation(
+                    "w_ota", duration=2.0, threads=2,
+                    local_bench_fn=lambda **kw: {"ok": True, "mbs": 7.0 if kw.get("probe_ip") else 4.3,
+                                                 "mbps": 58.7 if kw.get("probe_ip") else 36.1,
+                                                 "public_ips": ["113.249.12.235"] if kw.get("probe_ip") else []},
+                )
+                check(r_sh["verdict_kind"] == "shared" and "113.249.12.235" in r_sh["ip_overlap"]
+                      and "共用同一条上行宽带" in r_sh["report"],
+                      f"三轮测速准确识别共用上行宽带 -> {r_sh['verdict_short']}")
+            finally:
+                ev_sp.set()
+                th_sp.join(timeout=2)
         finally:
             WH.set_binary_override("")
     finally:

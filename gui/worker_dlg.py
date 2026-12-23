@@ -8,11 +8,11 @@ import shutil
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from qe import apiacc, lansync, vertical, worker_hub
@@ -187,6 +187,162 @@ def export_worker_bundle(
     )
     (out / "README.txt").write_text(readme, encoding="utf-8")
     return str(out), warns
+
+
+class _UplinkTestThread(QThread):
+    prog = Signal(int, str)
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, hub, worker_id: str):
+        super().__init__()
+        self.hub = hub
+        self.worker_id = worker_id
+        self._stop_flag = False
+
+    def stop(self):
+        self._stop_flag = True
+
+    def run(self):
+        try:
+            res = self.hub.test_uplink_isolation(
+                self.worker_id,
+                duration=12.0,
+                threads=16,
+                on_progress=lambda step, msg: self.prog.emit(step, msg),
+                stopped=lambda: self._stop_flag,
+            )
+            self.done.emit(res)
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class UplinkTestDialog(QDialog):
+    """主机 vs 指定子端 · 三轮上行宽带实测弹窗（测完一键复制结果）。"""
+
+    def __init__(self, hub, worker_id: str, worker_name: str, parent=None):
+        super().__init__(parent)
+        self.hub = hub
+        self.worker_id = worker_id
+        self.worker_name = worker_name
+        self._report_text = ""
+
+        self.setWindowTitle(f"测上行宽带 · 主机 vs {worker_name}")
+        self.resize(680, 440)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        self.lab_title = QLabel(f"正在测「主机」与「{worker_name}」是否共用上行宽带…")
+        self.lab_title.setStyleSheet("font-size:16px;font-weight:700;")
+        self.lab_title.setWordWrap(True)
+        root.addWidget(self.lab_title)
+
+        self.lab_step = QLabel("一共跑 3 轮（主机单跑 12 秒 → 子端单跑 12 秒 → 同秒同跑 12 秒），总计约 38 秒，请稍等…")
+        self.lab_step.setObjectName("muted")
+        self.lab_step.setWordWrap(True)
+        root.addWidget(self.lab_step)
+
+        self.pbar = QProgressBar()
+        self.pbar.setRange(0, 3)
+        self.pbar.setValue(0)
+        self.pbar.setFixedHeight(14)
+        self.pbar.setTextVisible(False)
+        root.addWidget(self.pbar)
+
+        self.txt_report = QPlainTextEdit()
+        self.txt_report.setReadOnly(True)
+        self.txt_report.setPlaceholderText("测速完成后，这里会显示三轮完整数据与出口 IP 对比，点右下角可直接复制。")
+        self.txt_report.setStyleSheet("font-family:'Consolas','Microsoft YaHei UI';font-size:12px;")
+        root.addWidget(self.txt_report, 1)
+
+        bot = QHBoxLayout()
+        bot.setSpacing(8)
+        self.b_retry = QPushButton("再测一次")
+        self.b_retry.setVisible(False)
+        self.b_retry.clicked.connect(self._start)
+        bot.addWidget(self.b_retry)
+        bot.addStretch(1)
+
+        self.b_copy = QPushButton("一键复制结果")
+        self.b_copy.setObjectName("primary")
+        self.b_copy.setEnabled(False)
+        self.b_copy.clicked.connect(self._copy)
+        bot.addWidget(self.b_copy)
+
+        self.b_close = QPushButton("取消")
+        self.b_close.clicked.connect(self._on_close)
+        bot.addWidget(self.b_close)
+        root.addLayout(bot)
+
+        self._wk: _UplinkTestThread | None = None
+        self._start()
+
+    def _start(self):
+        self._report_text = ""
+        self.txt_report.clear()
+        self.b_copy.setEnabled(False)
+        self.b_retry.setVisible(False)
+        self.b_close.setText("取消")
+        self.pbar.setRange(0, 3)
+        self.pbar.setValue(0)
+        self.lab_title.setStyleSheet("font-size:16px;font-weight:700;")
+        self.lab_title.setText(f"正在测「主机」与「{self.worker_name}」是否共用上行宽带…")
+        self.lab_step.setText("准备第 1/3 轮…")
+
+        wk = _UplinkTestThread(self.hub, self.worker_id)
+        self._wk = wk
+        wk.prog.connect(self._on_prog)
+        wk.done.connect(self._on_done)
+        wk.failed.connect(self._on_fail)
+        wk.start()
+
+    def _on_prog(self, step: int, msg: str):
+        self.pbar.setValue(max(0, min(3, step - 1)))
+        self.lab_step.setText(msg)
+        self.txt_report.appendPlainText(msg)
+
+    def _on_done(self, res: dict):
+        self._wk = None
+        self.pbar.setValue(3)
+        self._report_text = res.get("report") or ""
+        kind = res.get("verdict_kind") or "shared"
+        col = "#16a34a" if kind == "independent" else ("#d97706" if kind == "partial" else "#64748b")
+        self.lab_title.setStyleSheet(f"font-size:16px;font-weight:700;color:{col};")
+        self.lab_title.setText(res.get("verdict_short") or "测速完成")
+        self.lab_step.setText("测速完成！点右下角「一键复制结果」就能直接发给我看。")
+        self.txt_report.setPlainText(self._report_text)
+        self.b_copy.setEnabled(True)
+        self.b_retry.setVisible(True)
+        self.b_close.setText("关闭")
+
+    def _on_fail(self, err: str):
+        self._wk = None
+        self.lab_title.setStyleSheet("font-size:16px;font-weight:700;color:#dc2626;")
+        self.lab_title.setText("上行测速未完成")
+        self.lab_step.setText(err)
+        self.txt_report.appendPlainText(f"\n失败：{err}")
+        self.b_retry.setVisible(True)
+        self.b_close.setText("关闭")
+
+    def _copy(self):
+        if self._report_text:
+            QApplication.clipboard().setText(self._report_text)
+            self.lab_step.setText("已复制到剪贴板！直接 Ctrl+V 粘贴给我就行。")
+
+    def _on_close(self):
+        if self._wk and self._wk.isRunning():
+            self._wk.stop()
+            self.lab_step.setText("正在停止当前测速轮次…")
+            self._wk.wait(3000)
+        self.accept()
+
+    def closeEvent(self, ev):
+        if self._wk and self._wk.isRunning():
+            self._wk.stop()
+            self._wk.wait(3000)
+        super().closeEvent(ev)
 
 
 class _NameLabel(QLabel):
@@ -426,6 +582,10 @@ class WorkerDialog(QDialog):
                             b_u.setEnabled(False)
                             b_u.setToolTip("旧版子端不支持远程更新，请最后一次手动替换为新版 pronporm.exe")
                         cl.addWidget(b_u)
+                    b_spd = QPushButton("测上行宽带")
+                    b_spd.setToolTip("3 轮对照实测（约 38 秒）：检查这台电脑和主机是否共用同一条上行宽带")
+                    b_spd.clicked.connect(lambda _=False, _id=wid, _n=w["name"]: self._test_uplink(_id, _n))
+                    cl.addWidget(b_spd)
                     if w["master_paused"] or w["paused"]:
                         b_p = QPushButton("启动")
                         b_p.setObjectName("primary")
@@ -508,6 +668,33 @@ class WorkerDialog(QDialog):
         if hub:
             hub.set_master_pause(wid, paused)
         self._refresh()
+
+    def _test_uplink(self, wid: str, name: str):
+        hub = worker_hub.active_hub()
+        if not hub:
+            return
+        w = next((x for x in hub.list_workers() if x["worker_id"] == wid), None)
+        if not w or not w.get("online"):
+            QMessageBox.warning(self, "无法测速", f"「{name}」当前不在线。")
+            return
+        if w.get("paused"):
+            QMessageBox.information(self, "请先启动子端", f"「{name}」现在处于待机状态，请先点「启动」再测上行宽带。")
+            return
+        if w.get("update_available") and w.get("can_update"):
+            if QMessageBox.question(
+                self, "子端有新版（含测速功能）",
+                f"「{name}」当前还是旧版子端，需要先远程静默更新（约 8 秒）才能测上行宽带。\n\n"
+                "现在先给它一键远程更新吗？（更完自动重连后，再点「测上行宽带」即可）",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            ) == QMessageBox.StandardButton.Yes:
+                ok, msg = hub.request_update(wid)
+                if not ok:
+                    QMessageBox.warning(self, "无法更新", msg)
+                self._refresh()
+            return
+        dlg = UplinkTestDialog(hub, wid, name, parent=self)
+        dlg.exec()
 
     def _update_worker(self, wid: str, name: str):
         if QMessageBox.question(

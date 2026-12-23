@@ -1098,6 +1098,241 @@ class WorkerHub:
             "worker_name": self.worker_name(worker_id),
         }
 
+    def run_uplink_bench(
+        self,
+        worker_id: str,
+        *,
+        duration: float = 12.0,
+        threads: int = 16,
+        probe_ip: bool = True,
+        delay: float = 0.0,
+        url: str = "http://speedtest1.online.sh.cn:8080/speedtest/upload.php",
+        stopped: Callable[[], bool] | None = None,
+        timeout: float = 90.0,
+    ) -> dict:
+        """让指定子端跑一轮公网上行测速（仅测网速，不碰任何视频/账号）。"""
+        res = self._submit_and_wait(
+            worker_id,
+            "uplink_bench",
+            {
+                "url": url,
+                "duration": float(duration),
+                "threads": int(threads),
+                "probe_ip": bool(probe_ip),
+                "delay": float(delay),
+                "account": "测速",
+                "title": "上行宽带检测",
+            },
+            timeout=timeout,
+            stopped=stopped,
+        )
+        if not res.get("ok"):
+            err = str(res.get("error") or "子端测速失败")
+            if "unsupported task" in err:
+                raise WorkerLostError("这台子端还是旧版，请先点「远程更新」（约 8 秒静默升级）后再点「测上行宽带」")
+            raise WorkerLostError(err)
+        return dict(res)
+
+    def test_uplink_isolation(
+        self,
+        worker_id: str,
+        *,
+        duration: float = 12.0,
+        threads: int = 16,
+        url: str = "http://speedtest1.online.sh.cn:8080/speedtest/upload.php",
+        on_progress: Callable[[int, str], None] | None = None,
+        stopped: Callable[[], bool] | None = None,
+        local_bench_fn: Callable[..., dict] | None = None,
+    ) -> dict:
+        """三轮对照测速（主机单跑 / 子端单跑 / 双机同秒同跑），准确判断是否共用上行宽带。"""
+        from concurrent.futures import ThreadPoolExecutor
+
+        wname = self.worker_name(worker_id)
+        bench_local = local_bench_fn or measure_local_uplink
+
+        # 第 1 轮：仅主机单跑
+        if on_progress:
+            on_progress(1, f"[第 1/3 轮] 仅【主机】单跑上传（{int(duration)} 秒）…")
+        r1 = bench_local(duration=duration, threads=threads, url=url, probe_ip=True, stopped=stopped)
+        if stopped and stopped():
+            raise omapi.Stopped("已取消测速")
+
+        # 第 2 轮：仅目标子端单跑
+        if on_progress:
+            on_progress(2, f"[第 2/3 轮] 仅【{wname}】单跑上传（{int(duration)} 秒）…")
+        r2 = self.run_uplink_bench(
+            worker_id, duration=duration, threads=threads, probe_ip=True, delay=0.0, url=url, stopped=stopped,
+        )
+        if stopped and stopped():
+            raise omapi.Stopped("已取消测速")
+
+        # 第 3 轮：主机 + 子端同一秒同时上传（子端多 0.35s 对齐 poll 延迟，主机晚 0.45s 同步起跑）
+        if on_progress:
+            on_progress(3, f"[第 3/3 轮] 【主机 + {wname}】同一秒同时上传（{int(duration)} 秒）…")
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fut_w = ex.submit(
+                self.run_uplink_bench,
+                worker_id,
+                duration=duration,
+                threads=threads,
+                probe_ip=False,
+                delay=0.35,
+                url=url,
+                stopped=stopped,
+            )
+            time.sleep(0.45 if local_bench_fn is None else 0.0)
+            r3_h = bench_local(duration=duration, threads=threads, url=url, probe_ip=False, stopped=stopped)
+            r3_w = fut_w.result()
+
+        h1_mbs, h1_mbps = float(r1.get("mbs") or 0.0), float(r1.get("mbps") or 0.0)
+        w2_mbs, w2_mbps = float(r2.get("mbs") or 0.0), float(r2.get("mbps") or 0.0)
+        h3_mbs, h3_mbps = float(r3_h.get("mbs") or 0.0), float(r3_h.get("mbps") or 0.0)
+        w3_mbs, w3_mbps = float(r3_w.get("mbs") or 0.0), float(r3_w.get("mbps") or 0.0)
+
+        sum_mbs = round(h3_mbs + w3_mbs, 2)
+        sum_mbps = round(h3_mbps + w3_mbps, 1)
+        avg_single = (h1_mbs + w2_mbs) / 2.0
+        max_single = max(h1_mbs, w2_mbs)
+        ratio_avg = round(sum_mbs / avg_single, 2) if avg_single > 0.05 else 0.0
+        ratio_max = round(sum_mbs / max_single, 2) if max_single > 0.05 else 0.0
+
+        h_ips = list(r1.get("public_ips") or [])
+        w_ips = list(r2.get("public_ips") or [])
+        all_ips = list(dict.fromkeys(h_ips + w_ips))
+        ip_overlap = sorted(set(h_ips) & set(w_ips))
+
+        if ratio_max >= 1.50:
+            verdict_kind = "independent"
+            verdict_short = f"独立上行宽带！双机同传合计 {sum_mbs:.2f} MB/s（{sum_mbps:.1f} Mbps），是单机的 {ratio_avg:.2f} 倍"
+            verdict_detail = (
+                f"【独立上行宽带】「{wname}」与主机不共用同一条上行宽带！"
+                f"双机同传叠加到单机均值的 {ratio_avg:.2f} 倍（最高单机的 {ratio_max:.2f} 倍），"
+                "如果后续给这台开启上传分流，全天上传速度可直接提速一大截！"
+            )
+        elif ratio_max >= 1.22:
+            verdict_kind = "partial"
+            verdict_short = f"部分叠加：双机同传合计 {sum_mbs:.2f} MB/s（{sum_mbps:.1f} Mbps），相对单机最高 {ratio_max:.2f} 倍"
+            verdict_detail = (
+                f"【部分独立 / 存在一定共用或限流】「{wname}」与主机同传有一定涨幅（{ratio_max:.2f} 倍），"
+                "但未达到 2 倍独立宽带水平，可结合出口 IP 判断是否多线负载均衡。"
+            )
+        else:
+            verdict_kind = "shared"
+            verdict_short = f"共用同一条上行宽带：双机同传合计 {sum_mbs:.2f} MB/s（相对单机最高 {ratio_max:.2f} 倍）"
+            verdict_detail = (
+                f"【共用同一条上行宽带】「{wname}」和主机走的是同一条公司出口上行，两台同时传总量基本没涨，"
+                "继续保持「仅帮转竖屏与检查，上传留主机」最稳最快！"
+            )
+
+        lines = [
+            f"================ 上行宽带三轮实测（主机 vs {wname}） ================",
+            f"[第 1/3 轮] 仅【主机】单跑上传 ({int(duration)} 秒):",
+            f"  -> 主机单跑   : {h1_mbs:6.2f} MB/s  ({h1_mbps:5.1f} Mbps)",
+            f"[第 2/3 轮] 仅【{wname}】单跑上传 ({int(duration)} 秒):",
+            f"  -> {wname}单跑 : {w2_mbs:6.2f} MB/s  ({w2_mbps:5.1f} Mbps)",
+            f"[第 3/3 轮] 【主机 + {wname}】同一秒同时上传 ({int(duration)} 秒):",
+            f"  -> 同跑-主机  : {h3_mbs:6.2f} MB/s  ({h3_mbps:5.1f} Mbps)",
+            f"  -> 同跑-{wname} : {w3_mbs:6.2f} MB/s  ({w3_mbps:5.1f} Mbps)",
+            "----------------------------------------------------------------------",
+            f"  公网出口 IP   : 主机 {h_ips} | {wname} {w_ips} (重合: {ip_overlap or '无'}, 合计 {len(all_ips)} 个)",
+            f"  双机同跑合计  : {sum_mbs:6.2f} MB/s  ({sum_mbps:5.1f} Mbps)",
+            f"  双机叠加倍数  : 相对单机均值 {ratio_avg:.2f} 倍 (相对单机最高 {ratio_max:.2f} 倍)",
+            "----------------------------------------------------------------------",
+            f"  结论：{verdict_detail}",
+            "======================================================================",
+        ]
+        return {
+            "worker_id": worker_id,
+            "worker_name": wname,
+            "host_single": r1,
+            "worker_single": r2,
+            "both_host": r3_h,
+            "both_worker": r3_w,
+            "sum_mbs": sum_mbs,
+            "sum_mbps": sum_mbps,
+            "ratio_avg": ratio_avg,
+            "ratio_max": ratio_max,
+            "host_ips": h_ips,
+            "worker_ips": w_ips,
+            "ip_overlap": ip_overlap,
+            "verdict_kind": verdict_kind,
+            "verdict_short": verdict_short,
+            "verdict_detail": verdict_detail,
+            "report": "\n".join(lines),
+        }
+
+
+def measure_local_uplink(
+    *,
+    duration: float = 12.0,
+    threads: int = 16,
+    chunk_bytes: int = 1024 * 1024,
+    url: str = "http://speedtest1.online.sh.cn:8080/speedtest/upload.php",
+    probe_ip: bool = True,
+    stopped: Callable[[], bool] | None = None,
+) -> dict:
+    """主机本机跑一轮公网上行测速 + 出口 IP 探测（纯标准库，绕开系统代理）。"""
+    import re as _re
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+
+    public_ips: list[str] = []
+    if probe_ip:
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        ip_urls = ("http://ip.3322.net/", "https://myip.ipip.net/s")
+        for i in range(6):
+            if stopped and stopped():
+                break
+            u = ip_urls[i % len(ip_urls)]
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": "curl/8.0"})
+                with op.open(req, timeout=4) as r:
+                    txt = r.read(128).decode("utf-8", "replace").strip()
+                m = _re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", txt)
+                if m and m.group(0) not in public_ips:
+                    public_ips.append(m.group(0))
+            except Exception:
+                pass
+
+    payload = b"0" * max(65536, int(chunk_bytes))
+    t_start = time.perf_counter()
+    deadline = t_start + max(2.0, float(duration))
+
+    def _up_worker() -> int:
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        sent = 0
+        while time.perf_counter() < deadline and not (stopped and stopped()):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=payload,
+                    method="POST",
+                    headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/octet-stream"},
+                )
+                with op.open(req, timeout=12) as r:
+                    r.read(64)
+                    if getattr(r, "status", 200) == 200:
+                        sent += len(payload)
+            except Exception:
+                time.sleep(0.1)
+        return sent
+
+    with ThreadPoolExecutor(max_workers=max(1, min(24, int(threads)))) as ex:
+        totals = list(ex.map(lambda _: _up_worker(), range(max(1, min(24, int(threads))))))
+
+    elapsed = max(time.perf_counter() - t_start, 0.01)
+    total_bytes = sum(totals)
+    mbs = (total_bytes / (1024 * 1024)) / elapsed
+    mbps = (total_bytes * 8 / 1_000_000) / elapsed
+    return {
+        "ok": True,
+        "bytes": total_bytes,
+        "elapsed": round(elapsed, 2),
+        "mbs": round(mbs, 2),
+        "mbps": round(mbps, 1),
+        "public_ips": public_ips,
+    }
+
 
 # ---------------- 全局挂钩（按 data_dir 隔离，不串单元测试） ----------------
 _HUB_LOCK = threading.RLock()
