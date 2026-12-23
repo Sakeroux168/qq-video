@@ -11973,6 +11973,212 @@ def test_remote_manage_and_safe_delete(tmp: Path):
         apiacc.load = orig_api_load
 
 
+def test_worker_slim_offload_and_preheat(tmp: Path):
+    """4K/高码率竖屏瘦身 + 20%负优化保护 + 剪片尾/挑封面/模糊/剪广告派子端 + 闲时自动预热回归测试。"""
+    print("\n[4K瘦身 + 全面子端分流 + 闲时预热]")
+    import subprocess
+    import threading
+    from qe import apisrc, autocover, blur, config as C, cut, lansync, preheat, records as R, vertical as V, worker_hub as WH
+
+    # 1) needs_slim 门槛验证：只压 4K/超1080p 或 >=4500kbps & >=25MB，普通小视频与竖屏子目录绝不动
+    work = tmp / "slim_work"
+    work.mkdir(parents=True)
+    small_v = work / "small.mp4"
+    small_v.write_bytes(b"0" * (8 * 1024 * 1024))
+    big_v = work / "big.mp4"
+    big_v.write_bytes(b"0" * (30 * 1024 * 1024))
+    vert_sub = work / V.VERT_DIR / "already.mp4"
+    vert_sub.parent.mkdir(exist_ok=True)
+    vert_sub.write_bytes(b"0" * (30 * 1024 * 1024))
+
+    check(V.needs_slim({"w": 2160, "h": 3840, "kbps": 60000}, str(small_v)) is True, "4K 竖屏命中瘦身")
+    check(V.needs_slim({"w": 1080, "h": 1920, "kbps": 6000}, str(big_v)) is True, "1080p 高码率(>=4500k)且>=25MB 命中瘦身")
+    check(V.needs_slim({"w": 1080, "h": 1920, "kbps": 6000}, str(small_v)) is False, "1080p 但小于 25MB 不压")
+    check(V.needs_slim({"w": 1080, "h": 1920, "kbps": 2200}, str(big_v)) is False, "1080p 低码率(<4500k)绝不压")
+    check(V.needs_slim({"w": 1920, "h": 1080, "kbps": 20000}, str(big_v)) is False, "横屏走转竖屏不走瘦身")
+    check(V.needs_slim({"w": 2160, "h": 3840, "kbps": 60000}, str(vert_sub)) is False, "已在「竖屏」目录里防重复压")
+
+    # 2) 真实 FFmpeg 端到端测试 slim_vertical（含 20% 负优化保护）
+    ff = V.ffmpeg_path()
+    if ff:
+        # 造一个高码率 1440x2560 测试竖屏（-crf 5 刻意做大文件），验证瘦身降到 1080x1920 且体积大减
+        fat_v = work / "fat_4k_demo.mp4"
+        subprocess.run([
+            ff, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=1440x2560:rate=30:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "4", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", str(fat_v),
+        ], check=True)
+        orig_sz = fat_v.stat().st_size
+        out_p, orig_p, slimmed = V.slim_vertical(str(fat_v), ffmpeg=ff, cq=23, out_subdir=V.VERT_DIR)
+        inf_out = V.probe(out_p, ffmpeg=ff)
+        new_sz = Path(out_p).stat().st_size
+        check(slimmed is True and Path(out_p).parent.name == V.VERT_DIR
+              and inf_out["w"] <= 1080 and inf_out["h"] <= 1920 and new_sz < orig_sz * 0.8,
+              f"真实高码率大竖屏成功瘦身到 1080p -> {orig_sz>>10}KB -> {new_sz>>10}KB, {inf_out['w']}x{inf_out['h']}")
+
+        # 负优化保护：要求至少省 99.9%（必触发放弃压缩稿），必须返回 slimmed=False 且不生成成品
+        fat_v2 = work / "guard_demo.mp4"
+        shutil.copy2(fat_v, fat_v2)
+        out2, _o2, slimmed2 = V.slim_vertical(str(fat_v2), ffmpeg=ff, cq=23, out_subdir=V.VERT_DIR, min_save_ratio=0.999)
+        check(slimmed2 is False and Path(out2) == fat_v2 and not (work / V.VERT_DIR / "guard_demo.mp4").exists(),
+              "压缩省幅不达标时自动放弃压缩稿、保留原片直发")
+
+    # 3) 模拟在线子端：验证 autocover / blur / cut / preheat 全部走子端派单
+    share = tmp / "share_offload"
+    day_md = f"{C.bj_now().month}.{C.bj_now().day}"
+    acc_day = share / "游戏视频" / "CSGO--CSGO战神君" / day_md
+    acc_day.mkdir(parents=True)
+
+    st = C.Settings(tmp / "offload_s.json")
+    st["api_roots"] = [str(share / "游戏视频")]
+    st["material_root"] = str(share / "教育")
+    st["lan_token"] = "654321"
+    st["worker_preheat"] = True
+    st["enable_slim_vertical"] = True
+    st.save()
+    rec = R.Records(tmp / "offload_r.sqlite")
+
+    # 造两条本地真实视频放共享盘（1 条横屏用于预热转竖屏 + autocover，1 条竖屏用于 blur/cut 路由测试）
+    v_land = acc_day / "横屏待预热.mp4"
+    v_edu = share / "教育" / "去水印测试.mp4"
+    v_edu.parent.mkdir(parents=True, exist_ok=True)
+    if ff:
+        subprocess.run([
+            ff, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", str(v_land),
+        ], check=True)
+        shutil.copy2(v_land, v_edu)
+    else:
+        v_land.write_bytes(b"0" * 4096)
+        v_edu.write_bytes(b"0" * 4096)
+    # 回拨 mtime 60 秒表示已落稳
+    old_t = time.time() - 60
+    os.utime(v_land, (old_t, old_t))
+    os.utime(v_edu, (old_t, old_t))
+
+    WH.reset_hub()
+    srv = lansync.HostServer(st, rec, port=0, token="654321")
+    srv.start()
+    base_url = f"http://127.0.0.1:{srv.bound_port}"
+    hdrs = {"X-QE-Token": "654321"}
+    seen_kinds = []
+    ev_stop = threading.Event()
+    try:
+        import base64 as _b64
+        import cv2
+        import numpy as np
+        import requests as _req
+
+        # 注册模拟子端（满配 GPU + check 槽）
+        _req.post(base_url + "/worker/heartbeat", json={
+            "worker_id": "w_2060", "name": "和2060", "gpu": "RTX 2060 (NVENC)",
+            "share_root": str(share), "share_ok": True, "max_vert": 3, "max_check": 4, "version": "8",
+        }, headers=hdrs, timeout=5)
+
+        # 生成一张清晰的棋盘格 JPEG 供模拟 autocover 抽帧返回
+        grid = np.zeros((180, 320, 3), dtype=np.uint8)
+        for y in range(0, 180, 15):
+            for x in range(0, 320, 15):
+                if ((x // 15) + (y // 15)) % 2 == 0:
+                    grid[y:y + 15, x:x + 15] = (210, 210, 210)
+        ok_enc, buf_jpg = cv2.imencode(".jpg", grid)
+        b64_jpg = _b64.b64encode(buf_jpg.tobytes()).decode("ascii")
+
+        def _fake_worker():
+            while not ev_stop.is_set():
+                try:
+                    pr = _req.post(base_url + "/worker/poll", json={"worker_id": "w_2060"}, headers=hdrs, timeout=2).json()
+                    t = pr.get("task")
+                    if not isinstance(t, dict) or not t.get("task_id"):
+                        ev_stop.wait(0.05)
+                        continue
+                    k = t.get("kind")
+                    seen_kinds.append(k)
+                    rel = t.get("rel_path") or ""
+                    full_p = Path(share) / rel
+                    if k == "extract_frames":
+                        res = {"ok": True, "dur": 10.0, "w": 640, "h": 360, "frames": [{"t": 1.0, "b64": b64_jpg}]}
+                    elif k == "vertical":
+                        vdir = full_p.parent / V.VERT_DIR
+                        vdir.mkdir(exist_ok=True)
+                        out_f = vdir / f"{full_p.stem}.mp4"
+                        out_f.write_bytes(b"fake-vert-ok" * 200)
+                        res = {"ok": True, "out_rel": WH.to_rel_path(str(out_f), str(share)), "orig_rel": rel}
+                    elif k == "blur_video":
+                        odir = full_p.parent / "水印原片"
+                        odir.mkdir(exist_ok=True)
+                        orig_f = odir / full_p.name
+                        shutil.copy2(full_p, orig_f)
+                        res = {"ok": True, "out_rel": rel, "orig_rel": WH.to_rel_path(str(orig_f), str(share))}
+                    elif k == "cut_video":
+                        odir = full_p.parent / "广告原片"
+                        odir.mkdir(exist_ok=True)
+                        orig_f = odir / full_p.name
+                        shutil.copy2(full_p, orig_f)
+                        res = {"ok": True, "out_rel": rel, "orig_rel": WH.to_rel_path(str(orig_f), str(share))}
+                    else:
+                        res = {"ok": False, "error": f"unexpected {k}"}
+                    _req.post(base_url + "/worker/complete",
+                              json={"worker_id": "w_2060", "task_id": t["task_id"], "result": res},
+                              headers=hdrs, timeout=5)
+                except Exception:
+                    ev_stop.wait(0.05)
+
+        th = threading.Thread(target=_fake_worker, daemon=True)
+        th.start()
+
+        # a) 自动挑封面走子端抽帧 + 取原图
+        cov_p = autocover.pick(str(v_land), st=st, account="CSGO战神君")
+        check(bool(cov_p) and Path(cov_p).is_file() and "extract_frames" in seen_kinds,
+              f"自动挑封面自动派给子端抽帧 -> {cov_p}")
+
+        # b) 教育号模糊水印走子端
+        b_out, b_orig = blur.blur(str(v_edu), [{"ratio": [0.1, 0.1, 0.2, 0.1], "spans": []}], st=st, account="家长小天地")
+        check("blur_video" in seen_kinds and Path(b_orig).parent.name == "水印原片",
+              f"教育号水印模糊自动派给子端 -> {b_orig}")
+
+        # c) 剪口播广告走子端
+        if ff:
+            c_out, c_orig, c_gone = cut.cut(str(v_edu), [{"start": 0.4, "end": 0.6}], ffmpeg=ff, st=st, account="家长小天地")
+            check("cut_video" in seen_kinds and Path(c_orig).parent.name == "广告原片" and c_gone > 0,
+                  f"剪口播广告自动派给子端 -> gone={c_gone}s")
+
+        # d) 闲时自动预热：主机忙碌时不跑；主机空闲时自动派给子端提前转竖屏到「竖屏」目录且不动原片
+        r_busy = preheat.run_preheat_once(
+            st, rec, srv.workers, md=day_md, is_busy=lambda: True,
+            deps={"scan_fn": lambda _s, _m: [apisrc.ApiVideo(path=str(v_land), title="横屏待预热", account="CSGO战神君", date=day_md, folder=str(acc_day))]},
+        )
+        check(r_busy["vert_done"] == 0 and "正式任务" in r_busy["skipped_reason"],
+              "主机忙碌时闲时预热自动退让不抢资源")
+
+        r_pre = preheat.run_preheat_once(
+            st, rec, srv.workers, md=day_md, is_busy=lambda: False,
+            deps={
+                "scan_fn": lambda _s, _m: [apisrc.ApiVideo(path=str(v_land), title="横屏待预热", account="CSGO战神君", date=day_md, folder=str(acc_day))],
+                "probe_fn": lambda _p: {"w": 1920, "h": 1080, "dur": 10.0, "fps": 30.0, "kbps": 3000},
+            },
+        )
+        check(r_pre["vert_done"] == 1 and (acc_day / V.VERT_DIR / "横屏待预热.mp4").is_file() and v_land.is_file(),
+              f"闲时预热派子端提前把横屏转好放进「竖屏」且保留原片不发稿 -> {r_pre}")
+        # 再跑一次应自动跳过（已有「竖屏」成品）
+        r_pre2 = preheat.run_preheat_once(
+            st, rec, srv.workers, md=day_md, is_busy=lambda: False,
+            deps={"scan_fn": lambda _s, _m: [apisrc.ApiVideo(path=str(v_land), title="横屏待预热", account="CSGO战神君", date=day_md, folder=str(acc_day))]},
+        )
+        check(r_pre2["vert_done"] == 0 and r_pre2["checked"] == 0,
+              "已预热完成的视频二次巡检自动跳过不重复转码")
+    finally:
+        ev_stop.set()
+        srv.stop()
+        WH.reset_hub()
+        rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -12106,6 +12312,7 @@ if __name__ == "__main__":
     test_worker_hub_and_remote_autopilot(tmp)
     test_structured_video_ledger_and_log_dialog(tmp)
     test_remote_manage_and_safe_delete(tmp)
+    test_worker_slim_offload_and_preheat(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

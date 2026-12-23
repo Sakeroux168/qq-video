@@ -527,9 +527,9 @@ class WorkerHub:
         busy: list[dict] = []
         for t in self._tasks.values():
             if t.worker_id == worker_id and not t.done.is_set():
-                if t.kind in ("vertical", "outro_cut"):
+                if t.kind in ("vertical", "slim_vertical", "outro_cut", "blur_video", "cut_video"):
                     vc += 1
-                elif t.kind in ("audio_check", "extract_frames"):
+                elif t.kind in ("audio_check", "extract_frames", "uplink_bench"):
                     cc += 1
                 else:
                     pc += 1
@@ -765,9 +765,9 @@ class WorkerHub:
                     if ok:
                         w["consec_env_fail"] = 0
                         w["last_error"] = ""
-                        if slot.kind in ("vertical", "outro_cut"):
+                        if slot.kind in ("vertical", "slim_vertical", "outro_cut", "blur_video", "cut_video"):
                             w["stats"]["vert_ok"] += 1
-                        elif slot.kind in ("audio_check", "extract_frames"):
+                        elif slot.kind in ("audio_check", "extract_frames", "uplink_bench"):
                             w["stats"]["check_ok"] = int(w["stats"].get("check_ok") or 0) + 1
                         else:
                             w["stats"]["pub_ok"] += 1
@@ -815,7 +815,7 @@ class WorkerHub:
                     if wid != pref and w["name"] != pref and w["hostname"] != pref:
                         continue
                 vc, pc, cc, _ = self._active_counts_locked(wid)
-                if kind in ("vertical", "outro_cut"):
+                if kind in ("vertical", "slim_vertical", "outro_cut", "blur_video", "cut_video"):
                     if vc >= w["max_vert"]:
                         continue
                     load = vc / max(1, w["max_vert"])
@@ -951,6 +951,152 @@ class WorkerHub:
             time.sleep(0.15)
         if not os.path.isfile(out_abs):
             raise WorkerLostError("子端转竖屏后共享盘找不到成品文件")
+        return out_abs, orig_abs
+
+    def run_slim_vertical(
+        self,
+        st: dict,
+        video_path: str,
+        *,
+        account: str,
+        title: str,
+        cq: int = 23,
+        min_save_ratio: float = 0.20,
+        worker_id: str,
+        stopped: Callable[[], bool] | None = None,
+        timeout: float = 600.0,
+    ) -> tuple[str, str, bool]:
+        """派给子端压缩 4K / 高码率竖屏大胖子；返回 (成品路径, 原片路径, 是否采用压缩稿)。"""
+        sr = common_share_root(st)
+        rel = to_rel_path(video_path, sr)
+        if not rel:
+            raise WorkerLostError("文件不在共享盘下，改由本机处理")
+        res = self._submit_and_wait(
+            worker_id, "slim_vertical",
+            {"rel_path": rel, "account": account, "title": title, "cq": int(cq), "min_save_ratio": float(min_save_ratio)},
+            timeout=timeout, stopped=stopped,
+        )
+        if not res.get("ok"):
+            raise WorkerLostError(str(res.get("error") or "子端高码率瘦身失败"))
+        if not res.get("slimmed"):
+            return video_path, video_path, False
+        out_rel = str(res.get("out_rel") or "")
+        orig_rel = str(res.get("orig_rel") or "")
+        out_abs = from_rel_path(out_rel, sr) if out_rel else ""
+        orig_abs = from_rel_path(orig_rel, sr) if orig_rel else video_path
+        if not out_abs:
+            raise WorkerLostError("子端瘦身后共享盘找不到成品文件")
+        for _ in range(5):
+            if os.path.isfile(out_abs):
+                break
+            time.sleep(0.15)
+        if not os.path.isfile(out_abs):
+            raise WorkerLostError("子端瘦身后共享盘找不到成品文件")
+        return out_abs, orig_abs, True
+
+    def run_extract_frames_raw(
+        self,
+        st: dict,
+        video_path: str,
+        *,
+        mode: str = "autocover",
+        dur: float = 0.0,
+        t: float = 0.0,
+        account: str = "",
+        title: str = "",
+        worker_id: str,
+        stopped: Callable[[], bool] | None = None,
+        timeout: float = 60.0,
+    ) -> tuple[float, list[tuple[float, bytes]]]:
+        """让子端抽帧并返回原始 (时间秒, jpeg字节) 列表（供自动挑封面快速打分与取原图）。"""
+        import base64
+        sr = common_share_root(st)
+        rel = to_rel_path(video_path, sr)
+        if not rel:
+            raise WorkerLostError("文件不在共享盘下")
+        res = self._submit_and_wait(
+            worker_id, "extract_frames",
+            {"rel_path": rel, "mode": mode, "dur": float(dur or 0.0), "t": float(t or 0.0),
+             "account": account, "title": title},
+            timeout=timeout, stopped=stopped,
+        )
+        if not res.get("ok") or not res.get("frames"):
+            raise WorkerLostError(str(res.get("error") or "子端抽帧失败"))
+        out: list[tuple[float, bytes]] = []
+        for item in res["frames"]:
+            b64 = item.get("b64") or ""
+            if b64:
+                out.append((float(item.get("t") or 0.0), base64.b64decode(b64)))
+        if not out:
+            raise WorkerLostError("子端抽帧为空")
+        return float(res.get("dur") or dur or 0.0), out
+
+    def run_blur_video(
+        self,
+        st: dict,
+        video_path: str,
+        *,
+        boxes: list[dict],
+        account: str = "",
+        title: str = "",
+        worker_id: str,
+        stopped: Callable[[], bool] | None = None,
+        timeout: float = 600.0,
+    ) -> tuple[str, str]:
+        """派给子端显卡做水印高斯模糊，原片自动挪进「水印原片」。"""
+        sr = common_share_root(st)
+        rel = to_rel_path(video_path, sr)
+        if not rel:
+            raise WorkerLostError("文件不在共享盘下，改由本机模糊")
+        res = self._submit_and_wait(
+            worker_id, "blur_video",
+            {"rel_path": rel, "boxes": boxes, "account": account, "title": title},
+            timeout=timeout, stopped=stopped,
+        )
+        if not res.get("ok"):
+            raise WorkerLostError(str(res.get("error") or "子端模糊水印失败"))
+        out_abs = from_rel_path(str(res.get("out_rel") or rel), sr)
+        orig_abs = from_rel_path(str(res.get("orig_rel") or ""), sr) if res.get("orig_rel") else ""
+        for _ in range(5):
+            if os.path.isfile(out_abs):
+                break
+            time.sleep(0.15)
+        if not os.path.isfile(out_abs):
+            raise WorkerLostError("子端模糊后找不到新视频")
+        return out_abs, orig_abs
+
+    def run_cut_video(
+        self,
+        st: dict,
+        video_path: str,
+        *,
+        spans: list[tuple[float, float]],
+        account: str = "",
+        title: str = "",
+        worker_id: str,
+        stopped: Callable[[], bool] | None = None,
+        timeout: float = 600.0,
+    ) -> tuple[str, str]:
+        """派给子端显卡剪掉口播广告段，原片自动挪进「广告原片」。"""
+        sr = common_share_root(st)
+        rel = to_rel_path(video_path, sr)
+        if not rel:
+            raise WorkerLostError("文件不在共享盘下，改由本机剪广告")
+        res = self._submit_and_wait(
+            worker_id, "cut_video",
+            {"rel_path": rel, "spans": [[float(a), float(b)] for a, b in spans], "account": account, "title": title},
+            timeout=timeout, stopped=stopped,
+        )
+        if not res.get("ok"):
+            raise WorkerLostError(str(res.get("error") or "子端剪广告失败"))
+        out_abs = from_rel_path(str(res.get("out_rel") or rel), sr)
+        orig_abs = from_rel_path(str(res.get("orig_rel") or ""), sr) if res.get("orig_rel") else ""
+        for _ in range(5):
+            if os.path.isfile(out_abs):
+                break
+            time.sleep(0.15)
+        if not os.path.isfile(out_abs):
+            raise WorkerLostError("子端剪广告后找不到新视频")
         return out_abs, orig_abs
 
     def run_audio_check(

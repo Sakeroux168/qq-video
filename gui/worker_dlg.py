@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
@@ -417,6 +417,27 @@ class WorkerDialog(QDialog):
         mrow.addWidget(self.b_refresh)
         root.addLayout(mrow)
 
+        # 智能加速开关条：4K大胖子瘦身 + 闲时自动预热
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(12)
+        self.chk_slim = QCheckBox("4K / 高码率竖屏自动瘦身（省约 40% 上传时间，小视频不动）")
+        self.chk_slim.setChecked(bool(self.st.get("enable_slim_vertical", True)))
+        self.chk_slim.toggled.connect(self._save_accel_opts)
+        opt_row.addWidget(self.chk_slim)
+
+        self.chk_preheat = QCheckBox("闲时自动预热新目录")
+        self.chk_preheat.setToolTip("主机空闲且有子端在线时，每隔 3 分钟悄悄让子端提前转竖屏和瘦身（绝不改标题不发稿）")
+        self.chk_preheat.setChecked(bool(self.st.get("worker_preheat", True)))
+        self.chk_preheat.toggled.connect(self._save_accel_opts)
+        opt_row.addWidget(self.chk_preheat)
+
+        opt_row.addStretch(1)
+        self.b_preheat_now = QPushButton("立刻预热一次")
+        self.b_preheat_now.setToolTip("立即让空闲子端提前预处理今天共享盘里已落稳的新视频（不发稿）")
+        self.b_preheat_now.clicked.connect(self._run_preheat_now)
+        opt_row.addWidget(self.b_preheat_now)
+        root.addLayout(opt_row)
+
         # 在线与已记住子端卡片区
         g_nodes = QGroupBox("已记住的算力子端（双击名字可改名 · 平时停用点「待机」，随时一键「启动」）")
         nl = QVBoxLayout(g_nodes)
@@ -647,6 +668,30 @@ class WorkerDialog(QDialog):
         self.st.save()
         if self.on_saved:
             self.on_saved()
+
+    def _save_accel_opts(self):
+        self.st["enable_slim_vertical"] = self.chk_slim.isChecked()
+        self.st["worker_preheat"] = self.chk_preheat.isChecked()
+        self.st.save()
+
+    def _run_preheat_now(self):
+        hub = worker_hub.active_hub()
+        if not hub or hub.remote_vert_capacity() <= 0:
+            QMessageBox.information(self, "闲时预热", "当前没有在线空闲的算力子端，等子端上线后再试。")
+            return
+        w = self.parent()
+        ctrl = getattr(w, "preheat_ctrl", None)
+        if ctrl is None:
+            from qe import preheat
+            ctrl = preheat.PreheatController(self.st, getattr(w, "rec", None), is_busy=lambda: False)
+        if ctrl.is_running():
+            QMessageBox.information(self, "闲时预热", "子端正在后台预热中，请稍候。")
+            return
+        started = ctrl.trigger_async(force=True)
+        if started:
+            self.lab_hero.setText("已派出子端在后台预热今天的新素材（只转竖屏/瘦身，绝不发稿）")
+        else:
+            QMessageBox.information(self, "闲时预热", "主机当前正在执行正式任务，等空闲后再预热。")
 
     def _save_assign(self, nick: str, val: str):
         m = dict(self.st.get("worker_assign") or {})

@@ -537,3 +537,158 @@ def _replace_orig(src: Path, tmp: Path) -> tuple[str, str]:
     except OSError:
         pass
     return str(out), ""
+
+
+# ---------------- 4K / 超高码率竖屏「大胖子瘦身」（2026-12-23） ----------------
+SLIM_MAX_W = 1080
+SLIM_MAX_H = 1920
+SLIM_MIN_KBPS = 4500
+SLIM_MIN_BYTES = 25 * 1024 * 1024
+SLIM_MIN_SAVE_RATIO = 0.20
+SLIM_FILTER = (
+    "scale='min(1080,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:flags=bicubic,"
+    "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1"
+)
+
+
+def needs_slim(info: dict | None, path: str = "") -> bool:
+    """判断一条本来就是竖屏的视频是否属于「4K / 超高码率大胖子」：
+    - 仅针对标准竖屏（横屏/偏方走转竖屏）且不在「竖屏」子文件夹里（防重复压）；
+    - 满足「分辨率超过 1080×1920（如 2K/4K/8K）」或「码率 ≥ 4500 kbps 且体积 ≥ 25 MB」才触发；
+    - 正常 1080p/720p 低码率竖屏一律返回 False，原片直发绝不压糊。"""
+    d = info or {}
+    w, h = int(d.get("w") or 0), int(d.get("h") or 0)
+    if w <= 0 or h <= 0:
+        return False
+    if is_landscape(d) or is_squarish(d):
+        return False
+    if path:
+        try:
+            if Path(path).parent.name == VERT_DIR:
+                return False
+        except Exception:
+            pass
+    if w > SLIM_MAX_W or h > SLIM_MAX_H:
+        return True
+    kbps = int(d.get("kbps") or 0)
+    fbytes = 0
+    if path:
+        try:
+            fbytes = os.path.getsize(path)
+        except OSError:
+            fbytes = 0
+    if not kbps and fbytes > 0:
+        dur = float(d.get("dur") or 0.0)
+        if dur > 0.5:
+            kbps = int(fbytes * 8 / dur / 1000)
+    return kbps >= SLIM_MIN_KBPS and fbytes >= SLIM_MIN_BYTES
+
+
+def _slim_cmd(ff: str, src: str, dst: str, nvenc: bool | str, *, max_kbps: int = 4500, cq: int = 23) -> list[str]:
+    cap = max(1200, min(6000, int(max_kbps or 4500)))
+    cq_v = clamp_cq(cq)
+    cq_s = str(cq_v)
+    crf_s = str(max(19, cq_v - 1))
+    if nvenc == "nvenc_basic":
+        enc = ["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
+               "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"]
+    elif nvenc:
+        enc = ["-c:v", "h264_nvenc", "-preset", "p4", "-profile:v", "high",
+               "-rc", "vbr", "-cq", cq_s, "-b:v", "0",
+               "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+               "-spatial-aq", "1", "-aq-strength", "8", "-rc-lookahead", "16"]
+    else:
+        enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf_s,
+               "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"]
+    return [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", src,
+            "-vf", SLIM_FILTER, *enc, "-pix_fmt", "yuv420p",
+            "-c:a", "copy", "-movflags", "+faststart", dst]
+
+
+def slim_vertical(
+    path: str,
+    ffmpeg: str = "",
+    stop=None,
+    cq: int | None = None,
+    out_subdir: str = VERT_DIR,
+    min_save_ratio: float = SLIM_MIN_SAVE_RATIO,
+) -> tuple[str, str, bool]:
+    """把 4K / 超高码率竖屏大胖子压成 1080p 高画质 H.264 8-bit。
+    返回 (最终文件路径, 原片路径, 是否采用了压缩稿)：
+    - 若压缩后体积省不到 min_save_ratio（默认 20%），自动放弃压缩稿、保留原片直发（返回 False）；
+    - 采用压缩稿时放进同目录「竖屏」子文件夹，原片保留不动，同名封面一并复制过去。"""
+    ff = ffmpeg or ffmpeg_path()
+    if not ff:
+        raise RuntimeError("找不到 ffmpeg.exe")
+    src = Path(path)
+    orig_bytes = src.stat().st_size if src.is_file() else 0
+    info = probe(str(src), ff)
+    fps_hi = float(info.get("fps") or 0.0) >= 45.0
+    cq_val = configured_cq(cq)
+    cap = 5500 if fps_hi else 4500
+
+    sub = (out_subdir or "").strip()
+    if sub and src.parent.name == sub:
+        sub = ""
+    dst_tmp = src.with_name(f"_瘦身中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")
+    work_tmp = _pick_work_tmp(src, dst_tmp)
+    try:
+        err = ""
+        for nvenc in (True, "nvenc_basic", False):
+            try:
+                p = subprocess.Popen(
+                    _slim_cmd(ff, str(src), str(work_tmp), nvenc, max_kbps=cap, cq=cq_val),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    creationflags=_NOWIN,
+                )
+                while p.poll() is None:
+                    try:
+                        p.wait(0.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if stop and stop():
+                        p.kill()
+                        p.wait()
+                        work_tmp.unlink(missing_ok=True)
+                        raise RuntimeError("停下了")
+                err = (p.stderr.read() or b"").decode("utf-8", "replace").strip()
+                if p.returncode == 0 and work_tmp.is_file() and work_tmp.stat().st_size > 1024:
+                    break
+            except OSError as e:
+                err = str(e)
+            work_tmp.unlink(missing_ok=True)
+        else:
+            raise RuntimeError(f"高码率瘦身失败:{err[-200:] or '未知错误'}")
+
+        new_bytes = work_tmp.stat().st_size
+        if orig_bytes > 0 and min_save_ratio > 0 and new_bytes > orig_bytes * (1.0 - min_save_ratio):
+            work_tmp.unlink(missing_ok=True)
+            return str(src), str(src), False
+
+        if work_tmp != dst_tmp:
+            shutil.copyfile(str(work_tmp), str(dst_tmp))
+            work_tmp.unlink(missing_ok=True)
+        tmp = dst_tmp
+        if sub:
+            vdir = src.parent / sub
+            if vdir.exists() and not vdir.is_dir():
+                raise RuntimeError(f"文件夹里有个叫「{sub}」的文件挡着")
+            vdir.mkdir(exist_ok=True)
+            out = vdir / f"{src.stem}.mp4"
+            _retry_fs(os.replace, tmp, out)
+            try:
+                from .apicover import find_all
+                for cov in find_all(str(src)):
+                    c_dst = vdir / (src.stem + Path(cov).suffix)
+                    if not c_dst.exists():
+                        shutil.copy2(cov, str(c_dst))
+            except Exception:
+                pass
+            return str(out), str(src), True
+        out_p, orig_p = _replace_orig(src, tmp)
+        return out_p, orig_p, True
+    finally:
+        if work_tmp != dst_tmp:
+            work_tmp.unlink(missing_ok=True)
+        dst_tmp.unlink(missing_ok=True)

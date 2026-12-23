@@ -3659,7 +3659,7 @@ class ApiTab(QWidget):
                 return
             emit(v, "剪广告中…")
             try:
-                new, _orig, gone = cut.cut(v.path, hits, ff, stop=stopped)
+                new, _orig, gone = cut.cut(v.path, hits, ff, stop=stopped, st=self.st, account=v.account)
             except Exception as e:
                 if stopped() or str(e) == "停下了":
                     emit(v, "停下了,没剪")
@@ -4555,7 +4555,7 @@ class ApiTab(QWidget):
                 if not src and cmode != "不传":
                     # 员工没放封面:软件自己挑一帧不黑、不糊的(用户 2026-10-26:平台拿第一帧,很多是黑屏;选了全自动)
                     try:
-                        src = autocover.pick(v.path)
+                        src = autocover.pick(v.path, st=self.st, account=v.account)
                         auto_cov = bool(src)
                     except Exception:
                         src = ""

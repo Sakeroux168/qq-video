@@ -167,8 +167,11 @@ class BlurWorker(QThread):
 
     def run(self):
         from concurrent.futures import ThreadPoolExecutor
-        from qe import blur, vertical, wmstore
+        from qe import blur, vertical, wmstore, worker_hub
         ff = vertical.ffmpeg_path()
+        p_st = getattr(self.parent(), "st", None)
+        hub = worker_hub.active_hub()
+        rem_cap = hub.remote_vert_capacity() if hub is not None else 0
 
         def one(i):
             if self.stop:
@@ -176,14 +179,17 @@ class BlurWorker(QThread):
             v = self.videos[i]
             wm = dict(v.wm or {})
             try:
-                new, _orig = blur.blur(v.path, blur.boxes_of(wm), ff, stop=lambda: self.stop)
+                new, _orig = blur.blur(
+                    v.path, blur.boxes_of(wm), ff, stop=lambda: self.stop,
+                    st=p_st, account=getattr(v, "account", ""),
+                )
             except Exception as e:
                 self.one.emit(i, str(e))
                 return
             v.path = new
             v.wm = wmstore.put(new, wm, ok=True, blurred=True)
             self.one.emit(i, "")
-        with ThreadPoolExecutor(2) as ex:
+        with ThreadPoolExecutor(max(2, 2 + rem_cap)) as ex:
             list(ex.map(one, self.rows))
 
 
@@ -1005,6 +1011,24 @@ class MainWindow(QMainWindow):
         self.api_tab.on_badge = lambda n: set_badge(self.nav, 2, str(n) if n else "")
         self.api_tab._update_sum()
         self._black_cards(blackcover.load(self._black_day()))
+        # 算力子端闲时自动预热（每 3 分钟巡检一次，仅在主机空闲且有子端在线时触发，绝不发稿）
+        from qe import preheat
+        def _host_busy() -> bool:
+            try:
+                if hasattr(self, "api_tab") and self.api_tab.busy():
+                    return True
+                if hasattr(self, "ai_hub") and self.ai_hub.is_busy():
+                    return True
+                if self.worker is not None and self.worker.isRunning():
+                    return True
+            except Exception:
+                return True
+            return False
+        self.preheat_ctrl = preheat.PreheatController(self.st, self.rec, is_busy=_host_busy)
+        self._preheat_timer = QTimer(self)
+        self._preheat_timer.setInterval(180_000)
+        self._preheat_timer.timeout.connect(lambda: self.preheat_ctrl.trigger_async(force=False))
+        self._preheat_timer.start()
 
     def _on_ai_key_alert(self, _msg: str):
         """只有「账号密钥失效」这种硬故障才亮左侧「AI 助手」导航红点提醒用户。"""
@@ -4790,6 +4814,10 @@ class MainWindow(QMainWindow):
                 "\n\n关了软件就不会自己发了。真要关吗?", "关掉", "不关", default_no=True):
             e.ignore()
             return
+        if hasattr(self, "_preheat_timer"):
+            self._preheat_timer.stop()
+        if hasattr(self, "preheat_ctrl"):
+            self.preheat_ctrl.stop()
         for wk in (self.wm_worker, self.blur_worker, getattr(self, "dim_worker", None), self.vert_worker, self.sharp_worker,
                    getattr(self, "outro_worker", None), getattr(self.api_tab, "sharp_worker", None), self.black_worker):
             if wk and wk.isRunning():

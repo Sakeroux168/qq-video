@@ -830,6 +830,19 @@ class WorkerNode:
         if mode == "crop":
             pts = [round(max(0.05, dur * f), 2) for f in (0.03, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9)]
             vf = "scale='if(gte(iw,ih),min(960,iw),-2)':'if(gte(iw,ih),-2,min(960,ih))'"
+        elif mode == "autocover":
+            pts = []
+            for x in (1.0, 2.0, 3.0, 0.1, 0.2, 0.3, 0.4, 0.5):
+                t = x if x >= 1.0 else x * dur
+                if dur and t > dur - 0.2:
+                    continue
+                if all(abs(t - y) > 0.5 for y in pts):
+                    pts.append(round(t, 2))
+            vf = "scale=360:-2"
+        elif mode == "single":
+            t0 = max(0.0, float(task.get("t") or 0.0))
+            pts = [round(t0, 2)]
+            vf = ""
         else:
             if dur <= 6.0:
                 pts = [round(max(0.05, dur * f), 2) for f in (0.25, 0.55, 0.78, 0.94)]
@@ -839,20 +852,21 @@ class WorkerNode:
             vf = f"scale={tw}:-2"
 
         frames = []
+        qv = "2" if mode == "single" else "4"
         for t in pts:
-            cmd = [
-                self.ff, "-v", "error", "-ss", f"{max(0.0, t):.2f}", "-i", src,
-                "-frames:v", "1", "-vf", vf, "-q:v", "4", "-f", "image2pipe", "-vcodec", "mjpeg", "-",
-            ]
+            cmd = [self.ff, "-v", "error", "-ss", f"{max(0.0, t):.2f}", "-i", src, "-frames:v", "1"]
+            if vf:
+                cmd.extend(["-vf", vf])
+            cmd.extend(["-q:v", qv, "-f", "image2pipe", "-vcodec", "mjpeg", "-"])
             try:
                 r = subprocess.run(cmd, capture_output=True, timeout=30, creationflags=_NOWIN)
                 data = r.stdout or b""
-                if not data and t >= dur - 0.6:
-                    r2 = subprocess.run(
-                        [self.ff, "-v", "error", "-sseof", "-0.15", "-i", src,
-                         "-frames:v", "1", "-vf", vf, "-q:v", "4", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-                        capture_output=True, timeout=30, creationflags=_NOWIN,
-                    )
+                if not data and t >= dur - 0.6 and mode != "single":
+                    cmd2 = [self.ff, "-v", "error", "-sseof", "-0.15", "-i", src, "-frames:v", "1"]
+                    if vf:
+                        cmd2.extend(["-vf", vf])
+                    cmd2.extend(["-q:v", qv, "-f", "image2pipe", "-vcodec", "mjpeg", "-"])
+                    r2 = subprocess.run(cmd2, capture_output=True, timeout=30, creationflags=_NOWIN)
                     data = r2.stdout or b""
                 if data:
                     frames.append({"t": t, "b64": base64.b64encode(data).decode("ascii")})
@@ -861,6 +875,279 @@ class WorkerNode:
         if not frames:
             return {"ok": False, "error": "frame extraction failed"}
         return {"ok": True, "dur": dur, "w": w, "h": h, "frames": frames}
+
+    # ---------------- Task 6: High-bitrate / 4K vertical slimming ----------------
+    def _do_slim_vertical(self, task: dict) -> dict:
+        src = safe_join(self.share_root, task.get("rel_path", ""))
+        if not src or not os.path.isfile(src):
+            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+        if not self.ff:
+            return {"ok": False, "error": "missing ffmpeg.exe"}
+        cq = max(21, min(24, int(task.get("cq") or 23)))
+        min_save = float(task.get("min_save_ratio", 0.20))
+        sp = Path(src)
+        orig_bytes = sp.stat().st_size if sp.is_file() else 0
+        info = self._probe_media(src)
+        fps_hi = float(info.get("fps") or 0.0) >= 45.0
+        cap = 5500 if fps_hi else 4500
+        slim_vf = (
+            "scale='min(1080,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:flags=bicubic,"
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1"
+        )
+        local_tmp = Path(tempfile.gettempdir()) / f"pp_slim_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4"
+        dst_tmp = sp.with_name(f"_瘦身中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")
+        try:
+            err = ""
+            attempts = []
+            if self.has_nvenc:
+                attempts.append([
+                    "-c:v", "h264_nvenc", "-preset", "p4", "-profile:v", "high",
+                    "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
+                    "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+                    "-spatial-aq", "1", "-aq-strength", "8", "-rc-lookahead", "16",
+                ])
+                attempts.append([
+                    "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
+                    "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+                ])
+            attempts.append([
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(max(19, cq - 1)),
+                "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k",
+            ])
+            for enc in attempts:
+                cmd = [
+                    self.ff, "-hide_banner", "-loglevel", "error", "-y", "-i", str(sp),
+                    "-vf", slim_vf, *enc, "-pix_fmt", "yuv420p",
+                    "-c:a", "copy", "-movflags", "+faststart", str(local_tmp),
+                ]
+                try:
+                    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=_NOWIN)
+                    while p.poll() is None:
+                        try:
+                            p.wait(0.5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        if self.stop_ev.is_set():
+                            p.kill()
+                            p.wait()
+                            return {"ok": False, "error": "worker stopped"}
+                    err = (p.stderr.read() or b"").decode("utf-8", "replace").strip()
+                    if p.returncode == 0 and local_tmp.is_file() and local_tmp.stat().st_size > 1024:
+                        break
+                except OSError as e:
+                    err = str(e)
+                local_tmp.unlink(missing_ok=True)
+            else:
+                return {"ok": False, "error": f"slim failed: {err[-180:]}"}
+
+            new_bytes = local_tmp.stat().st_size
+            if orig_bytes > 0 and min_save > 0 and new_bytes > orig_bytes * (1.0 - min_save):
+                local_tmp.unlink(missing_ok=True)
+                return {
+                    "ok": True, "slimmed": False,
+                    "out_rel": to_rel(str(sp), self.share_root),
+                    "orig_bytes": orig_bytes, "new_bytes": new_bytes,
+                }
+
+            shutil.copyfile(str(local_tmp), str(dst_tmp))
+            local_tmp.unlink(missing_ok=True)
+            if sp.parent.name != VERT_DIR:
+                vdir = sp.parent / VERT_DIR
+                vdir.mkdir(exist_ok=True)
+                out = vdir / f"{sp.stem}.mp4"
+                retry_fs(os.replace, dst_tmp, out)
+                for ext in (".jpg", ".jpeg", ".png", ".webp"):
+                    cov = sp.with_suffix(ext)
+                    if cov.is_file():
+                        c_dst = vdir / cov.name
+                        if not c_dst.exists():
+                            try:
+                                shutil.copy2(str(cov), str(c_dst))
+                            except Exception:
+                                pass
+                return {
+                    "ok": True, "slimmed": True,
+                    "out_rel": to_rel(str(out), self.share_root),
+                    "orig_rel": to_rel(str(sp), self.share_root),
+                    "orig_bytes": orig_bytes, "new_bytes": new_bytes,
+                }
+            out = sp.with_suffix(".mp4")
+            retry_fs(os.replace, dst_tmp, out)
+            return {
+                "ok": True, "slimmed": True,
+                "out_rel": to_rel(str(out), self.share_root),
+                "orig_rel": to_rel(str(sp), self.share_root),
+                "orig_bytes": orig_bytes, "new_bytes": new_bytes,
+            }
+        finally:
+            local_tmp.unlink(missing_ok=True)
+            dst_tmp.unlink(missing_ok=True)
+
+    # ---------------- Task 7: Region blur (watermark masking) ----------------
+    def _do_blur_video(self, task: dict) -> dict:
+        src = safe_join(self.share_root, task.get("rel_path", ""))
+        if not src or not os.path.isfile(src):
+            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+        if not self.ff:
+            return {"ok": False, "error": "missing ffmpeg.exe"}
+        boxes = [b for b in (task.get("boxes") or []) if isinstance(b, dict) and b.get("ratio")]
+        if not boxes:
+            return {"ok": False, "error": "empty blur boxes"}
+        info = self._probe_media(src)
+        w, h = int(info.get("w") or 0), int(info.get("h") or 0)
+        if w <= 0 or h <= 0:
+            return {"ok": False, "error": "media probe failed"}
+
+        margin = 0.25
+        n = len(boxes)
+        parts = [f"[0:v]split={n + 1}[base]" + "".join(f"[c{i}]" for i in range(n))]
+        last = "base"
+        for i, b in enumerate(boxes):
+            x, y, bw, bh = b["ratio"]
+            mx, my = bw * margin + 6.0 / max(w, 1), bh * margin + 6.0 / max(h, 1)
+            x0, y0 = max(0.0, x - mx), max(0.0, y - my)
+            x1, y1 = min(1.0, x + bw + mx), min(1.0, y + bh + my)
+            px, py = int(x0 * w) // 2 * 2, int(y0 * h) // 2 * 2
+            pw = min(max(8, int((x1 - x0) * w) // 2 * 2), w - px)
+            ph = min(max(8, int((y1 - y0) * h) // 2 * 2), h - py)
+            sigma = max(6, min(pw, ph) // 3)
+            sp_list = [s for s in (b.get("spans") or []) if len(s) == 2 and s[1] > s[0]]
+            en = (":enable='" + "+".join(f"between(t,{a:.2f},{e:.2f})" for a, e in sp_list) + "'") if sp_list else ""
+            parts.append(f"[c{i}]crop={pw}:{ph}:{px}:{py},gblur=sigma={sigma}:steps=2[b{i}]")
+            parts.append(f"[{last}][b{i}]overlay={px}:{py}{en}[v{i}]")
+            last = f"v{i}"
+        parts.append(f"[{last}]format=yuv420p[out]")
+        graph = ";".join(parts)
+
+        sp = Path(src)
+        local_tmp = Path(tempfile.gettempdir()) / f"pp_blur_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4"
+        dst_tmp = sp.with_name(f"_处理中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")
+        try:
+            err = ""
+            attempts = []
+            if self.has_nvenc:
+                attempts.append(["-c:v", "h264_nvenc", "-preset", "fast", "-b:v", "6M"])
+            attempts.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
+            for enc in attempts:
+                cmd = [
+                    self.ff, "-hide_banner", "-loglevel", "error", "-y", "-i", str(sp),
+                    "-filter_complex", graph, "-map", "[out]", "-map", "0:a?",
+                    *enc, "-c:a", "copy", "-movflags", "+faststart", str(local_tmp),
+                ]
+                try:
+                    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=_NOWIN)
+                    while p.poll() is None:
+                        try:
+                            p.wait(0.5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        if self.stop_ev.is_set():
+                            p.kill()
+                            p.wait()
+                            return {"ok": False, "error": "worker stopped"}
+                    err = (p.stderr.read() or b"").decode("utf-8", "replace").strip()
+                    if p.returncode == 0 and local_tmp.is_file() and local_tmp.stat().st_size > 1024:
+                        break
+                except OSError as e:
+                    err = str(e)
+                local_tmp.unlink(missing_ok=True)
+            else:
+                return {"ok": False, "error": f"blur failed: {err[-180:]}"}
+
+            shutil.copyfile(str(local_tmp), str(dst_tmp))
+            local_tmp.unlink(missing_ok=True)
+            odir = sp.parent / "水印原片"
+            odir.mkdir(exist_ok=True)
+            orig = odir / sp.name
+            k = 2
+            while orig.exists():
+                orig = odir / f"{sp.stem} ({k}){sp.suffix}"
+                k += 1
+            out = sp.with_suffix(".mp4")
+            retry_fs(os.replace, sp, orig)
+            try:
+                retry_fs(os.replace, dst_tmp, out)
+            except OSError:
+                try:
+                    retry_fs(os.replace, orig, sp)
+                except OSError:
+                    pass
+                raise
+            return {"ok": True, "out_rel": to_rel(str(out), self.share_root), "orig_rel": to_rel(str(orig), self.share_root)}
+        finally:
+            local_tmp.unlink(missing_ok=True)
+            dst_tmp.unlink(missing_ok=True)
+
+    # ---------------- Task 8: Segment cut (spoken ad removal) ----------------
+    def _do_cut_video(self, task: dict) -> dict:
+        src = safe_join(self.share_root, task.get("rel_path", ""))
+        if not src or not os.path.isfile(src):
+            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+        if not self.ff:
+            return {"ok": False, "error": "missing ffmpeg.exe"}
+        spans = [(float(s[0]), float(s[1])) for s in (task.get("spans") or []) if len(s) == 2 and float(s[1]) > float(s[0])]
+        if not spans:
+            return {"ok": False, "error": "empty cut spans"}
+        expr = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in spans)
+        sp = Path(src)
+        local_tmp = Path(tempfile.gettempdir()) / f"pp_cut_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4"
+        dst_tmp = sp.with_name(f"_处理中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")
+        try:
+            err = ""
+            attempts = []
+            if self.has_nvenc:
+                attempts.append(["-c:v", "h264_nvenc", "-preset", "fast", "-b:v", "6M"])
+            attempts.append(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
+            for enc in attempts:
+                cmd = [
+                    self.ff, "-hide_banner", "-loglevel", "error", "-y", "-i", str(sp),
+                    "-vf", f"select='not({expr})',setpts=N/FRAME_RATE/TB",
+                    "-af", f"aselect='not({expr})',asetpts=N/SR/TB",
+                    *enc, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(local_tmp),
+                ]
+                try:
+                    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=_NOWIN)
+                    while p.poll() is None:
+                        try:
+                            p.wait(0.5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        if self.stop_ev.is_set():
+                            p.kill()
+                            p.wait()
+                            return {"ok": False, "error": "worker stopped"}
+                    err = (p.stderr.read() or b"").decode("utf-8", "replace").strip()
+                    if p.returncode == 0 and local_tmp.is_file() and local_tmp.stat().st_size > 1024:
+                        break
+                except OSError as e:
+                    err = str(e)
+                local_tmp.unlink(missing_ok=True)
+            else:
+                return {"ok": False, "error": f"cut failed: {err[-180:]}"}
+
+            shutil.copyfile(str(local_tmp), str(dst_tmp))
+            local_tmp.unlink(missing_ok=True)
+            odir = sp.parent / "广告原片"
+            odir.mkdir(exist_ok=True)
+            orig = odir / sp.name
+            k = 2
+            while orig.exists():
+                orig = odir / f"{sp.stem} ({k}){sp.suffix}"
+                k += 1
+            out = sp.with_suffix(".mp4")
+            retry_fs(os.replace, sp, orig)
+            try:
+                retry_fs(os.replace, dst_tmp, out)
+            except OSError:
+                try:
+                    retry_fs(os.replace, orig, sp)
+                except OSError:
+                    pass
+                raise
+            return {"ok": True, "out_rel": to_rel(str(out), self.share_root), "orig_rel": to_rel(str(orig), self.share_root)}
+        finally:
+            local_tmp.unlink(missing_ok=True)
+            dst_tmp.unlink(missing_ok=True)
 
     # ---------------- Task 5: Uplink bandwidth diagnostic ----------------
     def _do_uplink_bench(self, task: dict) -> dict:
@@ -934,7 +1221,7 @@ class WorkerNode:
     def _run_task(self, task: dict):
         tid = task.get("task_id") or ""
         kind = task.get("kind") or ""
-        sem = self._vert_sem if kind in ("vertical", "outro_cut") else self._check_sem
+        sem = self._vert_sem if kind in ("vertical", "slim_vertical", "outro_cut", "blur_video", "cut_video") else self._check_sem
         with self._active_lock:
             self._active_tasks += 1
         try:
@@ -944,8 +1231,14 @@ class WorkerNode:
                 try:
                     if kind == "vertical":
                         res = self._do_vertical(task)
+                    elif kind == "slim_vertical":
+                        res = self._do_slim_vertical(task)
                     elif kind == "outro_cut":
                         res = self._do_outro_cut(task)
+                    elif kind == "blur_video":
+                        res = self._do_blur_video(task)
+                    elif kind == "cut_video":
+                        res = self._do_cut_video(task)
                     elif kind == "audio_check":
                         res = self._do_audio_check(task)
                     elif kind == "extract_frames":
@@ -992,7 +1285,7 @@ class WorkerNode:
                         "max_check": self.max_check,
                         "exe_sha256": self.exe_sha256,
                         "can_update": bool(self._self_exe),
-                        "version": "7",
+                        "version": "8",
                     },
                     timeout=8,
                 )

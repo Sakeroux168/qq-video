@@ -95,8 +95,32 @@ def score(png: bytes) -> float:
     return s * (sharp ** 0.5)
 
 
-def candidates(path: str, ffmpeg: str = "", dur: float | None = None) -> list[tuple[float, float]]:
-    """能当封面的时间点,好的在前:[(分数, 秒)]。"""
+def _try_remote_frames(path: str, *, mode: str, dur: float = 0.0, t: float = 0.0, st=None, account: str = "") -> list[tuple[float, bytes]] | None:
+    """若局域网算力子端在线且文件在共享盘，把抽帧任务派给空闲子端（失败静默返回 None 回退本机）。"""
+    try:
+        from . import config, worker_hub
+        hub = worker_hub.active_hub()
+        if hub is None:
+            return None
+        s = st if st is not None else config.Settings()
+        wid = hub.pick_worker(account, "extract_frames", s)
+        if not wid:
+            return None
+        _d, frames = hub.run_extract_frames_raw(
+            s, path, mode=mode, dur=dur, t=t, account=account,
+            title=os.path.basename(path), worker_id=wid, timeout=45.0,
+        )
+        return frames
+    except Exception:
+        return None
+
+
+def candidates(path: str, ffmpeg: str = "", dur: float | None = None, *, st=None, account: str = "") -> list[tuple[float, float]]:
+    """能当封面的时间点,好的在前:[(分数, 秒)]。优先派给局域网空闲子端抽帧。"""
+    rem = _try_remote_frames(path, mode="autocover", dur=float(dur or 0.0), st=st, account=account)
+    if rem:
+        got = [(score(buf), t) for t, buf in rem]
+        return sorted([g for g in got if g[0] > 0], reverse=True)
     from .vertical import ffmpeg_path, probe
     ff = ffmpeg or ffmpeg_path()
     if not ff:
@@ -125,12 +149,12 @@ def _prune() -> None:
         pass
 
 
-def pick(path: str, ffmpeg: str = "", nth: int | None = None) -> str:
+def pick(path: str, ffmpeg: str = "", nth: int | None = None, *, st=None, account: str = "") -> str:
     """给这条视频挑一张封面(jpg,在 自动封面\\ 里);nth = 用排第几的(0 = 最好的;不给就用上次「换一帧」选的)。
     挑不出来(全是黑屏 / 截不到)给 ""。同一条视频挑过就直接用(视频改过会重挑)。"""
     from .vertical import ffmpeg_path
     ff = ffmpeg or ffmpeg_path()
-    if not ff or not os.path.isfile(path):
+    if not os.path.isfile(path):
         return ""
     k = _key(path)
     chosen = _load_chosen()
@@ -140,12 +164,23 @@ def pick(path: str, ffmpeg: str = "", nth: int | None = None) -> str:
     if os.path.isfile(out) and os.path.getsize(out) > 0:
         return out
     _prune()
-    cands = candidates(path, ff)
+    cands = candidates(path, ff, st=st, account=account)
     if not cands:
         return ""
     nth = nth % len(cands)
     out = os.path.join(cache_dir(), f"{k}_{nth}.jpg")
     t = cands[nth][1]
+    rem_one = _try_remote_frames(path, mode="single", t=t, st=st, account=account)
+    if rem_one and rem_one[0][1]:
+        try:
+            with open(out, "wb") as f:
+                f.write(rem_one[0][1])
+            if os.path.isfile(out) and os.path.getsize(out) > 0:
+                return out
+        except OSError:
+            pass
+    if not ff:
+        return ""
     cmd = [ff, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "1", "-q:v", "2", out]
     try:
         subprocess.run(cmd, capture_output=True, timeout=60, creationflags=_NOWIN)

@@ -34,8 +34,9 @@ def _expr(spans) -> str:
     return "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in spans)
 
 
-def cut(path: str, hits: list[dict], ffmpeg: str = "", stop=None) -> tuple[str, str, float]:
-    """剪掉。返回 (新文件位置, 原片新位置, 剪掉了几秒)。出错抛 RuntimeError(原片还在原处)。"""
+def cut(path: str, hits: list[dict], ffmpeg: str = "", stop=None, *, st=None, account: str = "") -> tuple[str, str, float]:
+    """剪掉。返回 (新文件位置, 原片新位置, 剪掉了几秒)。出错抛 RuntimeError(原片还在原处)。
+    文件在共享盘且局域网子端在线时优先派给空闲子端显卡处理，失败无缝回退本机。"""
     ff = ffmpeg or vertical.ffmpeg_path()
     if not ff:
         raise RuntimeError("找不到 ffmpeg.exe")
@@ -48,6 +49,21 @@ def cut(path: str, hits: list[dict], ffmpeg: str = "", stop=None) -> tuple[str, 
     gone = sum(b - a for a, b in spans)
     if info["dur"] and gone > info["dur"] * 0.5:
         raise RuntimeError(f"要剪掉 {gone:.0f} 秒,超过一半了,不敢自动剪,你自己看一下")
+    try:
+        from . import config, worker_hub
+        hub = worker_hub.active_hub()
+        if hub is not None:
+            s = st if st is not None else config.Settings()
+            wid = hub.pick_worker(account, "cut_video", s)
+            if wid:
+                new, orig = hub.run_cut_video(
+                    s, path, spans=spans, account=account,
+                    title=os.path.basename(path), worker_id=wid, stopped=stop,
+                )
+                return new, orig, round(gone, 1)
+    except Exception as _re:
+        if type(_re).__name__ == "Stopped":
+            raise RuntimeError("停下了")
     e = _expr(spans)
     src = Path(path)
     tmp = src.with_name(f"_处理中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")

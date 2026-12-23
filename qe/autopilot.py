@@ -2087,6 +2087,7 @@ def _run_impl(
 
     if trimmed_vs and not (stopped and stopped()):
         to_vert_fn = deps.get("to_vertical_fn", vertical.to_vertical)
+        slim_vert_fn = deps.get("slim_vertical_fn", vertical.slim_vertical)
         outro_cut_fn = deps.get("outro_cut_fn", outrocheck.cut)
         vw = _adaptive_vert_workers(deps)
         vert_sem = threading.Semaphore(vw)
@@ -2094,7 +2095,15 @@ def _run_impl(
         p_lock = threading.Lock()
         rename_lock = threading.Lock()
 
-        vert_total = sum(1 for v in trimmed_vs if id(v) in needs_vert_ids)
+        # 4K / 高码率竖屏大胖子瘦身（仅压超 1080p 或 >=4500kbps & >=25MB，低码率竖屏原片直发不动）
+        enable_slim = bool(deps.get("enable_slim", st.get("enable_slim_vertical", True)))
+        needs_slim_ids: set[int] = set()
+        if enable_slim:
+            for v in trimmed_vs:
+                if id(v) not in needs_vert_ids and vertical.needs_slim(v.checks, v.path):
+                    needs_slim_ids.add(id(v))
+
+        vert_total = sum(1 for v in trimmed_vs if id(v) in needs_vert_ids or id(v) in needs_slim_ids)
         outro_total = sum(1 for v in trimmed_vs if id(v) in outro_plans)
         v_done = [0]
         o_done = [0]
@@ -2179,11 +2188,11 @@ def _run_impl(
             return (1, sz) if sz >= 5 * 1024 * 1024 else (0, 0)
 
         fast_vs = sorted(
-            [v for v in trimmed_vs if id(v) not in needs_vert_ids and id(v) not in outro_plans],
+            [v for v in trimmed_vs if id(v) not in needs_vert_ids and id(v) not in needs_slim_ids and id(v) not in outro_plans],
             key=_big_first_key, reverse=True,
         )
         heavy_vs = sorted(
-            [v for v in trimmed_vs if id(v) in needs_vert_ids or id(v) in outro_plans],
+            [v for v in trimmed_vs if id(v) in needs_vert_ids or id(v) in needs_slim_ids or id(v) in outro_plans],
             key=_big_first_key, reverse=True,
         )
 
@@ -2313,60 +2322,164 @@ def _run_impl(
                             pub.drop_one()
                             return
 
-            # 2) 自动剪掉头像片尾卡片
-            if id(v) in outro_plans:
-                with outro_sem:
-                    if (stopped and stopped()) or pub.is_account_halted(v.account):
+            # 1b) 4K / 高码率竖屏「大胖子瘦身」（优先派给 5 台 2060 子端；省不到 20% 自动留原片）
+            if id(v) in needs_slim_ids:
+                tid_s = f"slim:{id(v)}"
+                _orig_b, _orig_res, _orig_k, v_dur = _video_meta(v.path, v.checks)
+                _cq_used = vertical.clamp_cq(st.get("vertical_cq", vertical.DEFAULT_CQ))
+                _s_ok = False
+                _slimmed = False
+                _used_wk = "本机"
+                _new_p = v.path
+                _t_s0 = time.monotonic()
+                _swid = _whub.pick_worker(v.account, "slim_vertical", st) if _whub is not None else None
+                if _swid and _whub is not None:
+                    _swname = _whub.worker_name(_swid)
+                    _emit_task({
+                        "op": "start", "id": tid_s, "stage": f"{_swname}高码率瘦身", "tone": "acc",
+                        "account": v.account, "title": v.title, "metric": f"派给[{_swname}]", "pct": None,
+                    }, deps)
+                    _set_acc(v.account, status="running", stage=f"{_swname}瘦身", detail=f"已派给[{_swname}]压大体积竖屏：《{v.title[:16]}》")
+                    try:
+                        _new_p, _orig, _slimmed = _whub.run_slim_vertical(
+                            st, v.path, account=v.account, title=v.title,
+                            cq=_cq_used, worker_id=_swid, stopped=stopped,
+                        )
+                        _used_wk = _swname
+                        _s_ok = True
+                    except worker_hub.WorkerLostError as we:
+                        aplog.write("③瘦身", f"子端「{_swname}」瘦身中断({we})，回退本机：《{v.title}》", level="WARN", account=v.account, day_iso=day_iso)
+                    except omapi.Stopped:
                         pub.drop_one()
                         return
-                    pl = outro_plans[id(v)]
-                    tid_o = f"outro:{id(v)}"
+                if not _s_ok:
+                    with vert_sem:
+                        if (stopped and stopped()) or pub.is_account_halted(v.account):
+                            pub.drop_one()
+                            return
+                        _emit_task({
+                            "op": "start", "id": tid_s, "stage": "高码率瘦身", "tone": "acc",
+                            "account": v.account, "title": v.title, "metric": f"{_orig_b / 1048576:.0f}MB", "pct": None,
+                        }, deps)
+                        try:
+                            _new_p, _orig, _slimmed = slim_vert_fn(
+                                v.path, ff, stop=stopped, cq=_cq_used, out_subdir=vertical.VERT_DIR,
+                            )
+                            _used_wk = "本机"
+                            _s_ok = True
+                        except Exception as e:
+                            # 瘦身失败绝不阻断原片直发，记一条 WARN 直接放行原片
+                            aplog.write("③瘦身", f"高码率瘦身失败（改原片直发）：《{v.title}》—— {str(e)[:60]}", level="WARN", account=v.account, day_iso=day_iso)
+                            _slimmed = False
+                            _s_ok = True
+                _s_el = max(0.1, time.monotonic() - _t_s0)
+                if _slimmed and _new_p:
+                    v.path = _new_p
+                    _new_b = _safe_size(_new_p)
+                    _new_k = int(_new_b * 8 / v_dur / 1000) if (_new_b > 0 and v_dur > 0.5) else 0
+                    aplog.write("③瘦身", f"[{_used_wk}] 高码率竖屏瘦身成功：《{v.title}》{_fmt_vert_delta(_orig_b, _new_b, _s_el)}", level="OK", account=v.account, day_iso=day_iso)
+                    aplog.record_event(
+                        v.account, v.title, "vertical", source="全自动", ok=True, path=_new_p,
+                        orig_bytes=_orig_b, new_bytes=_new_b, orig_res=_orig_res, new_res="1080×1920",
+                        orig_kbps=_orig_k, new_kbps=_new_k, cq=_cq_used, worker=_used_wk,
+                        elapsed_sec=_s_el, day_iso=day_iso,
+                    )
+                else:
+                    aplog.write("③瘦身", f"[{_used_wk}] 压后省不到 20%，保留原片直发：《{v.title}》", level="INFO", account=v.account, day_iso=day_iso)
+                with p_lock:
+                    v_done[0] += 1
+                    vd_n = v_done[0]
+                    if on_progress:
+                        on_progress(f"③/⑥ 预处理（{vd_n}/{vert_total}）：{v.title[:20]}…")
+                _emit_task({"op": "done", "id": tid_s, "account": v.account, "title": v.title, "summary": f"[{_used_wk}]瘦身完成" if _slimmed else "保留原片"}, deps)
+                _emit_task({"op": "phase", "stage_idx": 3, "label": "自动转竖屏", "done": vd_n, "total": vert_total, "unit": "条"}, deps)
+
+            # 2) 自动剪掉头像片尾卡片（优先派给空闲子端显卡，掉线自动回退本机）
+            if id(v) in outro_plans:
+                if (stopped and stopped()) or pub.is_account_halted(v.account):
+                    pub.drop_one()
+                    return
+                pl = outro_plans[id(v)]
+                tid_o = f"outro:{id(v)}"
+                _o_wk = "本机"
+                _o_done_ok = False
+                new_p = v.path
+                gone = 0.0
+                _owid = _whub.pick_worker(v.account, "outro_cut", st) if _whub is not None else None
+                if _owid and _whub is not None:
+                    _owname = _whub.worker_name(_owid)
                     _emit_task({
-                        "op": "start", "id": tid_o, "stage": "剪片尾", "tone": "acc",
+                        "op": "start", "id": tid_o, "stage": f"{_owname}剪片尾", "tone": "acc",
                         "account": v.account, "title": v.title, "metric": f"从 {outrocheck.fmt_time(pl['start'])} 剪", "pct": None,
                     }, deps)
-                    _set_acc(v.account, status="running", stage="剪片尾", detail=f"正在剪片尾：《{v.title[:20]}》")
-                    aplog.write("③剪结尾", f"开始剪片尾（从 {outrocheck.fmt_time(pl['start'])} 剪）：《{v.title}》", level="INFO", account=v.account, day_iso=day_iso)
+                    _set_acc(v.account, status="running", stage=f"{_owname}剪片尾", detail=f"已派给[{_owname}]剪片尾：《{v.title[:18]}》")
+                    aplog.write("③剪结尾", f"派给子端「{_owname}」剪片尾（从 {outrocheck.fmt_time(pl['start'])} 剪）：《{v.title}》", level="INFO", account=v.account, day_iso=day_iso)
                     try:
-                        new_p, _orig, gone = outro_cut_fn(v.path, pl["start"], ff, stop=stopped)
-                        v.path = new_p
-                        wmstore.OUTRO.put(new_p, {"hits": pl.get("hits") or [{"start": pl["start"], "cut": gone}], "shot": pl.get("shot") or ""}, ok=True, blurred=True)
-                        rec_item = {
-                            "account": v.account,
-                            "title": v.title,
-                            "start_sec": round(float(pl["start"]), 2),
-                            "cut_sec": round(float(gone or 0), 2),
-                            "reason": pl.get("reason") or "头像片尾卡片",
-                            "shot": pl.get("shot") or "",
-                            "day_iso": day_iso,
-                        }
-                        aplog.write("③剪结尾", f"剪片尾成功（剪掉末尾 {gone:.1f} 秒）：《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
-                        aplog.record_event(
-                            v.account, v.title, "outro", source="全自动", ok=True, path=new_p,
-                            cut_sec=float(gone or 0), worker="本机", day_iso=day_iso,
+                        new_p, _orig = _whub.run_outro_cut(
+                            st, v.path, account=v.account, title=v.title,
+                            start_sec=float(pl["start"]), worker_id=_owid, stopped=stopped,
                         )
-                        _set_acc(v.account, status="running", stage="剪片尾", detail=f"已剪片尾 {gone:.1f}s：《{v.title[:18]}》", outro_delta=1)
-                        with p_lock:
-                            o_done[0] += 1
-                            od_n = o_done[0]
-                            outro_cut_items.append(rec_item)
-                            outro_cut_by_vid[id(v)] = rec_item
-                            if on_progress:
-                                on_progress(f"③/⑥ 自动剪片尾（{od_n}/{outro_total}）：{v.title[:20]}…")
-                        _emit_task({"op": "done", "id": tid_o, "account": v.account, "title": v.title, "summary": f"已剪末尾 {gone:.1f}s"}, deps)
-                        _emit_task({"op": "phase", "stage_idx": 3, "label": "自动剪片尾", "done": od_n, "total": outro_total, "unit": "条"}, deps)
-                    except Exception as e:
-                        _emit_task({"op": "done", "id": tid_o, "account": v.account, "title": v.title, "summary": "剪片尾失败"}, deps)
-                        aplog.write("③剪结尾", f"剪片尾失败：《{v.title}》—— {str(e)[:80]}", level="ERROR", account=v.account, day_iso=day_iso)
-                        aplog.record_event(
-                            v.account, v.title, "outro", source="全自动", ok=False, path=v.path,
-                            reason=str(e)[:120], day_iso=day_iso,
-                        )
-                        _set_acc(v.account, detail=f"剪片尾失败：《{v.title[:16]}》", skip_delta=1)
-                        with p_lock:
-                            skipped_items.append({"account": v.account, "title": v.title, "reasons": [f"自动剪片尾失败:{str(e)[:40]}"], "path": v.path})
+                        dur_o = float((v.checks or {}).get("dur") or 0.0)
+                        gone = max(0.0, round(dur_o - float(pl["start"]), 1)) if dur_o > float(pl["start"]) else 0.0
+                        _o_wk = _owname
+                        _o_done_ok = True
+                    except worker_hub.WorkerLostError as we:
+                        aplog.write("③剪结尾", f"子端「{_owname}」剪片尾中断({we})，自动回退本机：《{v.title}》", level="WARN", account=v.account, day_iso=day_iso)
+                    except omapi.Stopped:
                         pub.drop_one()
                         return
+                try:
+                    if not _o_done_ok:
+                        with outro_sem:
+                            if (stopped and stopped()) or pub.is_account_halted(v.account):
+                                pub.drop_one()
+                                return
+                            _emit_task({
+                                "op": "start", "id": tid_o, "stage": "剪片尾", "tone": "acc",
+                                "account": v.account, "title": v.title, "metric": f"从 {outrocheck.fmt_time(pl['start'])} 剪", "pct": None,
+                            }, deps)
+                            _set_acc(v.account, status="running", stage="剪片尾", detail=f"正在剪片尾：《{v.title[:20]}》")
+                            aplog.write("③剪结尾", f"开始剪片尾（从 {outrocheck.fmt_time(pl['start'])} 剪）：《{v.title}》", level="INFO", account=v.account, day_iso=day_iso)
+                            new_p, _orig, gone = outro_cut_fn(v.path, pl["start"], ff, stop=stopped)
+                            _o_wk = "本机"
+                    v.path = new_p
+                    wmstore.OUTRO.put(new_p, {"hits": pl.get("hits") or [{"start": pl["start"], "cut": gone}], "shot": pl.get("shot") or ""}, ok=True, blurred=True)
+                    rec_item = {
+                        "account": v.account,
+                        "title": v.title,
+                        "start_sec": round(float(pl["start"]), 2),
+                        "cut_sec": round(float(gone or 0), 2),
+                        "reason": pl.get("reason") or "头像片尾卡片",
+                        "shot": pl.get("shot") or "",
+                        "day_iso": day_iso,
+                    }
+                    aplog.write("③剪结尾", f"[{_o_wk}] 剪片尾成功（剪掉末尾 {gone:.1f} 秒）：《{v.title}》", level="OK", account=v.account, day_iso=day_iso)
+                    aplog.record_event(
+                        v.account, v.title, "outro", source="全自动", ok=True, path=new_p,
+                        cut_sec=float(gone or 0), worker=_o_wk, day_iso=day_iso,
+                    )
+                    _set_acc(v.account, status="running", stage="剪片尾", detail=f"[{_o_wk}]已剪片尾 {gone:.1f}s：《{v.title[:18]}》", outro_delta=1)
+                    with p_lock:
+                        o_done[0] += 1
+                        od_n = o_done[0]
+                        outro_cut_items.append(rec_item)
+                        outro_cut_by_vid[id(v)] = rec_item
+                        if on_progress:
+                            on_progress(f"③/⑥ 自动剪片尾（{od_n}/{outro_total}）：{v.title[:20]}…")
+                    _emit_task({"op": "done", "id": tid_o, "account": v.account, "title": v.title, "summary": f"[{_o_wk}]已剪末尾 {gone:.1f}s"}, deps)
+                    _emit_task({"op": "phase", "stage_idx": 3, "label": "自动剪片尾", "done": od_n, "total": outro_total, "unit": "条"}, deps)
+                except Exception as e:
+                    _emit_task({"op": "done", "id": tid_o, "account": v.account, "title": v.title, "summary": "剪片尾失败"}, deps)
+                    aplog.write("③剪结尾", f"剪片尾失败：《{v.title}》—— {str(e)[:80]}", level="ERROR", account=v.account, day_iso=day_iso)
+                    aplog.record_event(
+                        v.account, v.title, "outro", source="全自动", ok=False, path=v.path,
+                        reason=str(e)[:120], day_iso=day_iso,
+                    )
+                    _set_acc(v.account, detail=f"剪片尾失败：《{v.title[:16]}》", skip_delta=1)
+                    with p_lock:
+                        skipped_items.append({"account": v.account, "title": v.title, "reasons": [f"自动剪片尾失败:{str(e)[:40]}"], "path": v.path})
+                    pub.drop_one()
+                    return
 
             if (stopped and stopped()) or pub.is_account_halted(v.account):
                 pub.drop_one()

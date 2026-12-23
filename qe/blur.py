@@ -60,14 +60,29 @@ def _cmd(ff: str, src: str, dst: str, graph: str, nvenc: bool) -> list[str]:
             "-map", "0:a?", *enc, "-c:a", "copy", "-movflags", "+faststart", dst]
 
 
-def blur(path: str, boxes: list[dict], ffmpeg: str = "", stop=None) -> tuple[str, str]:
-    """糊掉。返回 (新文件位置, 原片新位置)。出错抛 RuntimeError(原片还在原处)。"""
-    ff = ffmpeg or vertical.ffmpeg_path()
-    if not ff:
-        raise RuntimeError("找不到 ffmpeg.exe")
+def blur(path: str, boxes: list[dict], ffmpeg: str = "", stop=None, *, st=None, account: str = "") -> tuple[str, str]:
+    """糊掉。返回 (新文件位置, 原片新位置)。出错抛 RuntimeError(原片还在原处)。
+    文件在共享盘且局域网子端在线时优先派给空闲子端显卡处理，失败无缝回退本机。"""
     boxes = [b for b in boxes or [] if b.get("ratio")]
     if not boxes:
         raise RuntimeError("没有要糊的地方")
+    try:
+        from . import config, omapi, worker_hub
+        hub = worker_hub.active_hub()
+        if hub is not None:
+            s = st if st is not None else config.Settings()
+            wid = hub.pick_worker(account, "blur_video", s)
+            if wid:
+                return hub.run_blur_video(
+                    s, path, boxes=boxes, account=account,
+                    title=os.path.basename(path), worker_id=wid, stopped=stop,
+                )
+    except Exception as _re:
+        if type(_re).__name__ == "Stopped":
+            raise RuntimeError("停下了")
+    ff = ffmpeg or vertical.ffmpeg_path()
+    if not ff:
+        raise RuntimeError("找不到 ffmpeg.exe")
     info = vertical.probe(path, ff)
     if not info["w"]:
         raise RuntimeError("视频读不出来")
