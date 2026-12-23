@@ -15,7 +15,7 @@ GLYPH = {"today": "", "school": "", "game": "", "chart": "", "table"
          "send": "", "settings": "", "refresh": "", "search": "", "down": "", "up": "",
          "right": "", "more": "", "folder": "", "video": "", "rotate": "", "tag": "",
          "scan": "", "stop": "", "error": "", "help": "", "movie": "", "eye": "",
-         "chat": "\ue8bd", "drawer": "\ue700"}
+         "chat": "\ue8bd", "drawer": "\ue700", "remote": "\ue753"}
 ICON_FONT = "Segoe MDL2 Assets"
 
 

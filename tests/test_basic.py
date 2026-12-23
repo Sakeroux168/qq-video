@@ -11718,6 +11718,207 @@ def test_structured_video_ledger_and_log_dialog(tmp: Path):
         _cfg._LOCAL_CTX.data_dir = old_ctx
 
 
+def test_remote_manage_and_safe_delete(tmp: Path):
+    """后台管理 / 安全删稿（16+ 接口号 + 教育号 + 三层防误删 + 删后同步）完整测试（纯 Mock，绝不触碰真实企鹅号）。"""
+    print("\n[后台管理 + 安全删稿]")
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from qe import apiacc, apisrc, config as C, records as R, remote_manage as RM
+    from gui.remote_tab import DeleteConfirmDialog, RemoteManageTab
+
+    # 1) 状态归类
+    check(RM.normalize_status("加工中") == ("processing", "加工中"), "状态归类:加工中")
+    check(RM.normalize_status("10") == ("processing", "加工中"), "状态归类:代号10->加工中")
+    check(RM.normalize_status("审核中") == ("auditing", "审核中"), "状态归类:审核中")
+    check(RM.normalize_status("定时发布") == ("schedule", "定时发布"), "状态归类:定时发布")
+    check(RM.normalize_status("发布成功") == ("published", "已发布"), "状态归类:已发布")
+    check(RM.normalize_status("审核不通过") == ("other", "审核未通过"), "状态归类:审核未通过")
+
+    # 2) 准备临时设置、接口账号、本地归档视频和 SQLite 记录
+    work = tmp / "remote_mgr"
+    acc_dir = work / "CSGO战神君"
+    day_md = f"{C.bj_now().month}.{C.bj_now().day}"
+    day_iso = C.bj_now().strftime("%Y-%m-%d")
+    src_day = acc_dir / day_md
+    arc_dir = work / "archive_api" / "CSGO战神君"
+    src_day.mkdir(parents=True)
+    arc_dir.mkdir(parents=True)
+
+    st = C.Settings(work / "settings.json")
+    st["api_roots"] = [str(work)]
+    st["material_root"] = str(work / "edu_mat")
+    st.save()
+
+    orig_api_load = apiacc.load
+    fake_accs = [{"nick": "CSGO战神君", "client_id": "cid_demo", "secret": apiacc.seal("sec_demo")}]
+    apiacc.load = lambda: list(fake_accs)
+    try:
+        rec = R.Records(work / "rec.sqlite")
+
+        # 已归档的视频 A（刚发 10 秒，接口 list 还没刷出来，但单篇 infoclient 返回 加工中）
+        orig_a = src_day / "CSGO残局一穿五.mp4"
+        arc_a = arc_dir / "CSGO残局一穿五.mp4"
+        arc_a.write_bytes(b"fake-mp4-a")
+        av_a = apisrc.ApiVideo(path=str(orig_a), title="CSGO残局一穿五", account="CSGO战神君", date=day_md, folder=str(src_day))
+        rec.api_result(av_a, "已发", "article_id=AID_RECENT_1")
+        row_a = rec.rows(account="CSGO战神君")[0]
+        rec.mark_moved(row_a["id"], str(arc_a))
+
+        # 已归档的视频 B（接口 list 里已有，状态已发布，用来测 pull_back 挪回今日文件夹）
+        orig_b = src_day / "CSGO误发重拍.mp4"
+        arc_b = arc_dir / "CSGO误发重拍.mp4"
+        arc_b.write_bytes(b"fake-mp4-b")
+        av_b = apisrc.ApiVideo(path=str(orig_b), title="CSGO误发重拍", account="CSGO战神君", date=day_md, folder=str(src_day))
+        rec.api_result(av_b, "已发", "article_id=AID_PUB_2")
+        row_b = [r for r in rec.rows(account="CSGO战神君") if "AID_PUB_2" in (r.get("note") or "")][0]
+        rec.mark_moved(row_b["id"], str(arc_b))
+
+        # 视频 C（测平台删稿失败时不改动本地记录）
+        orig_c = src_day / "CSGO删除失败保护.mp4"
+        arc_c = arc_dir / "CSGO删除失败保护.mp4"
+        arc_c.write_bytes(b"fake-mp4-c")
+        av_c = apisrc.ApiVideo(path=str(orig_c), title="CSGO删除失败保护", account="CSGO战神君", date=day_md, folder=str(src_day))
+        rec.api_result(av_c, "已发", "article_id=AID_FAIL_3")
+        row_c = [r for r in rec.rows(account="CSGO战神君") if "AID_FAIL_3" in (r.get("note") or "")][0]
+        rec.mark_moved(row_c["id"], str(arc_c))
+
+        deleted_api_ids = []
+
+        class _FakeClient:
+            def article_info(self, aid):
+                if aid == "AID_RECENT_1":
+                    return {"article_info": {
+                        "article_id": aid, "article_title": "CSGO残局一穿五",
+                        "article_pub_flag": "加工中", "article_del_flag": "未删除",
+                        "article_pub_time": f"{day_iso} 10:15:00",
+                        "article_imgurl": "", "article_video_info": {"vid": "v1"},
+                    }}
+                return {}
+
+            def delete_article(self, aid):
+                if aid == "AID_FAIL_3":
+                    raise RuntimeError("模拟企鹅号接口报错")
+                deleted_api_ids.append(aid)
+                return {"code": 0}
+
+        def _fake_plat(_cl, s, e, max_pages=120, stopped=None):
+            return [
+                {"aid": "AID_PUB_2", "vid": "v2", "title": "CSGO误发重拍", "flag": "发布成功",
+                 "deleted": False, "time": f"{day_iso} 09:30:00", "img": "", "url": ""},
+                {"aid": "AID_FAIL_3", "vid": "v3", "title": "CSGO删除失败保护", "flag": "审核中",
+                 "deleted": False, "time": f"{day_iso} 09:40:00", "img": "", "url": ""},
+            ]
+
+        def _fake_web(nick, s, e, cl=None, stopped=None, max_pages=60, include_pending=True,
+                      open_if_needed=False, include_extra=True):
+            if nick == "家长小天地":
+                return [
+                    {"aid": "EDU_PROC_1", "vid": "ev1", "title": "一年级数学习惯培养", "flag": "加工中",
+                     "deleted": False, "time": f"{day_iso} 10:20:00", "img": "", "url": "", "source": 0, "sub_source": 0},
+                    {"aid": "EDU_PUB_2", "vid": "ev2", "title": "小学语文阅读方法", "flag": "发布成功",
+                     "deleted": False, "time": f"{day_iso} 08:50:00", "img": "", "url": "", "source": 0, "sub_source": 0},
+                ]
+            return None
+
+        web_eval_calls = []
+
+        def _fake_web_eval(nick, js, item):
+            web_eval_calls.append((nick, js, item["aid"]))
+            if item["aid"] == "EDU_PROC_1":
+                return {"videoRes": {"response": {"code": 0}}, "delRes": {"response": {"code": 0}}}
+            return {"videoRes": {"response": {"code": 0}}, "delRes": {"response": {"code": -501236}}}
+
+        deps = {
+            "api_client": lambda _a: _FakeClient(),
+            "platform_between": _fake_plat,
+            "web_between": _fake_web,
+            "web_eval": _fake_web_eval,
+        }
+
+        # 3) 混合拉取全量 & 仅查卡加工/审核中
+        all_res = RM.fetch_batch(st, rec, ["CSGO战神君", "家长小天地"], day_iso, day_iso, pending_only=False, deps=deps)
+        aids_all = {x["aid"] for x in all_res["items"]}
+        check(aids_all == {"AID_RECENT_1", "AID_PUB_2", "AID_FAIL_3", "EDU_PROC_1", "EDU_PUB_2"},
+              f"混合拉取合并接口+本地刚发补查+教育号网页 -> {aids_all}")
+        item_a = next(x for x in all_res["items"] if x["aid"] == "AID_RECENT_1")
+        item_b = next(x for x in all_res["items"] if x["aid"] == "AID_PUB_2")
+        item_c = next(x for x in all_res["items"] if x["aid"] == "AID_FAIL_3")
+        item_edu1 = next(x for x in all_res["items"] if x["aid"] == "EDU_PROC_1")
+        item_edu2 = next(x for x in all_res["items"] if x["aid"] == "EDU_PUB_2")
+        check(item_a["status_group"] == "processing" and item_a["can_pull_back"] and item_a["delete_via"] == "api",
+              f"接口号刚发10秒记录能即时识别加工中并关联本地归档 -> {item_a['status_label']}")
+        check(item_edu1["delete_via"] == "web" and item_edu1["status_group"] == "processing",
+              "教育号识别为罐头网页删除通道")
+
+        pend_res = RM.fetch_batch(st, rec, ["CSGO战神君", "家长小天地"], day_iso, day_iso, pending_only=True, deps=deps)
+        pend_aids = {x["aid"] for x in pend_res["items"]}
+        check(pend_aids == {"AID_RECENT_1", "AID_FAIL_3", "EDU_PROC_1"},
+              f"一键查卡加工/审核中精准筛出待处理条目 -> {pend_aids}")
+
+        # 4) 安全删稿：a) 仅释放本地记录/额度（不动归档文件）
+        r1 = RM.delete_remote_items(st, rec, [item_a], void_local=True, pull_back=False, md=day_md, deps=deps)
+        check(r1["ok"] == 1 and "AID_RECENT_1" in deleted_api_ids
+              and rec.status_by_id(row_a["id"]) == "作废" and arc_a.is_file() and not orig_a.exists(),
+              "删稿并勾选释放额度：平台已删、本地已作废释放额度、归档文件原封不动")
+
+        # b) 删稿并挪回今日文件夹重发
+        r2 = RM.delete_remote_items(st, rec, [item_b], void_local=True, pull_back=True, md=day_md, deps=deps)
+        check(r2["ok"] == 1 and "AID_PUB_2" in deleted_api_ids
+              and orig_b.is_file() and not arc_b.exists() and rec.status_by_id(row_b["id"]) == "没发成",
+              "删稿并勾选挪回重发：平台已删、归档视频已挪回今日文件夹、记录改没发成")
+
+        # c) 平台删稿失败时绝不改动本地记录和归档文件
+        r3 = RM.delete_remote_items(st, rec, [item_c], void_local=True, pull_back=True, md=day_md, deps=deps)
+        check(r3["ok"] == 0 and r3["fail"] == 1
+              and rec.status_by_id(row_c["id"]) == "已发" and arc_c.is_file() and not orig_c.exists(),
+              "平台删稿失败时本地记录和归档文件绝对不改动")
+
+        # d) 教育号网页删稿（覆盖 code=0 与 code=-501236 两种官方返回）
+        r4 = RM.delete_remote_items(st, rec, [item_edu1, item_edu2], void_local=False, pull_back=False, md=day_md, deps=deps)
+        check(r4["ok"] == 2 and len(web_eval_calls) == 2
+              and "/marticlepublish/deleteV2" in web_eval_calls[0][1]
+              and "x-csrf-token" in web_eval_calls[0][1]
+              and "/VideoManager/DeleteVideo" in web_eval_calls[0][1],
+              "教育号网页删稿严格走官方两步协议+CSRF，兼容 0 与 -501236(24h延迟删)")
+
+        # 5) 三层防误删确认弹窗 UI 测试
+        d_small = DeleteConfirmDialog([item_a, item_edu1])
+        check(d_small.btn_cancel.isDefault() and not d_small.btn_ok.isDefault(),
+              "确认弹窗默认按钮始终是「先不删」")
+        check(d_small.chk_void.isChecked() and not d_small.chk_pull.isChecked(),
+              "删后同步默认勾选释放额度、默认不勾挪回重发")
+        check(d_small.btn_ok.isEnabled() and d_small.edit_guard is None,
+              "<=5 条无需手敲确认数")
+        d_small.close()
+
+        many_items = [dict(item_a, aid=f"BULK_{k}", title=f"批量视频 {k}") for k in range(7)]
+        d_big = DeleteConfirmDialog(many_items)
+        check(d_big.edit_guard is not None and not d_big.btn_ok.isEnabled(),
+              ">5 条默认锁定红色删除按钮")
+        d_big.edit_guard.setText("6")
+        check(not d_big.btn_ok.isEnabled(), "输错条数仍保持锁定")
+        d_big.edit_guard.setText("7")
+        check(d_big.btn_ok.isEnabled(), "输对条数 7 后解锁红色删除按钮")
+        d_big.close()
+
+        # 6) 后台管理页筛选与勾选计数测试
+        tab = RemoteManageTab(st, rec)
+        tab.load_items(all_res["items"])
+        check(tab.table.rowCount() == 5 and "选中的 0 条" in tab.btn_delete.text() and not tab.btn_delete.isEnabled(),
+              "后台管理页载入 5 条且未选时禁用删除按钮")
+        tab._set_status_filter("processing")
+        check(tab.table.rowCount() == 2, f"点击「加工中」胶囊精准筛出 2 条 -> {tab.table.rowCount()}")
+        tab._select_all_visible()
+        check(tab.btn_delete.isEnabled() and "选中的 2 条" in tab.btn_delete.text(),
+              f"全选当前列表后危险按钮显示准确条数 -> {tab.btn_delete.text()}")
+        tab.edit_kw.setText("一年级")
+        check(tab.table.rowCount() == 1 and "选中的 1 条" in tab.btn_delete.text(),
+              "按标题关键字实时过滤联动更新选中条数")
+        tab.close()
+    finally:
+        apiacc.load = orig_api_load
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -11850,6 +12051,7 @@ if __name__ == "__main__":
     test_title_promo_clean_and_ai(tmp)
     test_worker_hub_and_remote_autopilot(tmp)
     test_structured_video_ledger_and_log_dialog(tmp)
+    test_remote_manage_and_safe_delete(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

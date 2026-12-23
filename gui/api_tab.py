@@ -832,6 +832,23 @@ class ApiTab(QWidget):
             QMessageBox.information(self, "改回没发", "\n".join(notes))
         self._refresh_accounts(nicks)
 
+    def delete_remote_row(self, i: int):
+        """已发的视频：直接弹出三层防误删确认框，在企鹅号删掉并按勾选同步本地记录/挪回重发。"""
+        if not (0 <= i < len(self.videos)):
+            return
+        v = self.videos[i]
+        if self.busy(v.account):
+            QMessageBox.information(self, "删稿", f"「{v.account}」正在干活，等它停下来再删。")
+            return
+        row = self.rec.sent_row(v.path)
+        if not row:
+            QMessageBox.information(self, "删稿", "软件里没有查到这条的已发记录，请到左侧「后台管理」页查出来删。")
+            return
+        from gui.remote_tab import confirm_and_delete_single
+        def _done(_res):
+            self._refresh_accounts({v.account})
+        confirm_and_delete_single(self, self.st, self.rec, row, nick_fallback=v.account, on_done=_done)
+
     def _today_sent_ids(self, nick: str) -> list[dict]:
         """这个号今天(北京时间)记着的「已发」(接口发的),给「清除今天的已发记录」用。"""
         day = bj_now().strftime("%Y-%m-%d")
@@ -2352,6 +2369,8 @@ class ApiTab(QWidget):
             n_s = len(sel)
             if i != -1 and self.state.get(i, "").startswith("已发") or (i != -1 and self.rec.sent_row(self.videos[i].path)):
                 m.addAction("改回没发(拎回来重发)…", lambda: self.unsend_rows(sel or [i])).setEnabled(sel_ok)
+                if len(sel) <= 1:
+                    m.addAction("在企鹅号删掉这条…", lambda: self.delete_remote_row(i)).setEnabled(not acc_busy)
                 m.addSeparator()
             dup_rows = [r for r in (sel or ([i] if i != -1 else [])) if self._dups.get(r) in ("发过相同视频", "同批重复视频")]
             has_any_dup = (i != -1 and bool(self._dups.get(i)))

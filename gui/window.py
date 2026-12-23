@@ -989,10 +989,13 @@ class MainWindow(QMainWindow):
         self.ai_hub.key_alert.connect(self._on_ai_key_alert)
         self.ai_page = AssistantView(self.ai_hub, compact=False, parent=self)
         self.ai_drawer = AssistantView(self.ai_hub, compact=True, on_close=lambda: self.toggle_ai_drawer(False), parent=self)
-        self.pages = {"today": self.today, "edu": w, "api": self.api_tab, "daily": self.daily, "records": r, "ai": self.ai_page}
+        from gui.remote_tab import RemoteManageTab
+        self.remote_tab = RemoteManageTab(self.st, self.rec, self, on_mutated=self._on_ai_data_changed)
+        self.pages = {"today": self.today, "edu": w, "api": self.api_tab, "daily": self.daily, "records": r, "ai": self.ai_page, "remote": self.remote_tab}
         root, self.nav, self.stack = shell(
             [("today", "今天", self.today), ("school", "教育", w), ("game", "游戏 / 动漫 / 娱乐", self.api_tab),
-             ("chart", "每日汇总", self.daily), ("table", "数据记录", r), ("chat", "AI 助手", self.ai_page)],
+             ("chart", "每日汇总", self.daily), ("table", "数据记录", r), ("chat", "AI 助手", self.ai_page),
+             ("remote", "后台管理", self.remote_tab)],
             self.edit_settings, f"第 {APP_VERSION} 版",
             drawer=self.ai_drawer, on_toggle_drawer=self.toggle_ai_drawer,
         )
@@ -1052,6 +1055,8 @@ class MainWindow(QMainWindow):
                 self.ai_hub.refresh_board()
         if p is self.daily:
             self.daily.refresh()
+        elif p is self.remote_tab:
+            self.remote_tab.reload_accounts()
         elif p is self.pages.get("records"):
             self.refresh_records()
         if p is not self.today:

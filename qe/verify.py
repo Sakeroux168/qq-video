@@ -398,6 +398,8 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
                         "aid": aid, "vid": vid, "title": str(a.get("title") or ""),
                         "flag": flag, "deleted": deleted,
                         "time": pub_t, "img": str(a.get("imgurl") or ""), "url": str(a.get("url") or ""),
+                        "source": int(a.get("source") or 0) if str(a.get("source") or "").lstrip("-").isdigit() else 0,
+                        "sub_source": int(a.get("sub_source") or 0) if str(a.get("sub_source") or "").lstrip("-").isdigit() else 0,
                     })
                 if len(items) < 10:
                     break

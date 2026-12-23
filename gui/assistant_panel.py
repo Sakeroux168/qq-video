@@ -53,11 +53,12 @@ class _TaskWorker(QThread):
 class _VideoLedgerRow(QFrame):
     """单条视频完整留痕行：支持双击打开所在文件夹、右键打开文件夹/复制标题/复制参数。"""
 
-    def __init__(self, v: dict, t: dict, on_open_dir, on_copy_title, parent=None):
+    def __init__(self, v: dict, t: dict, on_open_dir, on_copy_title, on_delete_remote=None, parent=None):
         super().__init__(parent)
         self._v = v
         self._on_open_dir = on_open_dir
         self._on_copy_title = on_copy_title
+        self._on_delete_remote = on_delete_remote
         self.setObjectName("logVidRow")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -211,13 +212,17 @@ class _VideoLedgerRow(QFrame):
         if self._v.get("orig_title"):
             a_cpo = m.addAction("复制原标题")
             a_cpo.triggered.connect(lambda: self._on_copy_title(self._v.get("orig_title") or ""))
+        if self._v.get("status") == "已发" and self._on_delete_remote is not None:
+            m.addSeparator()
+            a_del = m.addAction("在企鹅号删掉这条…")
+            a_del.triggered.connect(lambda: self._on_delete_remote(self._v))
         m.exec(e.globalPos())
 
 
 class _AccountLedgerCard(QFrame):
     """按账号折叠的汇总卡片：默认收起显示一行总览，点击展开按需渲染该号每条视频明细。"""
 
-    def __init__(self, group: dict, expanded: bool, t: dict, on_toggle, on_open_dir, on_copy_title, parent=None):
+    def __init__(self, group: dict, expanded: bool, t: dict, on_toggle, on_open_dir, on_copy_title, on_delete_remote=None, parent=None):
         super().__init__(parent)
         self._group = group
         self._expanded = expanded
@@ -225,6 +230,7 @@ class _AccountLedgerCard(QFrame):
         self._on_toggle = on_toggle
         self._on_open_dir = on_open_dir
         self._on_copy_title = on_copy_title
+        self._on_delete_remote = on_delete_remote
         self._built_body = False
         self.setObjectName("logAccCard")
         self.setStyleSheet(
@@ -294,7 +300,7 @@ class _AccountLedgerCard(QFrame):
             return
         self._built_body = True
         for v in self._group["videos"]:
-            self.body_lay.addWidget(_VideoLedgerRow(v, self._t, self._on_open_dir, self._on_copy_title))
+            self.body_lay.addWidget(_VideoLedgerRow(v, self._t, self._on_open_dir, self._on_copy_title, self._on_delete_remote))
 
     def _clicked_header(self, _e):
         self._expanded = not self._expanded
@@ -324,10 +330,13 @@ class AutopilotLogDialog(QDialog):
         ("problem", "仅看异常/跳过"),
     )
 
-    def __init__(self, day_iso: str = "", parent=None):
+    def __init__(self, day_iso: str = "", parent=None, *, st=None, rec=None, on_mutated=None):
         super().__init__(parent)
         self.setWindowTitle("运行留痕账本")
         self.resize(1060, 690)
+        self._st = st
+        self._rec = rec
+        self._on_mutated = on_mutated
         self._view_mode = "accounts"   # accounts | timeline
         self._comp_filter = "all"
         self._lvl_filter = "all"
@@ -627,6 +636,26 @@ class AutopilotLogDialog(QDialog):
             QApplication.clipboard().setText(text)
             self.lab_info.setText(f"已复制标题：{text[:40]}")
 
+    def _delete_remote_video(self, v: dict):
+        if self._st is None or self._rec is None:
+            return
+        from gui.remote_tab import confirm_and_delete_single
+        def _done(_res):
+            if self._on_mutated:
+                try:
+                    self._on_mutated()
+                except Exception:
+                    pass
+            self.reload(force=True)
+        confirm_and_delete_single(
+            self,
+            self._st,
+            self._rec,
+            {"account": v.get("account") or "", "title": v.get("title") or "", "time": v.get("last_ts") or "", "path": v.get("path") or ""},
+            nick_fallback=v.get("account") or "",
+            on_done=_done,
+        )
+
     def _set_level_filter(self, lk: str):
         self._lvl_filter = lk
         for k, b in self._lvl_btns.items():
@@ -715,8 +744,9 @@ class AutopilotLogDialog(QDialog):
         else:
             for g in shown_groups:
                 is_open = g["account"] in self._expanded_accounts
+                del_cb = self._delete_remote_video if (self._st is not None and self._rec is not None) else None
                 card = _AccountLedgerCard(
-                    g, is_open, t, self._on_acc_toggled, self._open_video_dir, self._copy_title
+                    g, is_open, t, self._on_acc_toggled, self._open_video_dir, self._copy_title, del_cb
                 )
                 self.acc_lay.addWidget(card)
         self.acc_lay.addStretch(1)
@@ -1206,7 +1236,13 @@ class AssistantHub(QObject):
         self._start("action", {"kind": "watch_tick", "label": "全天值守巡检"}, "值守巡检中…")
 
     def open_log_dialog(self, day_iso: str = "", parent: QWidget | None = None):
-        d = AutopilotLogDialog(day_iso=day_iso, parent=parent or self.owner)
+        d = AutopilotLogDialog(
+            day_iso=day_iso,
+            parent=parent or self.owner,
+            st=self.st,
+            rec=self.rec,
+            on_mutated=self.data_changed.emit,
+        )
         d.exec()
 
     def stop_watch(self):
