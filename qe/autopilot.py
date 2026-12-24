@@ -616,6 +616,51 @@ def _scan_smart_folders(
                         "account": nick, "folder_name": sub, "path": sp, "video_count": unsent_cnt,
                     })
 
+            # 账号根目录直接散放的新视频（同事懒得建文件夹，直接把视频丢在账号根目录下，如 国漫趣谈\*.mp4）
+            ak_root = os.path.normcase(os.path.abspath(acc_dir))
+            if ak_root not in seen_dir_keys:
+                stab_r = FI.check_folder_stability(acc_dir, min_age_sec=0.0, now=now_ts)
+                if stab_r["video_paths"]:
+                    today_iso_real = bj_now().strftime("%Y-%m-%d")
+                    if now_ts is not None:
+                        ref_end_r = float(now_ts)
+                    elif day_iso == today_iso_real:
+                        ref_end_r = time.time()
+                    else:
+                        try:
+                            ref_end_r = datetime.strptime(day_iso + " 23:59:59", "%Y-%m-%d %H:%M:%S").replace(tzinfo=BJ).timestamp()
+                        except ValueError:
+                            ref_end_r = time.time()
+                    fresh_unsent = 0
+                    for vp in stab_r["video_paths"]:
+                        try:
+                            st_v = os.stat(vp)
+                            vt = max(float(st_v.st_mtime or 0.0), float(st_v.st_ctime or 0.0))
+                            age_v = ref_end_r - vt
+                            if age_v < -6 * 3600 or age_v > 48 * 3600:
+                                continue
+                        except OSError:
+                            continue
+                        try:
+                            if not rec.blocked(vp):
+                                fresh_unsent += 1
+                        except Exception:
+                            fresh_unsent += 1
+                    if fresh_unsent > 0:
+                        _add_dir(acc_dir, False, {
+                            "action": "ready",
+                            "expected_count": None,
+                            "needs_vertical_hint": False,
+                            "priority": False,
+                            "reason": "账号根目录散放新视频",
+                            "source": "root_loose",
+                            "_ref_end": ref_end_r,
+                        })
+                        casual_adopted.append({
+                            "account": nick, "folder_name": "(账号根目录散放)", "path": acc_dir,
+                            "video_count": fresh_unsent, "reason": "账号根目录直接散放的新视频",
+                        })
+
         # 时效性文件夹（如 11.28时效性）排最前优先发，防止超时过期
         cand_dirs.sort(key=lambda x: (0 if x[2].get("priority") else 1))
 
@@ -635,7 +680,18 @@ def _scan_smart_folders(
             # 过滤已发/阻塞的，以及值守期间已经拦过且文件没变化的异常片
             raw_vids = apisrc._videos_in(d_path, nick, md)
             pending_vids = []
+            is_root_loose = (intent.get("source") == "root_loose")
+            ref_end_loose = float(intent.get("_ref_end") or 0.0)
             for v in raw_vids:
+                if is_root_loose and ref_end_loose > 0:
+                    try:
+                        st_v = os.stat(v.path)
+                        vt = max(float(st_v.st_mtime or 0.0), float(st_v.st_ctime or 0.0))
+                        age_v = ref_end_loose - vt
+                        if age_v < -6 * 3600 or age_v > 48 * 3600:
+                            continue
+                    except OSError:
+                        continue
                 try:
                     if rec.blocked(v.path):
                         continue

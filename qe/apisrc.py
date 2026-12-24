@@ -147,8 +147,14 @@ def dates(roots, known=None) -> list[str]:
 
 def videos(roots, date: str, known=None, picked=None) -> list[ApiVideo]:
     """这一天每个号要发的视频(号的文件夹下,日期开头是这一天的那些文件夹里的视频;不往更深里找)。
-    picked = {号: 文件夹}:手动给号选了文件夹的(像旧软件的「选择」),这个号就只发那个文件夹里的,不自动找。"""
+    picked = {号: 文件夹}:手动给号选了文件夹的(像旧软件的「选择」),这个号就只发那个文件夹里的,不自动找。
+    2026-12-24:查「今天」时，若同事懒得建日期夹直接把新视频散放在账号根目录（近 48 小时内入盘），一并自动认出来。"""
+    import time
+    from .config import bj_now
     picked = {k: v for k, v in (picked or {}).items() if v}
+    now_bj = bj_now()
+    today_md = f"{now_bj.month}.{now_bj.day}"
+    now_ts = time.time()
     out = []
     for nick, folders in account_folder_list(roots, known).items():
         if nick in picked:
@@ -157,6 +163,15 @@ def videos(roots, date: str, known=None, picked=None) -> list[ApiVideo]:
             for x in sorted(_subdirs(folder)):
                 if date_key(x) == date:
                     out += _videos_in(os.path.join(folder, x), nick, date)
+            if date == today_md:
+                for v in _videos_in(folder, nick, date):
+                    try:
+                        st_v = os.stat(v.path)
+                        vt = max(float(st_v.st_mtime or 0.0), float(st_v.st_ctime or 0.0))
+                        if -6 * 3600 <= (now_ts - vt) <= 48 * 3600:
+                            out.append(v)
+                    except OSError:
+                        pass
     for nick, d in picked.items():
         out += _videos_in(d, nick, date)
     return out

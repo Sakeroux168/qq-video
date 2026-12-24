@@ -51,7 +51,7 @@ def _scan_candidates(st, rec, md: str, *, min_age_sec: float = 15.0, deps: dict 
         roots = list(st.get("api_roots") or apisrc.DEFAULT_ROOTS)
         known = set(apiacc.nicks()) or None
         picked = dict((st.get("api_picked") or {}).get(md) or {})
-        raw_vs = apisrc.scan(roots, md, picked=picked, known=known)
+        raw_vs = apisrc.videos(roots, md, known=known, picked=picked)
     out = []
     for v in raw_vs:
         if not v.path or _has_vert_sibling(v.path):

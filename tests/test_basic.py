@@ -12253,6 +12253,25 @@ def test_casual_undated_folder_adoption(tmp: Path):
     res_rn = ag.execute_action({"kind": "rename_watch_folder", "payload": {"account": "日漫解说馆", "path": str(d_unknown), "md": today_md}})
     check((acc_dir / today_md).is_dir() and not d_unknown.exists() and res_rn.get("mutated") is True,
           f"未知无日期夹一键改名成 {today_md} -> {res_rn}")
+
+    # 4) 账号根目录直接散放视频（同事懒得建文件夹，如 国漫趣谈\*.mp4）
+    from qe import apisrc
+    loose_acc = root / "动漫视频" / "国漫趣谈"
+    loose_acc.mkdir(parents=True)
+    v_loose = loose_acc / "散放新片.mp4"
+    v_loose.write_bytes(b"loose" * 1000)
+    # 同时放一条带时间伪装的老散放片，通过未来 ref_end 模拟 5 天前旧片被过滤
+    accs2 = [{"nick": "国漫趣谈", "client_id": "c2", "secret": "s2"}]
+    scan2 = AP._scan_smart_folders(st, rec, accs2, today_md, today_iso, watch=None, check_stability=False)
+    check([v.title for v in scan2["ready_videos"]] == ["散放新片"]
+          and any(c["folder_name"] == "(账号根目录散放)" for c in scan2["casual_adopted"]),
+          f"AI 全自动自动收编账号根目录近48h散放视频 -> {[v.title for v in scan2['ready_videos']]}")
+    v_api = apisrc.videos([str(root / "动漫视频")], today_md, {"国漫趣谈"})
+    check([v.title for v in v_api] == ["散放新片"],
+          f"16个号页面查今天自动认出账号根目录散放视频 -> {[v.title for v in v_api]}")
+    # 发完清理绝不能误删账号根目录本身
+    AP._clean_emptied_dirs(st, {str(loose_acc): {"nick": "国漫趣谈"}})
+    check(loose_acc.is_dir(), "发完清理严格保护账号根目录绝不误删")
     rec.close()
 
 
