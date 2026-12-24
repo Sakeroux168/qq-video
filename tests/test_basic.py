@@ -12179,6 +12179,83 @@ def test_worker_slim_offload_and_preheat(tmp: Path):
         rec.close()
 
 
+def test_casual_undated_folder_adoption(tmp: Path):
+    """方案 B：无日期敷衍命名自动收编（1 / 新建文件夹 / aaa / 未改比例）+ 48h 窗口 + 保护红线 + 怪名卡片一键改名。"""
+    print("\n[无日期敷衍目录自动收编 + 红线保护]")
+    from qe import assistant as A, autopilot as AP, config as C, folder_intent as FI, records as R
+
+    # 1) 分类引擎精准判定
+    for ok_name in ("1", "2", "111", "新建文件夹", "新建文件夹 (2)", "新", "今天", "aaa", "qwe", "未改比例", "补发(5)", "24"):
+        r = FI.classify_undated_folder(ok_name, day_iso="2026-12-24")
+        check(r["kind"] == "casual", f"敷衍名「{ok_name}」自动识别为 casual -> {r}")
+    # 明后天纯数字日期号保护（今天 24 号，文件夹叫 25 / 26 绝不当敷衍数字发）
+    check(FI.classify_undated_folder("25", day_iso="2026-12-24")["kind"] == "ignore", "明天号数「25」防误发保护")
+    check(FI.classify_undated_folder("26", day_iso="2026-12-24")["kind"] == "ignore", "后天号数「26」防误发保护")
+    # 等待词绝不自动发
+    for wt in ("待审核", "正在处理", "先别发", "缺封面"):
+        check(FI.classify_undated_folder(wt, day_iso="2026-12-24")["kind"] == "wait", f"等待词「{wt}」归 wait")
+    # 保护红线词绝不碰
+    for ig in ("明天", "历史", "结尾原片", "竖屏", "不能用", "test", "bak"):
+        check(FI.classify_undated_folder(ig, day_iso="2026-12-24")["kind"] == "ignore", f"保护词「{ig}」归 ignore")
+    # 存货/备用与未知非敷衍名归 unknown（绝不自动发，仅卡片问人）
+    for unk in ("存货", "备用", "老板挑的", "圣诞专题"):
+        check(FI.classify_undated_folder(unk, day_iso="2026-12-24")["kind"] == "unknown", f"存货/怪名「{unk}」归 unknown")
+
+    # 2) 端到端扫描验证：旧 mtime 视频拷进今天新建的「1」照样被自动收编；「待审核」进等待；「存货」忽略；「老板挑的」进卡片提示
+    root = tmp / "casual_root"
+    acc_dir = root / "动漫视频" / "日漫--日漫解说馆"
+    d_casual = acc_dir / "1"
+    d_wait = acc_dir / "待审核"
+    d_stock = acc_dir / "存货"
+    d_unknown = acc_dir / "老板挑的"
+    d_old = acc_dir / "2"
+    for d in (d_casual, d_wait, d_stock, d_unknown, d_old):
+        d.mkdir(parents=True)
+
+    # 模拟同事把 7 天前下载的老视频拷进今天新建的「1」文件夹（文件 mtime=7天前，目录 mtime/ctime=今天）
+    v1 = d_casual / "敷衍夹新视频.mp4"
+    v1.write_bytes(b"v1" * 1000)
+    old7 = time.time() - 7 * 86400
+    os.utime(v1, (old7, old7))
+
+    (d_wait / "审核中片.mp4").write_bytes(b"vw" * 1000)
+    (d_stock / "存货片.mp4").write_bytes(b"vs" * 1000)
+    (d_unknown / "老板精选.mp4").write_bytes(b"vu" * 1000)
+    v_old = d_old / "陈年旧片.mp4"
+    v_old.write_bytes(b"vo" * 1000)
+    os.utime(v_old, (old7, old7))
+    os.utime(d_old, (old7, old7))
+    # 模拟「2」目录的 ctime 也是 5 天前（通过 monkeypatch folder_activity_ts 验证 >48h 被拦）
+    orig_act = FI.folder_activity_ts
+    st = C.Settings(tmp / "casual_s.json")
+    st["api_roots"] = [str(root / "动漫视频")]
+    st.save()
+    rec = R.Records(tmp / "casual_r.sqlite")
+    today_iso = C.bj_now().strftime("%Y-%m-%d")
+    today_md = f"{C.bj_now().month}.{C.bj_now().day}"
+    try:
+        FI.folder_activity_ts = lambda folder, vps=None: (old7 if os.path.basename(folder) == "2" else orig_act(folder, vps))
+        accs = [{"nick": "日漫解说馆", "client_id": "c", "secret": "s"}]
+        scan = AP._scan_smart_folders(st, rec, accs, today_md, today_iso, watch=None, check_stability=False)
+        ready_titles = [v.title for v in scan["ready_videos"]]
+        wait_names = [w["folder_name"] for w in scan["waiting_folders"]]
+        unk_names = [u["folder_name"] for u in scan["undated_discovered"]]
+        check(ready_titles == ["敷衍夹新视频"], f"只自动收编近48h敷衍夹「1」(即使视频旧mtime)，不碰待审核/存货/怪名/陈年旧夹 -> {ready_titles}")
+        check("待审核" in wait_names, f"「待审核」进入等待列表 -> {wait_names}")
+        check(sorted(unk_names) == ["存货", "老板挑的"], f"存货与未知怪名进入卡片提醒不擅自发 -> {unk_names}")
+        check(len(scan["casual_adopted"]) == 1 and scan["casual_adopted"][0]["folder_name"] == "1",
+              f"记录 casual_adopted 留痕 -> {scan['casual_adopted']}")
+    finally:
+        FI.folder_activity_ts = orig_act
+
+    # 3) 一键改名成今日日期并发（rename_watch_folder）
+    ag = A.AssistantAgent(st, rec)
+    res_rn = ag.execute_action({"kind": "rename_watch_folder", "payload": {"account": "日漫解说馆", "path": str(d_unknown), "md": today_md}})
+    check((acc_dir / today_md).is_dir() and not d_unknown.exists() and res_rn.get("mutated") is True,
+          f"未知无日期夹一键改名成 {today_md} -> {res_rn}")
+    rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -12313,6 +12390,7 @@ if __name__ == "__main__":
     test_structured_video_ledger_and_log_dialog(tmp)
     test_remote_manage_and_safe_delete(tmp)
     test_worker_slim_offload_and_preheat(tmp)
+    test_casual_undated_folder_adoption(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

@@ -468,6 +468,7 @@ def _scan_smart_folders(
     ready_by_nick: dict[str, list[apisrc.ApiVideo]] = {}
     waiting_folders: list[dict[str, Any]] = []
     undated_discovered: list[dict[str, Any]] = []
+    casual_adopted: list[dict[str, Any]] = []
     count_notes: list[str] = []
     done_accounts: list[dict[str, Any]] = []
     missing_accounts: list[str] = []
@@ -548,18 +549,37 @@ def _scan_smart_folders(
                 elif is_sun_dir and not is_sunday:
                     # 工作室规矩：「周末 / 星期天 / 周日」留着星期天发，周六及平时静默跳过不误发也不打扰
                     continue
-                elif not sub_md and watch is not None:
-                    # 检查不带日期的文件夹：绝不擅自发，但今天刚有新未发视频时静默提示 + 一键加入按钮
-                    if apisrc.is_removable_subdir(sub) or any(w in sub for w in FI.IGNORE_WORDS):
+                elif not sub_md:
+                    # 无日期文件夹智能分流（方案 B）：
+                    # - 明显敷衍名（如 1 / 2 / 新建文件夹 / aaa / 今天 / 未改比例）且近 48 小时新入盘有未发片 → 自动收编发布
+                    # - 含待审核/处理中/别动等等待词 → 记入 waiting_folders 绝不误发
+                    # - 含原片/存货/备用/明天/不能用等红线词 → 静默忽略
+                    # - 其他不认识的怪名 → 绝不擅自发，静默提示卡片让用户一键加入或改名成今天
+                    cu = FI.classify_undated_folder(sub, day_iso=day_iso)
+                    if cu["kind"] == "ignore":
                         continue
                     fk = os.path.normcase(os.path.abspath(sp))
-                    if fk in seen_dir_keys or fk in watch.reported_undated:
+                    if fk in seen_dir_keys:
                         continue
                     stab = FI.check_folder_stability(sp, min_age_sec=0.0, now=now_ts)
                     if not stab["video_paths"]:
                         continue
-                    latest_day = datetime.fromtimestamp(stab["latest_mtime"], BJ).strftime("%Y-%m-%d") if stab["latest_mtime"] else ""
-                    if latest_day != day_iso:
+                    act_ts = FI.folder_activity_ts(sp, stab["video_paths"])
+                    if act_ts <= 0:
+                        continue
+                    today_iso_real = bj_now().strftime("%Y-%m-%d")
+                    if now_ts is not None:
+                        ref_end = float(now_ts)
+                    elif day_iso == today_iso_real:
+                        ref_end = time.time()
+                    else:
+                        try:
+                            ref_end = datetime.strptime(day_iso + " 23:59:59", "%Y-%m-%d %H:%M:%S").replace(tzinfo=BJ).timestamp()
+                        except ValueError:
+                            ref_end = time.time()
+                    # 近 48 小时入盘活跃窗口（覆盖昨晚拷进来准备今天发 + 今天新拷进来的，挡掉陈年旧夹）
+                    age_sec = ref_end - act_ts
+                    if age_sec < -6 * 3600 or age_sec > 48 * 3600:
                         continue
                     unsent_cnt = 0
                     for vp in stab["video_paths"]:
@@ -568,10 +588,33 @@ def _scan_smart_folders(
                                 unsent_cnt += 1
                         except Exception:
                             unsent_cnt += 1
-                    if unsent_cnt > 0:
-                        undated_discovered.append({
-                            "account": nick, "folder_name": sub, "path": sp, "video_count": unsent_cnt,
+                    if unsent_cnt <= 0:
+                        continue
+                    if cu["kind"] == "wait":
+                        waiting_folders.append({
+                            "account": nick, "folder_name": sub, "path": sp,
+                            "reason": cu["reason"], "kind": "remark_wait",
                         })
+                        continue
+                    if cu["kind"] == "casual":
+                        _add_dir(sp, False, {
+                            "action": "ready",
+                            "expected_count": cu["expected_count"],
+                            "needs_vertical_hint": cu["needs_vertical_hint"],
+                            "priority": cu["priority"],
+                            "reason": cu["reason"],
+                            "source": "casual",
+                        })
+                        casual_adopted.append({
+                            "account": nick, "folder_name": sub, "path": sp,
+                            "video_count": unsent_cnt, "reason": cu["reason"],
+                        })
+                        continue
+                    if watch is not None and fk in watch.reported_undated:
+                        continue
+                    undated_discovered.append({
+                        "account": nick, "folder_name": sub, "path": sp, "video_count": unsent_cnt,
+                    })
 
         # 时效性文件夹（如 11.28时效性）排最前优先发，防止超时过期
         cand_dirs.sort(key=lambda x: (0 if x[2].get("priority") else 1))
@@ -645,6 +688,7 @@ def _scan_smart_folders(
         "ready_by_nick": ready_by_nick,
         "waiting_folders": waiting_folders,
         "undated_discovered": undated_discovered,
+        "casual_adopted": casual_adopted,
         "count_notes": count_notes,
         "done_accounts": done_accounts,
         "missing_accounts": missing_accounts,
@@ -698,6 +742,8 @@ def prepare(
         "accounts_filter": list(accounts or []),
         "ready_accounts": ready_accounts,
         "waiting_folders": scan["waiting_folders"],
+        "casual_adopted": scan.get("casual_adopted") or [],
+        "undated_discovered": scan.get("undated_discovered") or [],
         "missing_accounts": scan["missing_accounts"],
         "done_accounts": scan["done_accounts"],
         "ready_count": len(ready_accounts),
@@ -3342,6 +3388,8 @@ def run_watch_tick(
                 seen_u.add(fk_u)
     for wf in scan["waiting_folders"]:
         aplog.write("巡检等待", f"暂不动「{wf['folder_name']}」：{wf['reason']}", level="INFO", account=wf["account"], day_iso=watch.day_iso)
+    for ca in scan.get("casual_adopted") or []:
+        aplog.write("敷衍夹收编", f"自动收编无日期敷衍目录「{ca['folder_name']}」（{ca['video_count']} 条未发，{ca['reason']}）", level="INFO", account=ca["account"], day_iso=watch.day_iso)
     for note in scan["count_notes"]:
         watch.record_note(note)
         aplog.write("巡检数量", note, level="WARN", day_iso=watch.day_iso)

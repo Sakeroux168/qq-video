@@ -52,6 +52,22 @@ READY_WORDS = (
     "周一", "周二", "周三", "周四", "周五", "周六", "周日", "周天", "周末",
 ) + _NEEDS_VERT_WORDS + URGENT_WORDS
 SUNDAY_PREFIXES = ("周末", "星期天", "星期日", "周日", "周天")
+# 无日期文件夹绝对红线词（即使近 48 小时有改动，也绝不自动收编、且不打扰）
+UNDATED_PROTECTED_WORDS = (
+    "素材库", "归档", "历史", "备份", "模板", "封面",
+    "明天", "后天", "下周", "定时", "留着", "暂存", "草稿", "测试",
+)
+# 存货/备用类目录：绝不自动发（绝非敷衍名），但若近 48 小时刚有新视频进入，仍走卡片让用户一键拍板
+UNDATED_ASK_WORDS = ("存货", "备用", "备选")
+# 同事常见敷衍命名核心词（剥掉数量和「未改比例」等词后命中即自动收编）
+CASUAL_EXACT_NAMES = frozenset({
+    "新建文件夹", "新文件夹", "新", "新的", "视频", "新视频", "素材", "新素材",
+    "今日", "今天", "当天", "补", "补发", "重发", "发", "待发", "可发",
+    "上传", "导出", "成品", "未命名", "未命名文件夹", "文件夹",
+})
+_CASUAL_NEW_FOLDER_RE = re.compile(r"^(?:新建文件夹|新文件夹|未命名文件夹|未命名|视频|素材|补|新)\s*[\d（）()_\- ]*$")
+_CASUAL_ASCII_RE = re.compile(r"^[a-zA-Z]{1,4}\d{0,2}$")
+_ASCII_BLOCKLIST = frozenset({"test", "tmp", "temp", "bak", "old", "del", "bad", "wait", "stop", "todo", "hold"})
 _BATCH_RE = re.compile(r"第\s*[一二三四五六七八九十\d]+\s*[批波轮次]")
 # 数量标注：括号里的纯数字 (15) / （15条） 或 独立的「共15条 / 15条 / 15个」
 _PAREN_COUNT_RE = re.compile(r"[（(]\s*(?:共|补|约|先发)?\s*(\d{1,3})\s*(?:条|个|集|视频)?\s*[）)]")
@@ -335,3 +351,100 @@ def check_folder_stability(
             "latest_mtime": latest_mtime,
         }
     return {"stable": True, "reason": "", "video_paths": videos, "video_count": len(videos), "latest_mtime": latest_mtime}
+
+
+def folder_activity_ts(folder: str, video_paths: list[str] | None = None) -> float:
+    """估算无日期文件夹的「最近入盘活跃时间」：
+    Windows 拷贝旧视频进新文件夹时会保留原视频旧 mtime，因此综合取文件夹 mtime/ctime 与视频 mtime/ctime 的最大值。"""
+    best = 0.0
+    try:
+        st_d = os.stat(folder)
+        best = max(best, float(st_d.st_mtime or 0.0), float(st_d.st_ctime or 0.0))
+    except OSError:
+        pass
+    for vp in video_paths or ():
+        try:
+            st_f = os.stat(vp)
+            best = max(best, float(st_f.st_mtime or 0.0), float(st_f.st_ctime or 0.0))
+        except OSError:
+            pass
+    return best
+
+
+def classify_undated_folder(folder_name: str, *, day_iso: str = "") -> dict[str, Any]:
+    """对不带「月.日」前缀的文件夹分类（方案 B）：
+    返回 {'kind': 'ignore'|'wait'|'casual'|'unknown', 'needs_vertical_hint': bool,
+          'priority': bool, 'expected_count': int|None, 'reason': str}。
+    - ignore : 废片/已发/原片/存货/备用/明天/系统备份夹，绝不碰不打扰；
+    - wait   : 待审核/处理中/别动/缺封面等明确未就绪词，先等不误发；
+    - casual : 明显敷衍命名（如 1 / 2 / 111 / 新建文件夹 / aaa / 今天 / 未改比例），近 48h 有未发片自动收编；
+    - unknown: 其他非日期怪名，绝不擅自发，交给界面卡片让用户一键拍板。"""
+    raw = (folder_name or "").strip()
+    compact = re.sub(r"\s+", "", raw)
+    exp = extract_expected_count(raw)
+    needs_vert = any(w in compact for w in _NEEDS_VERT_WORDS) or ("横屏" in compact and "原片" not in compact)
+    is_urgent = any(w in compact for w in URGENT_WORDS)
+
+    if not compact or apisrc.is_removable_subdir(raw) or compact == "竖屏":
+        return {"kind": "ignore", "needs_vertical_hint": False, "priority": False, "expected_count": exp, "reason": "系统/归档子目录"}
+    for w in IGNORE_WORDS:
+        if w in compact:
+            return {"kind": "ignore", "needs_vertical_hint": False, "priority": False, "expected_count": exp, "reason": f"含忽略词「{w}」"}
+    for w in WAIT_WORDS:
+        if w in compact:
+            return {"kind": "wait", "needs_vertical_hint": needs_vert, "priority": False, "expected_count": exp, "reason": f"含等待词「{w}」，先不动"}
+    for w in UNDATED_PROTECTED_WORDS:
+        if w in compact:
+            return {"kind": "ignore", "needs_vertical_hint": False, "priority": False, "expected_count": exp, "reason": f"含保护词「{w}」，不自动发"}
+    for w in UNDATED_ASK_WORDS:
+        if w in compact:
+            return {"kind": "unknown", "needs_vertical_hint": needs_vert, "priority": False, "expected_count": exp, "reason": f"「{raw}」为存货/备用目录，不自动发，等你确认"}
+    if compact.lower() in _ASCII_BLOCKLIST:
+        return {"kind": "ignore", "needs_vertical_hint": False, "priority": False, "expected_count": exp, "reason": f"含保留英文目录名「{raw}」，不自动发"}
+
+    # 解析明天/后天日号，防把同事简写的「明天号数」（如今天 24 号，文件夹叫「25」）误当敷衍数字发掉
+    future_days: set[int] = set()
+    if day_iso:
+        try:
+            from datetime import date, timedelta
+            d0 = date.fromisoformat(day_iso[:10])
+            future_days.add((d0 + timedelta(days=1)).day)
+            future_days.add((d0 + timedelta(days=2)).day)
+        except ValueError:
+            pass
+
+    core = _strip_known_ready_tokens(raw)
+    # 1) 剥掉常规就绪词/数量后为空（如「未改比例」「补发(10)」「时效性」「第2批」）
+    if not core:
+        return {
+            "kind": "casual", "needs_vertical_hint": needs_vert, "priority": is_urgent,
+            "expected_count": exp, "reason": f"敷衍/简写目录「{raw}」（已识别为可发）",
+        }
+    # 2) 纯短数字（如 1 / 2 / 01 / 111 / 666），但避开明天/后天日期号
+    if re.fullmatch(r"\d{1,4}", core):
+        n_val = int(core)
+        if 1 <= n_val <= 31 and n_val in future_days:
+            return {
+                "kind": "ignore", "needs_vertical_hint": False, "priority": False,
+                "expected_count": exp, "reason": f"纯数字「{raw}」疑似明后天日期，先不碰",
+            }
+        return {
+            "kind": "casual", "needs_vertical_hint": needs_vert, "priority": is_urgent,
+            "expected_count": exp, "reason": f"敷衍纯数字目录「{raw}」",
+        }
+    # 3) 常见敷衍默认名（新建文件夹 / 新建文件夹 (2) / 新 / 今天 / 视频 / 补 等）
+    if core in CASUAL_EXACT_NAMES or _CASUAL_NEW_FOLDER_RE.match(compact):
+        return {
+            "kind": "casual", "needs_vertical_hint": needs_vert, "priority": is_urgent,
+            "expected_count": exp, "reason": f"敷衍默认目录「{raw}」",
+        }
+    # 4) 1~4 位随手敲的英文字母/字母+数字（a / aa / aaa / qwe / asd / a1），排除 test/tmp/bak 等
+    if _CASUAL_ASCII_RE.fullmatch(core) and core.lower() not in _ASCII_BLOCKLIST:
+        return {
+            "kind": "casual", "needs_vertical_hint": needs_vert, "priority": is_urgent,
+            "expected_count": exp, "reason": f"敷衍随手命名目录「{raw}」",
+        }
+    return {
+        "kind": "unknown", "needs_vertical_hint": needs_vert, "priority": is_urgent,
+        "expected_count": exp, "reason": f"未带日期且非敷衍名「{raw}」，等你确认",
+    }

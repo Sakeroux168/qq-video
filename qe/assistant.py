@@ -2031,6 +2031,42 @@ class AssistantAgent:
                 return {"reply": msg, "actions": [], "watch_changed": bool(res.get("ok")), "trigger_tick": bool(res.get("ok")), "mutated": False}
             return {"reply": "当前没有开启全天值守，请先点「🚀 今日全自动」启动值守。", "actions": [], "mutated": False}
 
+        if kind == "rename_watch_folder":
+            nk = str(payload.get("account") or "")
+            fp = str(payload.get("path") or "")
+            md = str(payload.get("md") or "")
+            if not md:
+                from .config import bj_now
+                now_bj = bj_now()
+                md = f"{now_bj.month}.{now_bj.day}"
+            if not fp or not os.path.isdir(fp):
+                return {"reply": f"找不到目录「{fp}」，可能已经被移走或改名了。", "actions": [], "mutated": False}
+            parent = os.path.dirname(fp)
+            old_name = os.path.basename(fp)
+            target = os.path.join(parent, md)
+            if os.path.exists(target):
+                target = os.path.join(parent, f"{md}（{old_name}）")
+            k = 2
+            while os.path.exists(target):
+                target = os.path.join(parent, f"{md}（{old_name}_{k}）")
+                k += 1
+            try:
+                os.rename(fp, target)
+            except OSError as e:
+                return {"reply": f"改名失败（可能有文件被占用）：{e}", "actions": [], "mutated": False}
+            new_name = os.path.basename(target)
+            if self.watch is not None and self.watch.active:
+                self.watch.undated_summary = [
+                    x for x in self.watch.undated_summary
+                    if os.path.normcase(os.path.abspath(x.get("path") or "")) != os.path.normcase(os.path.abspath(fp))
+                ]
+                msg = f"已把 [{nk}]「{old_name}」改名为「{new_name}」，马上自动巡检处理。"
+                self.history.append({"role": "assistant", "content": msg})
+                return {"reply": msg, "actions": [], "watch_changed": True, "trigger_tick": True, "mutated": True}
+            msg = f"已把 [{nk}]「{old_name}」改名为「{new_name}」，现在点「🚀 今日全自动」就会自动识别它。"
+            self.history.append({"role": "assistant", "content": msg})
+            return {"reply": msg, "actions": [], "mutated": True}
+
         return {"reply": f"不支持的操作：{kind}", "actions": [], "mutated": False}
 
     def _wrap_autopilot_report(
@@ -2081,12 +2117,19 @@ class AssistantAgent:
         tk = autopilot.run_watch_tick(self.st, self.rec, self.watch, on_progress=on_progress, stopped=stopped, deps=self.deps)
 
         undated_acts = []
+        now_md = f"{config.bj_now().month}.{config.bj_now().day}"
         for u in tk.get("undated_discovered") or []:
             undated_acts.append({
-                "label": f"加入值守：{u['account']}/{u['folder_name']}({u['video_count']}条)",
+                "label": f"今天直接发：{u['account']}/{u['folder_name']}({u['video_count']}条)",
                 "kind": "add_watch_folder",
                 "tone": "normal",
                 "payload": {"account": u["account"], "path": u["path"]},
+            })
+            undated_acts.append({
+                "label": f"改名成 {now_md} 并发：{u['account']}/{u['folder_name']}",
+                "kind": "rename_watch_folder",
+                "tone": "normal",
+                "payload": {"account": u["account"], "path": u["path"], "md": now_md},
             })
 
         if tk.get("has_work") and tk.get("report"):
