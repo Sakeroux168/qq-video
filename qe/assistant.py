@@ -1968,6 +1968,23 @@ class AssistantAgent:
                     self._pending_issue_items.pop(pkey(p_it), None)
             return self._wrap_autopilot_report(rep)
 
+        if kind == "manual_rename_publish":
+            item = dict(payload.get("item") or {})
+            new_title = str(payload.get("new_title") or "").strip()
+            day_arg = str(payload.get("day") or (self.watch.day_iso if self.watch is not None else ""))
+            rep = autopilot.manual_rename_and_publish(
+                self.st, self.rec, item, new_title,
+                day=day_arg,
+                watch=self.watch,
+                on_progress=on_progress,
+                stopped=stopped,
+                deps=self.deps,
+            )
+            p_it = str(item.get("path") or "")
+            if p_it and not os.path.isfile(p_it):
+                self._pending_issue_items.pop(pkey(p_it), None)
+            return self._wrap_autopilot_report(rep)
+
         if kind == "trash_issues":
             items = list(payload.get("items") or [])
             day_arg = str(payload.get("day") or (self.watch.day_iso if self.watch is not None else ""))

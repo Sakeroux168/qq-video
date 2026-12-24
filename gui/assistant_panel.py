@@ -10,9 +10,9 @@ import re as _re
 import time
 
 from PySide6.QtCore import QEvent, QObject, Qt, QThread, QTimer, Signal
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                               QLineEdit, QMenu, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-                               QSplitter, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QInputDialog, QLabel, QLineEdit, QMenu, QPlainTextEdit, QProgressBar, QPushButton,
+                               QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget)
 
 from gui import theme as TH
 from qe import aplog, assistant as A, autopilot as AP, redo
@@ -1279,7 +1279,7 @@ class AssistantHub(QObject):
         is_ap = (
             mode == "action"
             and isinstance(arg, dict)
-            and arg.get("kind") in ("run_autopilot", "watch_tick", "override_publish", "rename_publish", "resolve_game_batch")
+            and arg.get("kind") in ("run_autopilot", "watch_tick", "override_publish", "rename_publish", "manual_rename_publish", "resolve_game_batch")
         )
         if is_ap:
             self._live_active = True
@@ -1379,7 +1379,7 @@ class AssistantHub(QObject):
             return
         if self.is_busy():
             return
-        if kind in ("pull_back", "clean_old_folders", "run_autopilot", "override_publish", "rename_publish", "trash_issues", "move_to_game", "resolve_game_batch") and self.owner is not None:
+        if kind in ("pull_back", "clean_old_folders", "run_autopilot", "override_publish", "rename_publish", "manual_rename_publish", "trash_issues", "move_to_game", "resolve_game_batch") and self.owner is not None:
             busy = redo.busy_reason(self.owner)
             if busy:
                 self._append("assistant", f"暂时不能启动：{busy}")
@@ -2560,12 +2560,20 @@ class _AutopilotReportCard(QFrame):
         v.setContentsMargins(14, 12, 14, 12)
         v.setSpacing(10)
 
+        pub_n = int(self.rep.get("published_count") or 0)
+        ret_n = int(self.rep.get("retried_count") or 0)
+        batch_blocks = list(self.rep.get("batch_game_blocks") or [])
+        blk_vids_n = sum(int(b.get("total_count") or 0) for b in batch_blocks)
+        skip_n = int(self.rep.get("skipped_count") or 0) + int(self.rep.get("failed_count") or 0) + blk_vids_n
+        blk_n = len(self.rep.get("black_covers") or [])
+        rename_errs = list(self.rep.get("rename_errors") or [])
+
         top = QHBoxLayout()
         top.setSpacing(6)
         stopped = bool(self.rep.get("stopped"))
-        self.lab_title = QLabel(
-            f"{'⏹ 全自动已停止' if stopped else '✅ 全自动战报'} · {self.rep.get('md') or ''}"
-        )
+        has_only_issues = (not stopped) and pub_n == 0 and ret_n == 0 and (skip_n > 0 or bool(rename_errs))
+        head_icon = "⏹ 全自动已停止" if stopped else ("⚠ 全自动战报（待处理）" if has_only_issues else "✅ 全自动战报")
+        self.lab_title = QLabel(f"{head_icon} · {self.rep.get('md') or ''}")
         top.addWidget(self.lab_title)
         top.addStretch(1)
         cleaned = int(self.rep.get("cleaned_dirs_count") or 0)
@@ -2574,12 +2582,6 @@ class _AutopilotReportCard(QFrame):
             top.addWidget(self.lab_clean)
         v.addLayout(top)
 
-        pub_n = int(self.rep.get("published_count") or 0)
-        ret_n = int(self.rep.get("retried_count") or 0)
-        batch_blocks = list(self.rep.get("batch_game_blocks") or [])
-        blk_vids_n = sum(int(b.get("total_count") or 0) for b in batch_blocks)
-        skip_n = int(self.rep.get("skipped_count") or 0) + int(self.rep.get("failed_count") or 0) + blk_vids_n
-        blk_n = len(self.rep.get("black_covers") or [])
         metrics = [
             (str(pub_n), "已发布", "ok"),
             (str(ret_n), "自动补发", "acc"),
@@ -3010,6 +3012,17 @@ class _AutopilotReportCard(QFrame):
                         row_btns.append((b1, "soft_acc"))
                         self._release_btns.append(b1)
 
+                        b_man = QPushButton("✎ 手动改名")
+                        b_man.setFixedHeight(26)
+                        b_man.setCursor(Qt.CursorShape.PointingHandCursor)
+                        b_man.clicked.connect(
+                            lambda _c=False, item=clean_it, btn=b_man, p=vp:
+                                self._open_manual_rename(item, btn, p)
+                        )
+                        r3.addWidget(b_man, 0)
+                        row_btns.append((b_man, "soft_ok"))
+                        self._release_btns.append(b_man)
+
                         b2 = QPushButton("移到重复删除")
                         b2.setFixedHeight(26)
                         b2.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3241,6 +3254,10 @@ class _AutopilotReportCard(QFrame):
             v.addWidget(ig)
 
         extra_notes = []
+        if rename_errs and not issue_items:
+            sum_txt = str(self.rep.get("summary") or "").strip()
+            if sum_txt:
+                extra_notes.append(f"⚠ {sum_txt}")
         for cn in self.rep.get("count_notes") or []:
             extra_notes.append(f"数量提示：{cn}")
         unc = self.rep.get("uncertain_missing") or []
@@ -3309,6 +3326,28 @@ class _AutopilotReportCard(QFrame):
         self.retheme()
         if self.on_action is not None:
             self.on_action(act)
+
+    def _open_manual_rename(self, item: dict, btn: QPushButton, vp: str):
+        acc = str(item.get("account") or "")
+        old_title = str(item.get("title") or "")
+        new_t, ok = QInputDialog.getText(
+            self,
+            f"手动改名并发布 · {acc}",
+            "输入新的视频标题（建议保留结尾 #话题），点确定后立即改名并自动发布：",
+            QLineEdit.EchoMode.Normal,
+            old_title,
+        )
+        if not ok:
+            return
+        new_t = str(new_t or "").strip()
+        if not new_t or new_t == old_title:
+            return
+        act = {
+            "label": f"手动改名并发布：{acc}《{new_t[:14]}》",
+            "kind": "manual_rename_publish",
+            "payload": {"item": item, "new_title": new_t, "day": self.rep.get("day_iso") or ""},
+        }
+        self._clicked_issue_action(btn, act, [vp], f"已发起手动改名为《{new_t[:18]}》并发布")
 
     def _open_dup_compare(
         self, it: dict, btn: QPushButton, act_rel: dict, act_tr: dict, vp: str,

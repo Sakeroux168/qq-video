@@ -2895,7 +2895,7 @@ def classify_issue_item(item: dict[str, Any]) -> dict[str, str]:
         return {"kind": "dup_file", "badge": "重复文件", "tone": "bad", "action_label": ""}
     if "本批里有同名" in joined:
         return {"kind": "dup_batch", "badge": "批内重名", "tone": "warn", "action_label": "✦ AI 改名并发布"}
-    if "以前发过同名" in joined or "发过同名" in joined:
+    if "以前发过同名" in joined or "发过同名" in joined or "改名失败" in joined or "手动改名未生效" in joined:
         return {"kind": "dup", "badge": "重名", "tone": "warn", "action_label": "✦ AI 改名并发布"}
     if "转竖屏失败" in joined:
         return {"kind": "retry", "badge": "转竖屏失败", "tone": "bad", "action_label": "↻ 重转并补发"}
@@ -3068,15 +3068,25 @@ def rename_and_publish(
     ai_cfg = aiconf.text(st, str(st.get("topic_model") or aiconf.TEXT_MODEL))
     dup_asker = deps.get("dup_asker")
     if dup_asker is None and not ai_cfg.key:
+        no_key_sk = [
+            {
+                "account": str(it.get("account") or "").strip(),
+                "title": str(it.get("title") or "").strip(),
+                "path": str(it.get("path") or "").strip(),
+                "reasons": ["以前发过同名，AI 改名失败：未配置阿里百炼 Key（可点「手动改名」直接起新标题）"],
+            }
+            for it in (items or [])
+            if str(it.get("path") or "").strip() or str(it.get("title") or "").strip()
+        ]
         return {
             "day_iso": day_iso, "md": md, "stopped": False,
             "published_count": 0, "retried_count": 0, "failed_count": 0, "unsure_count": 0,
-            "skipped_count": 0, "converted_count": 0, "outro_cut_count": 0, "outro_cut_items": [],
+            "skipped_count": len(no_key_sk), "converted_count": 0, "outro_cut_count": 0, "outro_cut_items": [],
             "renamed_count": 0, "cleaned_dirs_count": 0, "black_covers": [], "exported_covers_count": 0,
-            "uncertain_missing": [], "skipped_items": [], "failed_items": [], "key_errors": [],
+            "uncertain_missing": [], "skipped_items": no_key_sk, "failed_items": [], "key_errors": [],
             "missing_accounts": [], "waiting_folders": [], "done_accounts": [], "per_account": [],
             "enabled_checks": [], "renamed_items": [], "rename_errors": [{"title": "", "error": "未配置阿里百炼 Key"}],
-            "summary": "AI 改名需要先在「设置」里填好阿里百炼 Key。",
+            "summary": "AI 改名需要先在「设置」里填好阿里百炼 Key（也可直接点「手动改名」）。",
         }
 
     # 为涉及的每个账号收集所有不能撞名的标题集合（走索引只查涉及账号标题，避免全表扫 3 万行）
@@ -3120,14 +3130,14 @@ def rename_and_publish(
         path = str(it.get("path") or "").strip()
         title = str(it.get("title") or (os.path.splitext(os.path.basename(path))[0] if path else "")).strip()
         if not nick or not path:
-            rename_errors.append({"account": nick, "title": title, "error": "缺少账号或文件路径"})
+            rename_errors.append({"account": nick, "title": title, "path": path, "error": "缺少账号或文件路径"})
             continue
         cls = classify_issue_item(it)
         if cls["kind"] not in ("dup", "dup_batch"):
-            rename_errors.append({"account": nick, "title": title, "error": "非同名重复视频，无需改名"})
+            rename_errors.append({"account": nick, "title": title, "path": path, "error": "非同名重复视频，无需改名"})
             continue
         if not os.path.isfile(path):
-            rename_errors.append({"account": nick, "title": title, "error": "原视频文件已不在原目录"})
+            rename_errors.append({"account": nick, "title": title, "path": path, "error": "原视频文件已不在原目录"})
             continue
         pk = pkey(path)
         if pk in seen_p:
@@ -3152,12 +3162,12 @@ def rename_and_publish(
         try:
             new_t = dupname.new_title(title, _is_taken, ai_cfg, asker=dup_asker)
         except Exception as e:
-            rename_errors.append({"account": nick, "title": title, "error": str(e)[:80]})
+            rename_errors.append({"account": nick, "title": title, "path": path, "error": str(e)[:80]})
             aplog.write("重名改名", f"AI 改名出错：《{title}》—— {str(e)[:80]}", level="ERROR", account=nick, day_iso=day_iso)
             continue
 
         if not new_t:
-            rename_errors.append({"account": nick, "title": title, "error": "AI 多次尝试仍未生成不撞名的合适标题"})
+            rename_errors.append({"account": nick, "title": title, "path": path, "error": "AI 多次尝试仍未生成不撞名的合适标题"})
             aplog.write("重名改名", f"AI 改名失败（未生成合适新标题）：《{title}》", level="WARN", account=nick, day_iso=day_iso)
             continue
 
@@ -3168,7 +3178,7 @@ def rename_and_publish(
             except Exception:
                 pass
         except Exception as e:
-            rename_errors.append({"account": nick, "title": title, "error": f"文件改名失败：{str(e)[:60]}"})
+            rename_errors.append({"account": nick, "title": title, "path": path, "error": f"文件改名失败：{str(e)[:60]}"})
             aplog.write("重名改名", f"文件改名失败：《{title}》→《{new_t}》—— {str(e)[:60]}", level="ERROR", account=nick, day_iso=day_iso)
             continue
 
@@ -3182,14 +3192,25 @@ def rename_and_publish(
         aplog.write("重名改名", f"AI 改名成功：《{title}》→《{new_t}》", level="OK", account=nick, day_iso=day_iso)
         renamed_vs.append(apisrc.ApiVideo(path=new_p, title=new_t, account=nick, date=md, folder=os.path.dirname(new_p)))
 
+    err_skipped = [
+        {
+            "account": r.get("account") or "",
+            "title": r.get("title") or "",
+            "path": r.get("path") or "",
+            "reasons": [f"以前发过同名，AI 改名失败：{r.get('error') or '未知原因'}（可点「手动改名」直接起新标题）"],
+        }
+        for r in rename_errors
+        if r.get("title") or r.get("path")
+    ]
+
     if not renamed_vs:
         why_s = "；".join(f"《{r['title'][:16]}》({r['error']})" for r in rename_errors[:3]) or "没有可改名的同名视频"
         return {
             "day_iso": day_iso, "md": md, "stopped": False,
             "published_count": 0, "retried_count": 0, "failed_count": 0, "unsure_count": 0,
-            "skipped_count": 0, "converted_count": 0, "outro_cut_count": 0, "outro_cut_items": [],
+            "skipped_count": len(err_skipped), "converted_count": 0, "outro_cut_count": 0, "outro_cut_items": [],
             "renamed_count": 0, "cleaned_dirs_count": 0, "black_covers": [], "exported_covers_count": 0,
-            "uncertain_missing": [], "skipped_items": [], "failed_items": [], "key_errors": [],
+            "uncertain_missing": [], "skipped_items": err_skipped, "failed_items": [], "key_errors": [],
             "missing_accounts": [], "waiting_folders": [], "done_accounts": [], "per_account": [],
             "enabled_checks": [], "renamed_items": [], "rename_errors": rename_errors,
             "summary": f"未能完成 AI 改名补发：{why_s}。",
@@ -3205,6 +3226,9 @@ def rename_and_publish(
         deps=deps,
         skip_batch_game_guard=True,
     )
+    if err_skipped:
+        rep["skipped_items"] = list(rep.get("skipped_items") or []) + err_skipped
+        rep["skipped_count"] = int(rep.get("skipped_count") or 0) + len(err_skipped)
     rep["renamed_items"] = renamed_items
     rep["rename_errors"] = rename_errors
     rep["renamed_count"] = int(rep.get("renamed_count") or 0) + len(renamed_items)
@@ -3212,6 +3236,104 @@ def rename_and_publish(
     if rename_errors:
         pre += f"（另有 {len(rename_errors)} 条改名失败）"
     rep["summary"] = f"{pre}。" + str(rep.get("summary") or "")
+    return rep
+
+
+def manual_rename_and_publish(
+    st,
+    rec,
+    item: dict[str, Any],
+    new_title: str,
+    *,
+    day: str = "",
+    watch: WatchState | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    stopped: Callable[[], bool] | None = None,
+    deps: dict | None = None,
+) -> dict[str, Any]:
+    """把一条重名视频改成用户手写的新标题（同步改同名封面与竖屏副本），并立刻走全自动发布闭环。"""
+    deps = deps or {}
+    from .assistant import day_to_md, parse_day
+    day_iso = parse_day(day, deps.get("today_fn"))
+    md = day_to_md(day_iso)
+
+    nick = str((item or {}).get("account") or "").strip()
+    path = str((item or {}).get("path") or "").strip()
+    old_title = str((item or {}).get("title") or (os.path.splitext(os.path.basename(path))[0] if path else "")).strip()
+    clean_new = topic.sanitize(str(new_title or "").strip())
+
+    def _err_rep(err_msg: str) -> dict[str, Any]:
+        err_item = {
+            "account": nick, "title": old_title, "path": path,
+            "reasons": [f"以前发过同名，手动改名未生效：{err_msg}"],
+        }
+        return {
+            "day_iso": day_iso, "md": md, "stopped": False,
+            "published_count": 0, "retried_count": 0, "failed_count": 0, "unsure_count": 0,
+            "skipped_count": 1, "converted_count": 0, "outro_cut_count": 0, "outro_cut_items": [],
+            "renamed_count": 0, "cleaned_dirs_count": 0, "black_covers": [], "exported_covers_count": 0,
+            "uncertain_missing": [], "skipped_items": [err_item], "failed_items": [], "key_errors": [],
+            "missing_accounts": [], "waiting_folders": [], "done_accounts": [], "per_account": [],
+            "enabled_checks": [], "renamed_items": [],
+            "rename_errors": [{"account": nick, "title": old_title, "path": path, "error": err_msg}],
+            "summary": f"手动改名未生效：《{old_title[:16]}》({err_msg})。",
+        }
+
+    if not nick or not path:
+        return _err_rep("缺少账号或文件路径")
+    if not os.path.isfile(path):
+        return _err_rep("原视频文件已不在原目录")
+    if not clean_new or not folders.norm_name(clean_new):
+        return _err_rep("新标题不能为空或全是符号")
+    if folders.norm_name(clean_new) == folders.norm_name(old_title):
+        return _err_rep("新标题和原标题一样，请换个不同的名字")
+
+    if hasattr(rec, "sent_titles_by_account"):
+        used_set = set(rec.sent_titles_by_account({nick}).get(nick) or set())
+    else:
+        used_set = {
+            folders.norm_name(r_row.get("title") or "")
+            for r_row in rec.rows()
+            if r_row.get("status") == "已发" and str(r_row.get("account") or "").strip() == nick
+        }
+    if folders.norm_name(clean_new) in used_set:
+        return _err_rep(f"新标题《{clean_new[:20]}》和这个号以前发过的还是重名，请换一个")
+    ext = os.path.splitext(path)[1]
+    dst_check = os.path.join(os.path.dirname(path), clean_new + ext)
+    if os.path.normcase(os.path.abspath(dst_check)) != os.path.normcase(os.path.abspath(path)) and os.path.exists(dst_check):
+        return _err_rep(f"文件夹里已经有同名文件《{clean_new[:20]}》，请换一个")
+
+    if on_progress:
+        on_progress(f"正在改名并准备发布：[{nick}] 《{old_title[:16]}》→《{clean_new[:16]}》…")
+
+    try:
+        new_p = _rename_video_and_covers(path, clean_new)
+        try:
+            topic.Ledger(data_dir() / "改名记录.json").add(f"{bj_str()}¦AI助手手动改名", path, new_p)
+        except Exception:
+            pass
+    except Exception as e:
+        aplog.write("重名改名", f"手动改名失败：《{old_title}》→《{clean_new}》—— {str(e)[:60]}", level="ERROR", account=nick, day_iso=day_iso)
+        return _err_rep(f"文件改名失败：{str(e)[:60]}")
+
+    if watch is not None:
+        watch.skipped_fingerprints.pop(pkey(path), None)
+    aplog.write("重名改名", f"手动改名成功：《{old_title}》→《{clean_new}》", level="OK", account=nick, day_iso=day_iso)
+    v_new = apisrc.ApiVideo(path=new_p, title=clean_new, account=nick, date=md, folder=os.path.dirname(new_p))
+    rep = run(
+        st, rec,
+        day=day_iso,
+        explicit_videos=[v_new],
+        watch=watch,
+        on_progress=on_progress,
+        stopped=stopped,
+        deps=deps,
+        skip_batch_game_guard=True,
+    )
+    rep["renamed_items"] = [{"account": nick, "old_title": old_title, "new_title": clean_new, "old_path": path, "new_path": new_p}]
+    rep["rename_errors"] = []
+    rep["renamed_count"] = int(rep.get("renamed_count") or 0) + 1
+    rep["summary"] = f"已手动改名为《{clean_new}》。" + str(rep.get("summary") or "")
     return rep
 
 

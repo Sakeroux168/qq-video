@@ -12336,6 +12336,114 @@ def test_casual_undated_folder_adoption(tmp: Path):
     rec.close()
 
 
+def test_short_title_dup_rename_and_manual(tmp: Path):
+    print("[超短/纯标点标题重名 AI 改名 + 改名失败不静默 0/0/0/0 + 手动改名并发布 + 「可以发」自动收编]")
+    import os
+    from qe import autopilot as AP, config as C, dupname, folder_intent as FI, folders, records as R
+
+    # 1) 「可以发 / 直接发」敷衍文件夹自动收编
+    check(FI.classify_undated_folder("可以发")["kind"] == "casual", "「可以发」自动识别为敷衍可发夹")
+    check(FI.classify_undated_folder("直接发")["kind"] == "casual", "「直接发」自动识别为敷衍可发夹")
+    check(FI.interpret_folder("12.24可以发")["action"] == "ready", "「12.24可以发」直接判定 ready")
+
+    # 2) 超短/纯标点正文（如「？ #和平精英」）不再被 len(body)+4 误杀；纯符号候选仍拒收
+    replies = iter(["？！", "这波操作直接看懵了"])
+    got_t = dupname.new_title(
+        "？ #和平精英",
+        taken=lambda s: folders.norm_name(s) == "和平精英",
+        key="",
+        asker=lambda _b, _av: next(replies),
+    )
+    check(got_t == "这波操作直接看懵了 #和平精英", f"纯标点原标题放行自然短标题并保留 #话题 -> {got_t!r}")
+
+    # 3) AI 改名失败绝不再吐 0/0/0/0 空卡片，而是把失败条目带回 skipped_items 且保留 dup 分类
+    d = tmp / "short_dup" / "和平精英上分君" / "12.24未改"
+    vert_d = d / "竖屏"
+    vert_d.mkdir(parents=True)
+    vp = d / "？ #和平精英.mp4"
+    cp = d / "？ #和平精英.jpg"
+    vp_vert = vert_d / "？ #和平精英.mp4"
+    vp.write_bytes(b"mp4data" * 200)
+    cp.write_bytes(b"jpgdata" * 50)
+    vp_vert.write_bytes(b"vertdata" * 200)
+
+    st = C.Settings(tmp / "short_dup_s.json")
+    rec = R.Records(tmp / "short_dup_r.sqlite")
+    old_v = folders.Video(path=str(tmp / "old.mp4"), title="…… #和平精英", account="和平精英上分君", employee="", date="12.20")
+    old_v2 = folders.Video(path=str(tmp / "old2.mp4"), title="老六上分日常 #和平精英", account="和平精英上分君", employee="", date="12.20")
+    rec.prepared(old_v, "b_old")
+    rec.prepared(old_v2, "b_old")
+    rec.mark_batch_published("b_old", at="2026-12-20 12:00")
+    watch = AP.WatchState(day_iso="2026-12-24", md="12.24", active=True)
+    watch.skipped_fingerprints[AP.pkey(str(vp))] = AP._file_fp(str(vp))
+
+    item = {
+        "account": "和平精英上分君",
+        "title": "？ #和平精英",
+        "path": str(vp),
+        "reasons": ["以前发过同名"],
+    }
+    rep_fail = AP.rename_and_publish(
+        st, rec, [item], day="2026-12-24", watch=watch,
+        deps={"dup_asker": lambda _b, _av: "", "today_fn": lambda: "2026-12-24"},
+    )
+    check(
+        rep_fail["skipped_count"] == 1
+        and len(rep_fail["skipped_items"]) == 1
+        and AP.classify_issue_item(rep_fail["skipped_items"][0])["kind"] == "dup"
+        and rep_fail["rename_errors"]
+        and rep_fail["rename_errors"][0].get("path") == str(vp),
+        f"AI 改名失败时战报必须显式返回 skipped_count=1 与可操作卡片 -> {rep_fail}",
+    )
+
+    # 4) 手动改名并发布：先测撞名拦截，再测成功改名（同步封面与竖屏副本、清 skipped_fingerprints）
+    rep_same = AP.manual_rename_and_publish(
+        st, rec, item, "老六上分日常 #和平精英", day="2026-12-24", watch=watch,
+        deps={"today_fn": lambda: "2026-12-24"},
+    )
+    check(
+        rep_same["skipped_count"] == 1
+        and "还是重名" in (rep_same["summary"] or "")
+        and vp.is_file(),
+        f"手动改名撞历史重名时拦下并明确提示 -> {rep_same['summary']}",
+    )
+
+    orig_run = AP.run
+    seen_vs = []
+    def _fake_run(*a, **kw):
+        seen_vs.extend(kw.get("explicit_videos") or [])
+        return {
+            "day_iso": "2026-12-24", "md": "12.24", "stopped": False,
+            "published_count": len(seen_vs), "retried_count": 0, "failed_count": 0, "unsure_count": 0,
+            "skipped_count": 0, "converted_count": 0, "outro_cut_count": 0, "outro_cut_items": [],
+            "renamed_count": 0, "cleaned_dirs_count": 0, "black_covers": [], "exported_covers_count": 0,
+            "uncertain_missing": [], "skipped_items": [], "failed_items": [], "key_errors": [],
+            "missing_accounts": [], "waiting_folders": [], "done_accounts": [], "per_account": [],
+            "enabled_checks": [], "summary": "已发布 1 条。",
+        }
+    try:
+        AP.run = _fake_run
+        rep_ok = AP.manual_rename_and_publish(
+            st, rec, item, "这波操作直接看懵了 #和平精英", day="2026-12-24", watch=watch,
+            deps={"today_fn": lambda: "2026-12-24"},
+        )
+    finally:
+        AP.run = orig_run
+
+    new_vp = d / "这波操作直接看懵了 #和平精英.mp4"
+    new_cp = d / "这波操作直接看懵了 #和平精英.jpg"
+    new_vert = vert_d / "这波操作直接看懵了 #和平精英.mp4"
+    check(
+        rep_ok["published_count"] == 1
+        and new_vp.is_file() and new_cp.is_file() and new_vert.is_file()
+        and not vp.exists() and not vp_vert.exists()
+        and AP.pkey(str(vp)) not in watch.skipped_fingerprints
+        and len(seen_vs) == 1 and seen_vs[0].title == "这波操作直接看懵了 #和平精英",
+        f"手动改名并发布同步改主视频/封面/竖屏副本并清跳过缓存 -> {rep_ok}",
+    )
+    rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -12471,6 +12579,7 @@ if __name__ == "__main__":
     test_remote_manage_and_safe_delete(tmp)
     test_worker_slim_offload_and_preheat(tmp)
     test_casual_undated_folder_adoption(tmp)
+    test_short_title_dup_rename_and_manual(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)
