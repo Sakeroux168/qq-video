@@ -289,6 +289,23 @@ def rel_from(share_root: str, abs_path: str) -> str:
     return rel
 
 
+def retry_fs(fn, *args, retries: int = 5, base_wait: float = 0.3):
+    last = None
+    for i in range(max(1, retries)):
+        try:
+            return fn(*args)
+        except OSError as e:
+            last = e
+            winerr = getattr(e, "winerror", None)
+            if not (isinstance(e, PermissionError) or winerr in (5, 32, 33)):
+                raise
+            if i + 1 >= retries:
+                raise
+            time.sleep(base_wait * (i + 1))
+    if last is not None:
+        raise last
+
+
 def unique_path(dst: str) -> str:
     if not os.path.exists(dst):
         return dst
@@ -945,7 +962,7 @@ class WorkerNode:
                 local_tmp.unlink(missing_ok=True)
                 return {
                     "ok": True, "slimmed": False,
-                    "out_rel": to_rel(str(sp), self.share_root),
+                    "out_rel": rel_from(self.share_root, str(sp)),
                     "orig_bytes": orig_bytes, "new_bytes": new_bytes,
                 }
 
@@ -967,16 +984,16 @@ class WorkerNode:
                                 pass
                 return {
                     "ok": True, "slimmed": True,
-                    "out_rel": to_rel(str(out), self.share_root),
-                    "orig_rel": to_rel(str(sp), self.share_root),
+                    "out_rel": rel_from(self.share_root, str(out)),
+                    "orig_rel": rel_from(self.share_root, str(sp)),
                     "orig_bytes": orig_bytes, "new_bytes": new_bytes,
                 }
             out = sp.with_suffix(".mp4")
             retry_fs(os.replace, dst_tmp, out)
             return {
                 "ok": True, "slimmed": True,
-                "out_rel": to_rel(str(out), self.share_root),
-                "orig_rel": to_rel(str(sp), self.share_root),
+                "out_rel": rel_from(self.share_root, str(out)),
+                "orig_rel": rel_from(self.share_root, str(sp)),
                 "orig_bytes": orig_bytes, "new_bytes": new_bytes,
             }
         finally:
@@ -1073,7 +1090,7 @@ class WorkerNode:
                 except OSError:
                     pass
                 raise
-            return {"ok": True, "out_rel": to_rel(str(out), self.share_root), "orig_rel": to_rel(str(orig), self.share_root)}
+            return {"ok": True, "out_rel": rel_from(self.share_root, str(out)), "orig_rel": rel_from(self.share_root, str(orig))}
         finally:
             local_tmp.unlink(missing_ok=True)
             dst_tmp.unlink(missing_ok=True)
@@ -1144,7 +1161,7 @@ class WorkerNode:
                 except OSError:
                     pass
                 raise
-            return {"ok": True, "out_rel": to_rel(str(out), self.share_root), "orig_rel": to_rel(str(orig), self.share_root)}
+            return {"ok": True, "out_rel": rel_from(self.share_root, str(out)), "orig_rel": rel_from(self.share_root, str(orig))}
         finally:
             local_tmp.unlink(missing_ok=True)
             dst_tmp.unlink(missing_ok=True)
@@ -1285,7 +1302,7 @@ class WorkerNode:
                         "max_check": self.max_check,
                         "exe_sha256": self.exe_sha256,
                         "can_update": bool(self._self_exe),
-                        "version": "8",
+                        "version": "9",
                     },
                     timeout=8,
                 )

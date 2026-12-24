@@ -2967,7 +2967,9 @@ def trash_issue_items(
 
 
 def _rename_video_and_covers(old_path: str, new_title: str) -> str:
-    """安全将视频及同级同名封面/说明文件改名为 new_title，不覆盖已有文件。"""
+    """安全将视频及同级同名封面/说明文件改名为 new_title，不覆盖已有文件。
+    2026-12-24: 双向同步配对的「竖屏\\」转好版与外层原片，杜绝闲时预热+AI改名后残留旧名孤儿竖屏副本。"""
+    from .vertical import VERT_DIR, paired_orig
     d, base = os.path.split(old_path)
     old_stem, ext = os.path.splitext(base)
     new_path = os.path.join(d, new_title + ext)
@@ -2975,21 +2977,52 @@ def _rename_video_and_covers(old_path: str, new_title: str) -> str:
         return old_path
     if os.path.exists(new_path):
         raise FileExistsError(f"目标文件已存在：{os.path.basename(new_path)}")
+    # 改名前先记下配对文件路径（外层原片 <-> 竖屏\子文件）
+    pair_src = ""
+    if os.path.basename(d) == VERT_DIR:
+        pair_src = paired_orig(old_path)
+    else:
+        vdir = os.path.join(d, VERT_DIR)
+        if os.path.isdir(vdir):
+            try:
+                for fn in os.listdir(vdir):
+                    sv, ev = os.path.splitext(fn)
+                    if ev.lower() in apisrc.VIDEO_EXTS and sv.strip().casefold() == old_stem.strip().casefold():
+                        cand = os.path.join(vdir, fn)
+                        if os.path.isfile(cand):
+                            pair_src = cand
+                            break
+            except OSError:
+                pass
     os.rename(old_path, new_path)
-    try:
-        entries = os.listdir(d)
-    except OSError:
-        entries = []
-    for fn in entries:
-        s2, e2 = os.path.splitext(fn)
-        if s2.strip() == old_stem.strip() and e2.lower() in (".jpg", ".jpeg", ".png", ".webp", ".txt"):
-            src_c = os.path.join(d, fn)
-            dst_c = os.path.join(d, new_title + e2)
-            if os.path.isfile(src_c) and not os.path.exists(dst_c):
-                try:
-                    os.rename(src_c, dst_c)
-                except OSError:
-                    pass
+
+    def _rename_sidecars(folder: str, stem_old: str, stem_new: str):
+        try:
+            entries = os.listdir(folder)
+        except OSError:
+            return
+        for fn in entries:
+            s2, e2 = os.path.splitext(fn)
+            if s2.strip() == stem_old.strip() and e2.lower() in (".jpg", ".jpeg", ".png", ".webp", ".txt"):
+                src_c = os.path.join(folder, fn)
+                dst_c = os.path.join(folder, stem_new + e2)
+                if os.path.isfile(src_c) and not os.path.exists(dst_c):
+                    try:
+                        os.rename(src_c, dst_c)
+                    except OSError:
+                        pass
+
+    _rename_sidecars(d, old_stem, new_title)
+    if pair_src and os.path.isfile(pair_src):
+        pd, pbase = os.path.split(pair_src)
+        pstem, pext = os.path.splitext(pbase)
+        ptgt = os.path.join(pd, new_title + pext)
+        if not os.path.exists(ptgt):
+            try:
+                os.rename(pair_src, ptgt)
+                _rename_sidecars(pd, pstem, new_title)
+            except OSError:
+                pass
     return new_path
 
 

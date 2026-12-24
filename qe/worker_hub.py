@@ -164,6 +164,25 @@ def from_rel_path(rel_path: str, share_root: str) -> str:
     return full
 
 
+def _wait_smb_file(path: str, tries: int = 12, interval: float = 0.2) -> bool:
+    """等待子端写入 NAS 共享盘的新文件对主机可见：主动 listdir 刷新 Windows SMB 目录缓存，防误回退。"""
+    if not path:
+        return False
+    parent = os.path.dirname(path)
+    for _ in range(max(1, tries)):
+        if os.path.isfile(path):
+            return True
+        if parent:
+            try:
+                os.listdir(parent)
+            except OSError:
+                pass
+        if os.path.isfile(path):
+            return True
+        time.sleep(interval)
+    return os.path.isfile(path)
+
+
 class _TaskSlot:
     def __init__(self, task_id: str, worker_id: str, kind: str, payload: dict,
                  *, before_publish=None, on_progress=None, token_fn=None):
@@ -942,14 +961,7 @@ class WorkerHub:
         orig_rel = str(res.get("orig_rel") or "")
         out_abs = from_rel_path(out_rel, sr) if out_rel else ""
         orig_abs = from_rel_path(orig_rel, sr) if orig_rel else ""
-        if not out_abs:
-            raise WorkerLostError("子端转竖屏后共享盘找不到成品文件")
-        # SMB 局域网缓存偶发延迟 50~150ms，短重试几次避免误回退
-        for _ in range(5):
-            if os.path.isfile(out_abs):
-                break
-            time.sleep(0.15)
-        if not os.path.isfile(out_abs):
+        if not out_abs or not _wait_smb_file(out_abs):
             raise WorkerLostError("子端转竖屏后共享盘找不到成品文件")
         return out_abs, orig_abs
 
@@ -984,13 +996,7 @@ class WorkerHub:
         orig_rel = str(res.get("orig_rel") or "")
         out_abs = from_rel_path(out_rel, sr) if out_rel else ""
         orig_abs = from_rel_path(orig_rel, sr) if orig_rel else video_path
-        if not out_abs:
-            raise WorkerLostError("子端瘦身后共享盘找不到成品文件")
-        for _ in range(5):
-            if os.path.isfile(out_abs):
-                break
-            time.sleep(0.15)
-        if not os.path.isfile(out_abs):
+        if not out_abs or not _wait_smb_file(out_abs):
             raise WorkerLostError("子端瘦身后共享盘找不到成品文件")
         return out_abs, orig_abs, True
 
@@ -1057,11 +1063,7 @@ class WorkerHub:
             raise WorkerLostError(str(res.get("error") or "子端模糊水印失败"))
         out_abs = from_rel_path(str(res.get("out_rel") or rel), sr)
         orig_abs = from_rel_path(str(res.get("orig_rel") or ""), sr) if res.get("orig_rel") else ""
-        for _ in range(5):
-            if os.path.isfile(out_abs):
-                break
-            time.sleep(0.15)
-        if not os.path.isfile(out_abs):
+        if not out_abs or not _wait_smb_file(out_abs):
             raise WorkerLostError("子端模糊后找不到新视频")
         return out_abs, orig_abs
 
@@ -1091,11 +1093,7 @@ class WorkerHub:
             raise WorkerLostError(str(res.get("error") or "子端剪广告失败"))
         out_abs = from_rel_path(str(res.get("out_rel") or rel), sr)
         orig_abs = from_rel_path(str(res.get("orig_rel") or ""), sr) if res.get("orig_rel") else ""
-        for _ in range(5):
-            if os.path.isfile(out_abs):
-                break
-            time.sleep(0.15)
-        if not os.path.isfile(out_abs):
+        if not out_abs or not _wait_smb_file(out_abs):
             raise WorkerLostError("子端剪广告后找不到新视频")
         return out_abs, orig_abs
 

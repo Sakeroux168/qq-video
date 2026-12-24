@@ -254,6 +254,37 @@ def rename_with_sidecars(path: str, new_stem: str) -> list[tuple[str, str]]:
                                     pass
                 except OSError:
                     pass
+    else:
+        # 2026-12-24: 反向同步——改外层原片名时，若同级「竖屏\」里有配对转好版也一并改名，防孤儿副本残留
+        vdir = os.path.join(d, VERT_DIR)
+        if os.path.isdir(vdir):
+            from .folders import VIDEO_EXTS
+            try:
+                vnames = os.listdir(vdir)
+            except OSError:
+                vnames = []
+            for n in vnames:
+                vs, ve = os.path.splitext(n)
+                if ve.lower() in VIDEO_EXTS and vs.strip().casefold() == stem.strip().casefold():
+                    vsrc = os.path.join(vdir, n)
+                    vtgt = os.path.join(vdir, final_stem + ve)
+                    if os.path.isfile(vsrc) and not os.path.exists(vtgt):
+                        try:
+                            os.rename(vsrc, vtgt)
+                            moves.append((vsrc, vtgt))
+                            for cn in vnames:
+                                cs2, ce2 = os.path.splitext(cn)
+                                if cs2.strip() == vs.strip() and ce2.lower() in (".jpg", ".jpeg", ".png", ".webp", ".txt"):
+                                    csrc, cdst = os.path.join(vdir, cn), os.path.join(vdir, final_stem + ce2)
+                                    if os.path.isfile(csrc) and not os.path.exists(cdst):
+                                        try:
+                                            os.rename(csrc, cdst)
+                                            moves.append((csrc, cdst))
+                                        except OSError:
+                                            pass
+                        except OSError:
+                            pass
+                    break
     return moves
 
 
