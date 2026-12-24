@@ -54,6 +54,7 @@ def configured_cq(cq: int | None = None) -> int:
 FILTER = ("[0:v]scale=1080:-2:flags=bicubic,"
           "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
 _NOWIN = 0x08000000 if os.name == "nt" else 0
+_LOW_PRIO = (_NOWIN | 0x00004000) if os.name == "nt" else 0
 _GPU_MODE_CACHE: dict[str, str] = {}
 _GPU_CACHE_LOCK = threading.Lock()
 
@@ -77,7 +78,7 @@ def probe(path: str, ffmpeg: str = "") -> dict:
     txt = ""
     for attempt in range(2):
         try:
-            p = subprocess.run([ff, "-hide_banner", "-i", path], capture_output=True, timeout=30, creationflags=_NOWIN)
+            p = subprocess.run([ff, "-hide_banner", "-i", path], capture_output=True, timeout=30, creationflags=_LOW_PRIO)
             txt = (p.stderr or b"").decode("utf-8", "replace")
         except (OSError, subprocess.SubprocessError):
             txt = ""

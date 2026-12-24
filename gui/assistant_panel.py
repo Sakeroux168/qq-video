@@ -930,6 +930,7 @@ class AssistantHub(QObject):
         self._live_lines: list[str] = []
         self._live_started_at: float = 0.0
         self._live_phase: dict = {"stage_idx": 1, "label": "准备中", "done": 0, "total": 0, "unit": "条"}
+        self._live_last_emit: float = 0.0
         self._active_tasks: dict[str, dict] = {}
         self._last_done: dict | None = None
         self._hb_tick: int = 0
@@ -957,6 +958,13 @@ class AssistantHub(QObject):
     def _task_listener(self, ev: dict):
         if self._live_active:
             self._task_event_sig.emit(dict(ev))
+
+    def _emit_live(self, force: bool = False):
+        """高并发阶段（12 路检查 / 18 路转竖屏）事件极密，250ms 合并节流，防止主线程被 UI 信号打满卡顿。"""
+        now = time.monotonic()
+        if force or (now - self._live_last_emit) >= 0.25:
+            self._live_last_emit = now
+            self.live_changed.emit(self.live_info())
 
     def _on_hb_second(self):
         if not self._live_active:
@@ -1025,7 +1033,8 @@ class AssistantHub(QObject):
                 "summary": str(ev.get("summary") or "已完成"),
                 "at": now,
             }
-        self.live_changed.emit(self.live_info())
+        force_e = (op == "reset") or (op == "done" and not self._active_tasks) or (op == "phase" and self._live_phase.get("done") == self._live_phase.get("total"))
+        self._emit_live(force=force_e)
 
     def _stage_from_text(self, text: str) -> int:
         for ch, idx in _STAGE_MAP.items():
@@ -1050,7 +1059,7 @@ class AssistantHub(QObject):
             al.append(line)
             if len(al) > 60:
                 self._acc_logs[acc] = al[-60:]
-        self.live_changed.emit(self.live_info())
+        self._emit_live(force=False)
 
     def _on_acc_event(self, ev: dict):
         if not isinstance(ev, dict):
@@ -1095,7 +1104,7 @@ class AssistantHub(QObject):
             if st_i:
                 self._live_stage = st_i
             self._live_headline = text
-            self.live_changed.emit(self.live_info())
+            self._emit_live(force=False)
 
     def concurrency_label(self) -> str:
         try:
@@ -2147,7 +2156,10 @@ class _BoardLiveBanner(QFrame):
         self.lab_parallel.setText(f"{n_tasks} 条并行" if n_tasks > 1 else ("1 条进行中" if n_tasks == 1 else "切换中"))
         self.lab_idle_task.setVisible(n_tasks == 0)
         self._render_task_slots()
-        self.retheme()
+        sig = (id(TH.cur()), self._stage, len(self._task_slots), tuple(s["tone"] for s in self._task_slots))
+        if getattr(self, "_retheme_sig", None) != sig:
+            self._retheme_sig = sig
+            self.retheme()
 
     def retheme(self):
         t = TH.cur()

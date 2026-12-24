@@ -878,6 +878,9 @@ def _clean_emptied_dirs(st, pub_dirs: dict[str, dict]) -> list[str]:
     return removed
 
 
+_LOCAL_CHK_FF_SEM = threading.Semaphore(2)
+
+
 def _check_video_issues(
     v: apisrc.ApiVideo,
     st,
@@ -889,9 +892,15 @@ def _check_video_issues(
 ) -> tuple[dict, list[str], bool, dict | None]:
     """对单条视频执行检查（严格按设置 6 项开关）。
     返回 (checks_dict, blocking_reasons, needs_vertical, outro_cut_plan)。
-    横屏/偏方、话题格式、可安全剪切的头像片尾卡片都会走自动修复，不放进 blocking_reasons。"""
+    横屏/偏方、话题格式、可安全剪切的头像片尾卡片都会走自动修复，不放进 blocking_reasons。
+    2026-12-24: 所有落在本机跑的 FFmpeg 检查均经 _LOCAL_CHK_FF_SEM(2) 限流，防止 12 路并发把主机 CPU/SMB 打满卡死；
+    派给远程 5 台子端和问阿里百炼的 IO 依然全并发不阻塞。"""
     check_one_fn = deps.get("check_one_fn", checks.check_one)
-    c = check_one_fn(v, words, ff)
+    if check_one_fn is checks.check_one:
+        with _LOCAL_CHK_FF_SEM:
+            c = check_one_fn(v, words, ff)
+    else:
+        c = check_one_fn(v, words, ff)
     v.checks = c
     reasons: list[str] = []
 
@@ -931,7 +940,11 @@ def _check_video_issues(
         if s_res is None:
             s_fn = deps.get("sharp_check_fn", sharp.check)
             try:
-                s_res = sharp.STORE.put(v.path, s_fn(v.path, ff))
+                if s_fn is sharp.check:
+                    with _LOCAL_CHK_FF_SEM:
+                        s_res = sharp.STORE.put(v.path, s_fn(v.path, ff))
+                else:
+                    s_res = sharp.STORE.put(v.path, s_fn(v.path, ff))
             except Exception:
                 s_res = None
         if s_res and sharp.flagged(s_res):
@@ -957,6 +970,9 @@ def _check_video_issues(
                             pre_c = None
                 if cr_fn is cropcheck.check and pre_c is not None:
                     cr_res = wmstore.CROP.put(v.path, cropcheck.check(v.path, ff, float(c.get("dur") or 0) or 1.0, aiconf.vision(st), pre_frames=pre_c))
+                elif cr_fn is cropcheck.check:
+                    with _LOCAL_CHK_FF_SEM:
+                        cr_res = wmstore.CROP.put(v.path, cr_fn(v.path, aiconf.vision(st), ff))
                 else:
                     cr_res = wmstore.CROP.put(v.path, cr_fn(v.path, aiconf.vision(st), ff))
             except Exception:
@@ -984,6 +1000,9 @@ def _check_video_issues(
                             pre_o = None
                 if ou_fn is outrocheck.check and pre_o is not None:
                     ou_res = wmstore.OUTRO.put(v.path, outrocheck.check(v.path, ff, float(c.get("dur") or 0) or 1.0, aiconf.vision(st), pre_frames=pre_o))
+                elif ou_fn is outrocheck.check:
+                    with _LOCAL_CHK_FF_SEM:
+                        ou_res = wmstore.OUTRO.put(v.path, ou_fn(v.path, aiconf.vision(st), ff))
                 else:
                     ou_res = wmstore.OUTRO.put(v.path, ou_fn(v.path, aiconf.vision(st), ff))
             except Exception:
@@ -1020,6 +1039,9 @@ def _check_video_issues(
                             rem_au = None
                 if rem_au is not None:
                     au_res = audiocheck.STORE.put(v.path, rem_au)
+                elif au_fn is audiocheck.check:
+                    with _LOCAL_CHK_FF_SEM:
+                        au_res = audiocheck.STORE.put(v.path, au_fn(v.path, ff, has_audio=c.get("has_audio"), dur=c.get("dur")))
                 else:
                     au_res = audiocheck.STORE.put(v.path, au_fn(v.path, ff, has_audio=c.get("has_audio"), dur=c.get("dur")))
             except Exception:
@@ -1972,7 +1994,7 @@ def _run_impl(
     _whub_chk0 = deps.get("worker_hub") or worker_hub.active_hub()
     _rem_chk_cap = _whub_chk0.remote_check_capacity() if _whub_chk0 is not None else 0
     _chk_cap_cfg = deps.get("check_workers")
-    chk_workers = max(1, int(_chk_cap_cfg)) if _chk_cap_cfg is not None else min(max(4, 3 + _rem_chk_cap), 16)
+    chk_workers = max(1, int(_chk_cap_cfg)) if _chk_cap_cfg is not None else min(max(3, _rem_chk_cap), 12)
     chk_results: list[tuple[dict, list[str], bool, dict | None] | None] = [None] * len(cand_vs)
     chk_lock = threading.Lock()
     chk_done = [0]
