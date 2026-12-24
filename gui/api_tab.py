@@ -3222,7 +3222,10 @@ class ApiTab(QWidget):
                     k = done[0]
                 if not deep and (k % 10 == 0 or k == len(vs)):
                     emit(PROGRESS, f"检查中 {k}/{len(vs)}…")
-            with ThreadPoolExecutor(4) as ex:            # 4 条一起读(网络盘上一条条读太慢)
+            from qe import worker_hub as _wh_chk
+            _h_chk = _wh_chk.active_hub()
+            _chk_par = min(max(4, 3 + (_h_chk.remote_check_capacity() if _h_chk is not None else 0)), 12)
+            with ThreadPoolExecutor(_chk_par) as ex:     # 按在线子端检查槽位动态放开并发(4~12 路)
                 list(ex.map(one, vs))
             if stopped():
                 return "检查停下了"

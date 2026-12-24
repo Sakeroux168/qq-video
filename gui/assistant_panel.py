@@ -1965,7 +1965,8 @@ class _BoardLiveBanner(QFrame):
         ll.addStretch(1)
         split.addWidget(self.left_pane, 4)
 
-        # 右栏：并发活跃视频胶囊（最多 3 条 + 溢出提示）
+        # 右栏：并发活跃视频胶囊（默认展示前 3 条，点击「+ 另有 N 条并发处理中」可展开看全部）
+        self._tasks_expanded = False
         self.right_pane = QFrame()
         self.right_pane.setObjectName("apHbRight")
         rl = QVBoxLayout(self.right_pane)
@@ -1980,7 +1981,41 @@ class _BoardLiveBanner(QFrame):
         rh.addWidget(self.lab_parallel, 0)
         rl.addLayout(rh)
 
-        for _ in range(3):
+        self._tasks_scroll = QScrollArea()
+        self._tasks_scroll.setWidgetResizable(True)
+        self._tasks_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._tasks_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._tasks_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._tasks_scroll.setStyleSheet("QScrollArea { background:transparent; border:none; }")
+        self._tasks_box = QWidget()
+        self._tasks_box.setStyleSheet("background:transparent;")
+        self._tasks_lay = QVBoxLayout(self._tasks_box)
+        self._tasks_lay.setContentsMargins(0, 0, 0, 0)
+        self._tasks_lay.setSpacing(5)
+        self._tasks_scroll.setWidget(self._tasks_box)
+        rl.addWidget(self._tasks_scroll)
+
+        self._ensure_task_slots(3)
+
+        self.lab_idle_task = QLabel("正在衔接下一阶段任务…")
+        rl.addWidget(self.lab_idle_task)
+        self.lab_more_tasks = QPushButton("")
+        self.lab_more_tasks.setFlat(True)
+        self.lab_more_tasks.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lab_more_tasks.setToolTip("点击展开或收起全部并发处理中的视频")
+        self.lab_more_tasks.clicked.connect(self._toggle_tasks_expanded)
+        self.lab_more_tasks.hide()
+        rl.addWidget(self.lab_more_tasks)
+        rl.addStretch(1)
+        split.addWidget(self.right_pane, 7)
+
+        v.addLayout(split)
+        self.hide()
+        self.retheme()
+
+    def _ensure_task_slots(self, count: int):
+        need = min(max(3, int(count)), 24)
+        while len(self._task_slots) < need:
             pill = QFrame()
             pill.setObjectName("apHbPill")
             pv = QVBoxLayout(pill)
@@ -2003,23 +2038,65 @@ class _BoardLiveBanner(QFrame):
             pb.setFixedHeight(3)
             pv.addWidget(pb)
             pill.hide()
-            rl.addWidget(pill)
+            self._tasks_lay.addWidget(pill)
             self._task_slots.append({
                 "frame": pill, "stage": lb_stg, "title": lb_ttl, "metric": lb_met,
                 "bar": pb, "tone": "acc",
             })
 
-        self.lab_idle_task = QLabel("正在衔接下一阶段任务…")
-        rl.addWidget(self.lab_idle_task)
-        self.lab_more_tasks = QLabel("")
-        self.lab_more_tasks.hide()
-        rl.addWidget(self.lab_more_tasks)
-        rl.addStretch(1)
-        split.addWidget(self.right_pane, 7)
-
-        v.addLayout(split)
-        self.hide()
+    def _toggle_tasks_expanded(self):
+        self._tasks_expanded = not self._tasks_expanded
+        self._render_task_slots()
         self.retheme()
+
+    def _render_task_slots(self):
+        tasks = self._last_tasks
+        n_tasks = len(tasks)
+        if n_tasks <= 3 and self._tasks_expanded:
+            self._tasks_expanded = False
+        show_n = min(n_tasks, 24) if self._tasks_expanded else min(n_tasks, 3)
+        self._ensure_task_slots(show_n)
+        self._tasks_scroll.setVisible(n_tasks > 0)
+        if show_n > 0:
+            # 折叠时紧凑贴合 1~3 条；展开时最多展示 ~6 条高度（240px），超出可平滑滚动不撑爆看板
+            row_h = 36
+            h_want = min(240, show_n * row_h + max(0, show_n - 1) * 5 + 4) if self._tasks_expanded else (show_n * row_h + max(0, show_n - 1) * 5 + 4)
+            self._tasks_scroll.setFixedHeight(h_want)
+        for idx, slot in enumerate(self._task_slots):
+            if idx < show_n:
+                tk = tasks[idx]
+                el_s = _fmt_mmss(int(tk.get("elapsed_sec") or 0))
+                met = str(tk.get("metric") or "").strip()
+                acc_short = str(tk.get("account") or "")
+                if len(acc_short) > 6:
+                    acc_short = acc_short[:6]
+                ttl_s = str(tk.get("title") or "")
+                if len(ttl_s) > 18:
+                    ttl_s = ttl_s[:18] + "…"
+                slot["tone"] = str(tk.get("tone") or "acc")
+                slot["stage"].setText(f"● {tk.get('stage') or '处理中'}")
+                slot["title"].setText(f"[{acc_short}] 《{ttl_s}》" if acc_short else f"《{ttl_s}》")
+                slot["metric"].setText(f"{el_s} · {met}" if met else el_s)
+                pct = tk.get("pct")
+                if pct is not None:
+                    slot["bar"].setRange(0, 100)
+                    slot["bar"].setValue(max(0, min(100, int(pct))))
+                    slot["bar"].show()
+                else:
+                    slot["bar"].hide()
+                slot["frame"].show()
+            else:
+                slot["frame"].hide()
+
+        if n_tasks > 3:
+            if self._tasks_expanded:
+                tail = f"（仅展示前 24 条）" if n_tasks > 24 else ""
+                self.lab_more_tasks.setText(f"▴ 收起，只看前 3 条（当前已展开全部 {n_tasks} 条{tail}）")
+            else:
+                self.lab_more_tasks.setText(f"+ 另有 {n_tasks - 3} 条视频并发处理中（点击展开全部 {n_tasks} 条）▾")
+            self.lab_more_tasks.show()
+        else:
+            self.lab_more_tasks.hide()
 
     def update_state(self, info: dict):
         active = bool((info or {}).get("active"))
@@ -2063,44 +2140,13 @@ class _BoardLiveBanner(QFrame):
         else:
             self.lab_feed.setText(lines[-1] if lines else "正在启动，马上输出实时步骤…")
 
-        # 右栏：并发活跃视频胶囊（显示真实 MB / 时长 / 秒数物理量度）
+        # 右栏：并发活跃视频胶囊（显示真实 MB / 时长 / 秒数物理量度，支持点击展开全部）
         tasks = list(info.get("tasks") or [])
         self._last_tasks = tasks
         n_tasks = len(tasks)
         self.lab_parallel.setText(f"{n_tasks} 条并行" if n_tasks > 1 else ("1 条进行中" if n_tasks == 1 else "切换中"))
         self.lab_idle_task.setVisible(n_tasks == 0)
-        for idx, slot in enumerate(self._task_slots):
-            if idx < n_tasks:
-                tk = tasks[idx]
-                el_s = _fmt_mmss(int(tk.get("elapsed_sec") or 0))
-                met = str(tk.get("metric") or "").strip()
-                acc_short = str(tk.get("account") or "")
-                if len(acc_short) > 6:
-                    acc_short = acc_short[:6]
-                ttl_s = str(tk.get("title") or "")
-                if len(ttl_s) > 18:
-                    ttl_s = ttl_s[:18] + "…"
-                slot["tone"] = str(tk.get("tone") or "acc")
-                slot["stage"].setText(f"● {tk.get('stage') or '处理中'}")
-                slot["title"].setText(f"[{acc_short}] 《{ttl_s}》" if acc_short else f"《{ttl_s}》")
-                slot["metric"].setText(f"{el_s} · {met}" if met else el_s)
-                pct = tk.get("pct")
-                if pct is not None:
-                    slot["bar"].setRange(0, 100)
-                    slot["bar"].setValue(max(0, min(100, int(pct))))
-                    slot["bar"].show()
-                else:
-                    slot["bar"].hide()
-                slot["frame"].show()
-            else:
-                slot["frame"].hide()
-
-        if n_tasks > 3:
-            self.lab_more_tasks.setText(f"+ 另有 {n_tasks - 3} 条视频并发处理中…")
-            self.lab_more_tasks.show()
-        else:
-            self.lab_more_tasks.hide()
-
+        self._render_task_slots()
         self.retheme()
 
     def retheme(self):
@@ -2132,7 +2178,11 @@ class _BoardLiveBanner(QFrame):
             f"background:{t['acc_bg']}; color:{t['acc']}; border:none; border-radius:6px; padding:1px 7px; font-size:10px; font-weight:bold;"
         )
         self.lab_idle_task.setStyleSheet(f"color:{t['dim']}; font-size:11px; padding:6px 2px; border:none; background:transparent;")
-        self.lab_more_tasks.setStyleSheet(f"color:{t['mu']}; font-size:10px; border:none; background:transparent;")
+        self.lab_more_tasks.setStyleSheet(
+            f"QPushButton {{ text-align:left; color:{t['acc']}; font-size:11px; font-weight:bold;"
+            f" border:none; background:transparent; padding:2px 4px; border-radius:5px; }}"
+            f"QPushButton:hover {{ background:{t['acc_bg']}; }}"
+        )
 
         tones = {
             "acc": (t["acc"], t["acc_bg"]),

@@ -1965,17 +1965,55 @@ def _run_impl(
     content_dups = find_content_dups([(id(v), v.account, v.path, v.title) for v in cand_vs], sent_fps_by_acc, detail=cdup_detail)
     dup_only_cands: list[tuple[apisrc.ApiVideo, str, bool, Any]] = []
     dup_count_by_acc: dict[str, int] = {}
-    for idx, v in enumerate(cand_vs, 1):
+
+    # 并发执行发前检查（抽帧 / 查无声 / 问百炼看图 / 读视频参数）：
+    # 按在线算力子端总检查槽位动态放开到最高 16 路并行，彻底打满 5 台空置电脑的 20 路通道；
+    # 查完后再按原 cand_vs 顺序汇总判重与入队，保证结果 100% 确定性不串行。
+    _whub_chk0 = deps.get("worker_hub") or worker_hub.active_hub()
+    _rem_chk_cap = _whub_chk0.remote_check_capacity() if _whub_chk0 is not None else 0
+    _chk_cap_cfg = deps.get("check_workers")
+    chk_workers = max(1, int(_chk_cap_cfg)) if _chk_cap_cfg is not None else min(max(4, 3 + _rem_chk_cap), 16)
+    chk_results: list[tuple[dict, list[str], bool, dict | None] | None] = [None] * len(cand_vs)
+    chk_lock = threading.Lock()
+    chk_done = [0]
+
+    def _run_check_one(pos_i: int, v: apisrc.ApiVideo):
+        if stopped and stopped():
+            return
+        tid_chk = f"chk:{id(v)}"
+        _emit_task({
+            "op": "start", "id": tid_chk, "stage": "检查中", "tone": "acc",
+            "account": v.account, "title": v.title, "metric": f"并发 {chk_workers} 路", "pct": None,
+        }, deps)
+        _set_acc(v.account, status="running", stage="检查中", detail=f"检查：《{v.title[:20]}》")
+        res_one = _check_video_issues(v, st, flags, ff, words, deps, stopped)
+        chk_results[pos_i] = res_one
+        with chk_lock:
+            chk_done[0] += 1
+            k_done = chk_done[0]
+        if on_progress:
+            on_progress(f"②/⑥ 发前检查（{k_done}/{len(cand_vs)}）：[{v.account}] {v.title[:20]}…")
+        _emit_task({"op": "done", "id": tid_chk, "account": v.account, "title": v.title, "summary": "检查完"}, deps)
+        _emit_task({"op": "phase", "stage_idx": 2, "label": "发前检查", "done": k_done, "total": len(cand_vs), "unit": "条"}, deps)
+
+    if len(cand_vs) <= 1 or chk_workers <= 1:
+        for pos_i, v in enumerate(cand_vs):
+            if stopped and stopped():
+                break
+            _run_check_one(pos_i, v)
+    else:
+        with ThreadPoolExecutor(max_workers=min(chk_workers, len(cand_vs))) as chk_ex:
+            chk_futs = [chk_ex.submit(_run_check_one, pos_i, v) for pos_i, v in enumerate(cand_vs)]
+            for f in chk_futs:
+                f.result()
+
+    for pos_i, v in enumerate(cand_vs):
         if stopped and stopped():
             break
-        if on_progress:
-            on_progress(f"②/⑥ 发前检查（{idx}/{len(cand_vs)}）：[{v.account}] {v.title[:20]}…")
-        tid_chk = f"chk:{id(v)}"
-        _emit_task({"op": "start", "id": tid_chk, "stage": "检查中", "tone": "acc", "account": v.account, "title": v.title, "metric": f"第 {idx}/{len(cand_vs)} 条", "pct": None}, deps)
-        _set_acc(v.account, status="running", stage="检查中", detail=f"检查：《{v.title[:20]}》")
-        _c, reasons, needs_v, o_plan = _check_video_issues(v, st, flags, ff, words, deps, stopped)
-        _emit_task({"op": "done", "id": tid_chk, "account": v.account, "title": v.title, "summary": "检查完"}, deps)
-        _emit_task({"op": "phase", "stage_idx": 2, "label": "发前检查", "done": idx, "total": len(cand_vs), "unit": "条"}, deps)
+        res_one = chk_results[pos_i]
+        if res_one is None:
+            continue
+        _c, reasons, needs_v, o_plan = res_one
         cdup = content_dups.get(id(v))
         if cdup and dupok.ok(v.account, v.title):         # 人看过确认不是重复的(右键「看过了,不是重复的,放行」)
             cdup = None

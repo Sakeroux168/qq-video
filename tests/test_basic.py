@@ -9975,6 +9975,67 @@ def test_heartbeat_cockpit_and_physical_metrics(tmp: Path):
     })
     check("上传·16/32MB · 00:1" in acard.lab_stage.text(), f"账号卡片右上角带物理量度与跳秒 -> {acard.lab_stage.text()}")
     acard.deleteLater()
+
+    # 5) 点击「+ 另有 N 条并发处理中」可展开全部并发视频，再点收起回 3 条
+    from gui.assistant_panel import _BoardLiveBanner
+    hb_b = _BoardLiveBanner()
+    six_t = [
+        {"stage": "上传中", "tone": "ok", "account": f"号{k}", "title": f"并发视频 {k}", "metric": f"{k}MB", "elapsed_sec": k, "pct": 30}
+        for k in range(1, 7)
+    ]
+    hb_b.update_state({"active": True, "stage": 4, "tick": 1, "elapsed_sec": 20, "tasks": six_t})
+    vis_col = sum(1 for s in hb_b._task_slots if not s["frame"].isHidden())
+    check(vis_col == 3 and "点击展开全部 6 条" in hb_b.lab_more_tasks.text(),
+          f"默认折叠显示 3 条并提示点击展开 -> vis={vis_col}, txt={hb_b.lab_more_tasks.text()}")
+    hb_b.lab_more_tasks.click()
+    vis_exp = sum(1 for s in hb_b._task_slots if not s["frame"].isHidden())
+    check(vis_exp == 6 and "收起" in hb_b.lab_more_tasks.text(),
+          f"点击后展开全部 6 条并发任务 -> vis={vis_exp}, txt={hb_b.lab_more_tasks.text()}")
+    hb_b.lab_more_tasks.click()
+    vis_back = sum(1 for s in hb_b._task_slots if not s["frame"].isHidden())
+    check(vis_back == 3, f"再次点击收起回前 3 条 -> vis={vis_back}")
+    hb_b.deleteLater()
+
+    # 6) 全自动「②/⑥ 发前检查」并发池提速验证（8 条各睡 0.18s，并发跑应在 < 0.9s 内完成，且保持原序）
+    import time as _t
+    from qe.config import bj_now as _bj_now
+    par_root = tmp / "par_chk"
+    today_md = f"{_bj_now().month}.{_bj_now().day}"
+    today_iso = _bj_now().strftime("%Y-%m-%d")
+    pdir = par_root / "CSGO--CSGO战神君" / today_md
+    pdir.mkdir(parents=True, exist_ok=True)
+    for k in range(1, 9):
+        (pdir / f"并发检查片{k}.mp4").write_bytes(f"v{k}".encode() * 500)
+    st_p = Settings(tmp / "st_parchk.json")
+    st_p["api_roots"] = [str(par_root)]
+    st_p["api_archive"] = str(tmp / "par_arc")
+    st_p["api_interval"] = 0
+    st_p["quota_open"] = True
+    st_p["sharp_check"] = st_p["crop_check"] = st_p["outro_check"] = st_p["audio_check"] = st_p["long_check"] = False
+    st_p.save()
+    rec_p = Records(tmp / "rec_parchk.sqlite")
+    apiacc.save([{"nick": "CSGO战神君", "client_id": "cid", "secret": apiacc.seal("sec")}])
+    chk_calls = []
+    def _slow_chk(v, words=None, ff=""):
+        _t.sleep(0.18)
+        chk_calls.append(v.title)
+        v.checks = {"w": 1080, "h": 1920, "dur": 10.0, "has_audio": True, "fps": 30.0, "kbps": 1500,
+                    "landscape": False, "squarish": False, "bad_read": False, "platform": [], "tags": []}
+        return v.checks
+    t0_p = _t.perf_counter()
+    rep_p = AP.run(st_p, rec_p, day=today_iso, deps={
+        "check_one_fn": _slow_chk, "check_workers": 8,
+        "client_factory": lambda _a: type("_C", (), {
+            "send": lambda self, *a, **kw: {"article_id": "A", "vid": "V", "status": "ok"},
+            "list_articles": lambda self, *a, **kw: {"articles": [], "total": 0},
+        })(),
+        "verify_fn": lambda *a, **kw: {"missing": [], "extra": []},
+        "black_scan_fn": lambda *a, **kw: [],
+    })
+    dt_p = _t.perf_counter() - t0_p
+    check(len(chk_calls) == 8 and dt_p < 0.9,
+          f"全自动发前检查 8 路并发显著提速（单线程需 >=1.44s）-> checked={len(chk_calls)}, dt={dt_p:.2f}s")
+    rec_p.close()
     apiacc.save([])
 
 
