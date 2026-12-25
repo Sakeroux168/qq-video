@@ -446,15 +446,16 @@ class Records:
             return [dict(r) for r in self.conn.execute(
                 "SELECT * FROM posts WHERE employee='接口' AND status IN ('发布中','结果不明') ORDER BY id")]
 
-    def resolve_unsure(self, path: str, sent: bool) -> int:
-        """人去后台看过了:发了 → 已发;没发 → 没发成(能再发)。"""
+    def resolve_unsure(self, path: str, sent: bool, note_tag: str = "(人去后台确认过)") -> int:
+        """人或 AI 助手去后台看过了:发了 → 已发;没发 → 没发成(能再发)。"""
+        tag = str(note_tag or "(人去后台确认过)")
         with _LOCK:
             self._fill()
             cur = self.conn.execute(
                 "UPDATE posts SET status=?, published_at=CASE WHEN ?='已发' THEN COALESCE(NULLIF(published_at, ''), NULLIF(prepared_at, ''), ?) "
                 "ELSE published_at END, "
-                "note=note || '(人去后台确认过)', sync_rev=? WHERE pkey=? AND status IN ('发布中','结果不明')",
-                ("已发" if sent else "没发成", "已发" if sent else "", bj_str(), self._next_rev(), pkey(path)))
+                "note=note || ?, sync_rev=? WHERE pkey=? AND status IN ('发布中','结果不明')",
+                ("已发" if sent else "没发成", "已发" if sent else "", bj_str(), tag, self._next_rev(), pkey(path)))
             self.conn.commit()
             return cur.rowcount
 

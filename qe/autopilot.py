@@ -379,6 +379,7 @@ class WatchState:
     waiting_summary: list[dict[str, Any]] = field(default_factory=list)
     undated_summary: list[dict[str, Any]] = field(default_factory=list)
     batch_game_blocks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    unsure_retries: dict[str, int] = field(default_factory=dict)
     recent_notes: list[str] = field(default_factory=list)
 
     def skip_account(self, nick: str, on: bool = True) -> None:
@@ -1781,6 +1782,152 @@ def run(
             pass
 
 
+def reconcile_unsure_rows(
+    st,
+    rec,
+    accs_list: list[dict[str, Any]],
+    day_iso: str,
+    *,
+    watch: WatchState | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    stopped: Callable[[], bool] | None = None,
+    deps: dict | None = None,
+    max_auto_retries: int = 2,
+) -> dict[str, list[dict[str, Any]]]:
+    """自动核查本机范围内今天的「结果不明 / 发布中」视频：
+    - 去企鹅号后台查（含 加工中 / 审核中 / 已发布 / 定时发布）：
+      * 查到在后台 → 自动补记「已发」，若原视频还在素材夹一并归档（绝不重发）；
+      * 后台查无此条（实时网页满 3 分钟 / 接口已同步更新视频且满 5 分钟 / 满 15 分钟）→
+        自动把状态改成「没发成」解锁并放回本轮队列自动重发（同一视频最多自动重发 2 次防死循环）；
+      * 后台显示审核不通过/已删除 → 留痕提醒，不盲目重发；
+      * 刚发不久暂未见 → 留待下轮巡检继续核查。"""
+    from . import unsure
+    deps = deps or {}
+    out: dict[str, list[dict[str, Any]]] = {
+        "found_on": [], "requeued": [], "rejected": [], "waiting": [], "errors": [],
+    }
+    if not hasattr(rec, "unsure_paths"):
+        return out
+    try:
+        rows = list(rec.unsure_paths() or [])
+    except Exception:
+        return out
+    if not rows:
+        return out
+
+    accs_by_nick = {str(a.get("nick") or "").strip(): a for a in (accs_list or []) if a.get("nick")}
+    if not accs_by_nick:
+        return out
+
+    now_dt = deps.get("now_dt_fn")() if deps.get("now_dt_fn") else bj_now().replace(tzinfo=None)
+    make_client = deps.get("make_client") or (lambda a: omapi.Client(a["client_id"], apiacc.unseal(a["secret"])))
+    probe_fn = deps.get("unsure_probe_fn")
+    clients: dict[str, Any] = {}
+
+    for r in rows:
+        if stopped and stopped():
+            break
+        nick = str(r.get("account") or "").strip()
+        acc = accs_by_nick.get(nick)
+        if not acc:
+            continue
+        # 只自动接手近 24 小时内（或属于今天）的「结果不明」，不擅动陈年旧账
+        prep_s = str(r.get("prepared_at") or r.get("published_at") or "")
+        age_m = unsure.elapsed_min(r, now_dt)
+        if not prep_s.startswith(day_iso) and age_m > 24 * 60:
+            continue
+        path = str(r.get("path") or "").strip()
+        title = str(r.get("title") or "").strip()
+        pk = pkey(path) if path else ""
+
+        if on_progress:
+            on_progress(f"正在去企鹅号后台核查「结果不明」：[{nick}] 《{title[:18]}》…")
+
+        try:
+            if probe_fn is not None:
+                res = probe_fn(acc, r, now_dt)
+            else:
+                if nick not in clients:
+                    if not acc.get("client_id") or not acc.get("secret"):
+                        continue
+                    clients[nick] = make_client(acc)
+                res = unsure.probe_status(clients[nick], r, nick=nick, now=now_dt)
+        except Exception as e:
+            out["errors"].append({"account": nick, "title": title, "path": path, "error": str(e)[:80]})
+            continue
+
+        outcome = str((res or {}).get("outcome") or "error")
+        if outcome == "found_on":
+            try:
+                rec.resolve_found(
+                    int(r["id"]),
+                    str(res.get("pub_time") or ""),
+                    str(res.get("aid") or ""),
+                    str(res.get("vid") or ""),
+                )
+            except Exception as e:
+                out["errors"].append({"account": nick, "title": title, "path": path, "error": str(e)[:80]})
+                continue
+            if path and os.path.isfile(path):
+                try:
+                    new_p = apisrc.move_published(path, apisrc.archive_dir(st, "", acc))
+                    if hasattr(rec, "mark_moved"):
+                        rec.mark_moved(int(r["id"]), new_p)
+                except OSError:
+                    pass
+            if watch is not None and pk:
+                watch.skipped_fingerprints.pop(pk, None)
+                watch.unsure_retries.pop(pk, None)
+            lbl = str(res.get("flag_label") or "已发布")
+            aplog.write(
+                "结果不明复查",
+                f"后台已找到（{lbl}），已自动补记已发并归档：《{title}》",
+                level="OK", account=nick, day_iso=day_iso,
+            )
+            out["found_on"].append({"account": nick, "title": title, "path": path, "flag": lbl})
+
+        elif outcome == "confirmed_missing":
+            note_cnt = str(r.get("note") or "").count(unsure.AUTO_RETRY_TAG)
+            mem_cnt = (watch.unsure_retries.get(pk, 0) if (watch is not None and pk) else 0)
+            tried = max(note_cnt, mem_cnt)
+            if tried >= max_auto_retries:
+                aplog.write(
+                    "结果不明复查",
+                    f"已自动复查重发 {tried} 次仍结果不明，暂不再自动重试（请人工核对）：《{title}》",
+                    level="WARN", account=nick, day_iso=day_iso,
+                )
+                out["errors"].append({"account": nick, "title": title, "path": path, "error": f"已自动重发 {tried} 次仍结果不明"})
+                continue
+            if path:
+                try:
+                    rec.resolve_unsure(path, sent=False, note_tag=unsure.AUTO_RETRY_TAG)
+                except TypeError:
+                    rec.resolve_unsure(path, sent=False)
+                if watch is not None and pk:
+                    watch.skipped_fingerprints.pop(pk, None)
+                    watch.unsure_retries[pk] = tried + 1
+            rsn = str(res.get("reason") or "后台查无此条")
+            aplog.write(
+                "结果不明复查",
+                f"{rsn}，已自动解锁并放回队列重新发布：《{title}》",
+                level="INFO", account=nick, day_iso=day_iso,
+            )
+            out["requeued"].append({"account": nick, "title": title, "path": path, "reason": rsn})
+
+        elif outcome == "found_rejected":
+            rsn = str(res.get("reason") or "后台审核不通过/已删除")
+            aplog.write("结果不明复查", f"{rsn}：《{title}》", level="WARN", account=nick, day_iso=day_iso)
+            out["rejected"].append({"account": nick, "title": title, "path": path, "reason": rsn})
+
+        elif outcome == "wait":
+            out["waiting"].append({"account": nick, "title": title, "path": path, "reason": str(res.get("reason") or "")})
+
+        else:
+            out["errors"].append({"account": nick, "title": title, "path": path, "error": str(res.get("reason") or "查询失败")})
+
+    return out
+
+
 def _run_impl(
     st,
     rec,
@@ -1805,6 +1952,15 @@ def _run_impl(
 
     if on_progress:
         on_progress("①/⑥ 正在扫描今日 16 个号目录与规定条数…")
+    accs_list = [a for a in _load_enabled_api_accounts(deps) if _match_nick_filter(str(a.get("nick") or ""), accounts)]
+    accs_by_nick = {str(a.get("nick") or ""): a for a in accs_list}
+    if explicit_videos is None:
+        from .assistant import parse_day as _parse_day
+        _day_pre = _parse_day(day, deps.get("today_fn"))
+        reconcile_unsure_rows(
+            st, rec, accs_list, _day_pre,
+            watch=watch, on_progress=on_progress, stopped=stopped, deps=deps,
+        )
     prep = prepare(st, rec, day=day, accounts=accounts, deps=deps)
     day_iso, md = prep["day_iso"], prep["md"]
     aplog.prune_old()
@@ -1813,9 +1969,6 @@ def _run_impl(
         f"开始全自动批次（{md}，已开检查：{'·'.join(chk['enabled']) or '无'}）",
         level="INFO", day_iso=day_iso,
     )
-
-    accs_list = [a for a in _load_enabled_api_accounts(deps) if _match_nick_filter(str(a.get("nick") or ""), accounts)]
-    accs_by_nick = {str(a.get("nick") or ""): a for a in accs_list}
 
     if explicit_videos is not None:
         cand_vs = list(explicit_videos)
@@ -3719,10 +3872,20 @@ def run_watch_tick(
 
     # 巡检前先同步另一台电脑的已发账本，保证配额与去重实时一致
     sharedsync.sync_from_shared(st, rec)
-    # 检查是否所有本机负责且有规定条数的账号都已发满
+    # 先去企鹅号后台核查本机范围内的「结果不明」视频：在审核/加工/已发的自动补记归档，查无此条的自动解锁重发
+    unsure_res = reconcile_unsure_rows(
+        st, rec, active_accs, watch.day_iso,
+        watch=watch, on_progress=on_progress, stopped=stopped, deps=deps,
+    )
+    # 检查是否所有本机负责且有规定条数的账号都已发满（若还有刚发不久待复查的「结果不明」，先不提前收工）
     sent_now = rec.sent_on(watch.day_iso)
     quota_accs = [a for a in active_accs if plan.quota_on(st, str(a.get("nick") or ""), watch.day_iso) > 0 and not plan.is_free(st, str(a.get("nick") or ""))]
-    if quota_accs and all(plan.left_today(rec, st, str(a.get("nick") or ""), day=watch.day_iso, sent=sent_now) == 0 for a in quota_accs):
+    if (
+        quota_accs
+        and not unsure_res["waiting"]
+        and not unsure_res["requeued"]
+        and all(plan.left_today(rec, st, str(a.get("nick") or ""), day=watch.day_iso, sent=sent_now) == 0 for a in quota_accs)
+    ):
         watch.active = False
         msg_full = "今日所有有规定条数的 16 个号已全部发满，自动收工 ✓"
         aplog.write("值守收工", msg_full, level="OK", day_iso=watch.day_iso)

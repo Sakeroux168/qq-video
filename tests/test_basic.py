@@ -12592,6 +12592,147 @@ def test_clean_vert_and_casual_leftovers(tmp: Path):
     rec.close()
 
 
+def test_unsure_auto_probe_and_republish(tmp: Path):
+    print("[AI 助手自动核查「结果不明」：在加工/审核/已发自动补记归档；后台查无此条自动解锁重发 + 防死循环]")
+    from datetime import datetime
+    from qe import apisrc, autopilot as AP, config as C, records as R, unsure
+
+    class _FakeCl:
+        def __init__(self, arts):
+            self._arts = arts
+        def list_articles(self, page=1, limit=10):
+            return {"articles": self._arts if page == 1 else []}
+
+    row_base = {
+        "id": 1, "account": "国漫趣谈", "title": "图图的小细节 #大耳朵图图",
+        "prepared_at": "2026-12-25 11:13:52", "note": "vid=v123;网络超时",
+    }
+    now_1m = datetime(2026, 12, 25, 11, 15, 0)
+    now_6m = datetime(2026, 12, 25, 11, 20, 0)
+    now_16m = datetime(2026, 12, 25, 11, 30, 0)
+
+    # 1) 不满 2 分钟先等
+    r_w1 = unsure.probe_status(_FakeCl([]), row_base, now=now_1m, use_web=False)
+    check(r_w1["outcome"] == "wait", f"刚发不到 2 分钟先等 -> {r_w1}")
+
+    # 2) 后台处于 加工中(10) / 审核中 -> found_on，绝不重发
+    r_proc = unsure.probe_status(
+        _FakeCl([{"article_id": "A1", "article_pub_flag": "10", "article_del_flag": "未删除",
+                  "article_pub_time": "2026-12-25 11:13:55", "article_title": "图图的小细节 #大耳朵图图",
+                  "article_video_info": {"vid": "v123"}}]),
+        row_base, now=now_6m, use_web=False,
+    )
+    check(r_proc["outcome"] == "found_on" and r_proc["flag_label"] == "加工中", f"加工中(10) 识别为 found_on -> {r_proc}")
+
+    r_rev = unsure.probe_status(
+        _FakeCl([{"article_id": "A2", "article_pub_flag": "审核中", "article_del_flag": "未删除",
+                  "article_pub_time": "2026-12-25 11:14:00", "article_title": "图图的小细节 #大耳朵图图",
+                  "article_video_info": {"vid": "v123"}}]),
+        row_base, now=now_6m, use_web=False,
+    )
+    check(r_rev["outcome"] == "found_on" and r_rev["flag_label"] == "审核中", f"审核中识别为 found_on -> {r_rev}")
+
+    # 3) 后台明确「发布失败」-> confirmed_missing；「审核不通过」-> found_rejected
+    r_fail = unsure.probe_status(
+        _FakeCl([{"article_id": "A3", "article_pub_flag": "发布失败", "article_del_flag": "未删除",
+                  "article_pub_time": "2026-12-25 11:14:00", "article_title": "图图的小细节 #大耳朵图图",
+                  "article_video_info": {"vid": "v123"}}]),
+        row_base, now=now_6m, use_web=False,
+    )
+    check(r_fail["outcome"] == "confirmed_missing", f"发布失败确认可重发 -> {r_fail}")
+
+    r_rej = unsure.probe_status(
+        _FakeCl([{"article_id": "A4", "article_pub_flag": "审核不通过", "article_del_flag": "未删除",
+                  "article_pub_time": "2026-12-25 11:14:00", "article_title": "图图的小细节 #大耳朵图图",
+                  "article_video_info": {"vid": "v123"}}]),
+        row_base, now=now_6m, use_web=False,
+    )
+    check(r_rej["outcome"] == "found_rejected", f"审核不通过归 found_rejected 不盲重发 -> {r_rej}")
+
+    # 4) 后台查无此条：6 分钟无更新文章先等；6 分钟且后台已同步出更新文章 -> confirmed_missing；满 15 分钟 -> confirmed_missing
+    r_no_sync = unsure.probe_status(
+        _FakeCl([{"article_id": "OLD", "article_pub_flag": "发布成功", "article_pub_time": "2026-12-25 11:10:00",
+                  "article_title": "早前的片", "article_video_info": {"vid": "v0"}}]),
+        row_base, now=now_6m, use_web=False,
+    )
+    check(r_no_sync["outcome"] == "wait", f"6分钟且无更新文章先等防误重发 -> {r_no_sync}")
+
+    r_synced = unsure.probe_status(
+        _FakeCl([{"article_id": "NEW", "article_pub_flag": "10", "article_pub_time": "2026-12-25 11:17:00",
+                  "article_title": "之后发的新片", "article_video_info": {"vid": "v999"}}]),
+        row_base, now=now_6m, use_web=False,
+    )
+    check(r_synced["outcome"] == "confirmed_missing", f"6分钟且后台已有更新视频 -> confirmed_missing -> {r_synced}")
+
+    r_16m = unsure.probe_status(_FakeCl([]), row_base, now=now_16m, use_web=False)
+    check(r_16m["outcome"] == "confirmed_missing", f"满 15 分钟后台仍无此条 -> confirmed_missing -> {r_16m}")
+
+    # 5) autopilot.reconcile_unsure_rows 端到端闭环：
+    #    - 片 A 在后台加工中 -> 自动改「已发」并归档挪走，绝不重发；
+    #    - 片 B 后台查无此条 -> 自动解锁为「没发成」，立刻被 _scan_smart_folders 捡回重发；
+    #    - 片 C 已自动重发 2 次 -> 触发上限不再死循环。
+    root = tmp / "unsure_auto_root"
+    d25 = root / "动漫视频" / "国漫趣谈" / "12.25"
+    d25.mkdir(parents=True)
+    va = d25 / "片A后台加工中.mp4"
+    vb = d25 / "片B真没发上.mp4"
+    vc = d25 / "片C重试达上限.mp4"
+    for p in (va, vb, vc):
+        p.write_bytes(b"vdata" * 200)
+
+    st = C.Settings(tmp / "unsure_auto_s.json")
+    st["api_roots"] = [str(root / "动漫视频")]
+    st["api_archive_root"] = str(tmp / "unsure_auto_arch")
+    st.save()
+    rec = R.Records(tmp / "unsure_auto_r.sqlite")
+    for title, p, note_extra in (
+        ("片A后台加工中", va, "vid=va1;超时"),
+        ("片B真没发上", vb, "vid=vb1;超时"),
+        ("片C重试达上限", vc, f"vid=vc1;{unsure.AUTO_RETRY_TAG}{unsure.AUTO_RETRY_TAG}"),
+    ):
+        av = apisrc.ApiVideo(path=str(p), title=title, account="国漫趣谈", date="12.25", folder=str(d25))
+        rec.api_result(av, "结果不明", note_extra)
+        # 把 prepared_at 设为 11:13:52
+        rec.conn.execute("UPDATE posts SET prepared_at='2026-12-25 11:13:52' WHERE pkey=?", (AP.pkey(str(p)),))
+    rec.conn.commit()
+
+    check(rec.blocked(str(va)) and rec.blocked(str(vb)) and rec.blocked(str(vc)), "初始 3 条结果不明均被 blocked 拦住")
+
+    def _fake_probe(_acc, row, _now):
+        t = row["title"]
+        if t == "片A后台加工中":
+            return {"outcome": "found_on", "flag_label": "加工中", "aid": "AID_A", "vid": "va1", "pub_time": "2026-12-25 11:14:00"}
+        return {"outcome": "confirmed_missing", "reason": "后台查无此条"}
+
+    accs = [{"nick": "国漫趣谈", "client_id": "c", "secret": "s"}]
+    watch = AP.WatchState(day_iso="2026-12-25", md="12.25", active=True)
+    res_rec = AP.reconcile_unsure_rows(
+        st, rec, accs, "2026-12-25", watch=watch,
+        deps={"unsure_probe_fn": _fake_probe, "now_dt_fn": lambda: now_16m},
+    )
+    check(
+        len(res_rec["found_on"]) == 1 and res_rec["found_on"][0]["title"] == "片A后台加工中"
+        and rec.status_of(str(va)) == "已发" and not va.exists(),
+        f"片A 后台加工中自动补记已发并归档 -> {res_rec}",
+    )
+    st_vb = rec.conn.execute("SELECT status FROM posts WHERE pkey=?", (AP.pkey(str(vb)),)).fetchone()[0]
+    check(
+        len(res_rec["requeued"]) == 1 and res_rec["requeued"][0]["title"] == "片B真没发上"
+        and st_vb == "没发成" and not rec.blocked(str(vb)),
+        f"片B 后台查无此条自动解锁为没发成 -> status={st_vb}, {res_rec}",
+    )
+    check(
+        rec.status_of(str(vc)) == "结果不明" and rec.blocked(str(vc)),
+        f"片C 已达 2 次上限停止自动重发防死循环 -> status={rec.status_of(str(vc))}",
+    )
+    scan_after = AP._scan_smart_folders(st, rec, accs, "12.25", "2026-12-25", watch=watch, check_stability=False)
+    check(
+        [v.title for v in scan_after["ready_videos"]] == ["片B真没发上"],
+        f"解锁后巡检立刻扫出片B准备重发（片A已归档、片C受上限保护） -> {[v.title for v in scan_after['ready_videos']]}",
+    )
+    rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -12729,6 +12870,7 @@ if __name__ == "__main__":
     test_casual_undated_folder_adoption(tmp)
     test_short_title_dup_rename_and_manual(tmp)
     test_clean_vert_and_casual_leftovers(tmp)
+    test_unsure_auto_probe_and_republish(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)
