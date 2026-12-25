@@ -325,6 +325,35 @@ def paired_orig(path: str) -> str:
     return fallback
 
 
+def paired_vert(path: str) -> str:
+    """若 path 位于外层目录，去同级「竖屏」子文件夹里找同名竖屏版；找不到返回 ""。"""
+    p = Path(path)
+    if p.parent.name == VERT_DIR:
+        return ""
+    vdir = p.parent / VERT_DIR
+    if not vdir.is_dir():
+        return ""
+    from .folders import VIDEO_EXTS
+    stem_l = p.stem.casefold()
+    stem_s = p.stem.strip().casefold()
+    fallback = ""
+    try:
+        for name in os.listdir(vdir):
+            st, ext = os.path.splitext(name)
+            if ext.lower() not in VIDEO_EXTS:
+                continue
+            full = vdir / name
+            if not full.is_file():
+                continue
+            if st.casefold() == stem_l:
+                return str(full)
+            if not fallback and st.strip().casefold() == stem_s:
+                fallback = str(full)
+    except OSError:
+        return ""
+    return fallback
+
+
 def to_vertical(path: str, ffmpeg: str = "", stop=None, keep_orig: bool = True,
                 on_progress=None, total_dur: float = 0.0, cq: int | None = None,
                 out_subdir: str = "") -> tuple[str, str]:

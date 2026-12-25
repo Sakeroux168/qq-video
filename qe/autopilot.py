@@ -2965,10 +2965,13 @@ def trash_issue_items(
             errors.append({"account": nick, "title": title, "error": "文件已不在原目录（可能已移走或已发）"})
             continue
         try:
+            pair_p = vertical.paired_orig(path) or vertical.paired_vert(path)
             covs = apicover.find_all(path)
             dsts = dupname.trash(path, covers=covs)
             if watch is not None:
                 watch.skipped_fingerprints.pop(pk, None)
+                if pair_p:
+                    watch.skipped_fingerprints.pop(pkey(pair_p), None)
             moved.append({"account": nick, "title": title, "old_path": path, "new_path": dsts[0] if dsts else ""})
             aplog.write("移重复删除", f"已移入「{dupname.TRASH}」：《{title}》", level="OK", account=nick, day_iso=day_iso)
         except Exception as e:
@@ -3478,14 +3481,60 @@ def move_to_game_account(
         dst_dir = os.path.join(base_dir, md)
         os.makedirs(dst_dir, exist_ok=True)
         try:
+            pair_orig = vertical.paired_orig(path)
+            pair_vert = vertical.paired_vert(path)
             covs = apicover.find_all(path)
-            new_p = plan.move_noclobber(path, dst_dir)
-            for c in covs:
-                if os.path.isfile(c):
+            if pair_orig:
+                # 当前是「竖屏\」里的转好版：竖屏版进目标「竖屏\」，外层原片进目标目录，绝不在原号留下残片
+                dst_vert = os.path.join(dst_dir, vertical.VERT_DIR)
+                os.makedirs(dst_vert, exist_ok=True)
+                new_p = plan.move_noclobber(path, dst_vert)
+                for c in covs:
+                    if os.path.isfile(c):
+                        try:
+                            plan.move_noclobber(c, dst_vert if os.path.basename(os.path.dirname(c)) == vertical.VERT_DIR else dst_dir)
+                        except OSError:
+                            pass
+                if os.path.isfile(pair_orig):
                     try:
-                        plan.move_noclobber(c, dst_dir)
+                        orig_covs = apicover.find_all(pair_orig)
+                        plan.move_noclobber(pair_orig, dst_dir)
+                        for oc in orig_covs:
+                            if os.path.isfile(oc):
+                                try:
+                                    plan.move_noclobber(oc, dst_dir)
+                                except OSError:
+                                    pass
                     except OSError:
                         pass
+            else:
+                new_p = plan.move_noclobber(path, dst_dir)
+                for c in covs:
+                    if os.path.isfile(c):
+                        try:
+                            plan.move_noclobber(c, dst_dir)
+                        except OSError:
+                            pass
+                if pair_vert and os.path.isfile(pair_vert):
+                    try:
+                        dst_vert = os.path.join(dst_dir, vertical.VERT_DIR)
+                        os.makedirs(dst_vert, exist_ok=True)
+                        vcovs = apicover.find_all(pair_vert)
+                        plan.move_noclobber(pair_vert, dst_vert)
+                        for vc in vcovs:
+                            if os.path.isfile(vc):
+                                try:
+                                    plan.move_noclobber(vc, dst_vert)
+                                except OSError:
+                                    pass
+                    except OSError:
+                        pass
+            if watch is not None:
+                watch.skipped_fingerprints.pop(pkey(path), None)
+                if pair_orig:
+                    watch.skipped_fingerprints.pop(pkey(pair_orig), None)
+                if pair_vert:
+                    watch.skipped_fingerprints.pop(pkey(pair_vert), None)
             if watch is not None:
                 watch.skipped_fingerprints.pop(pkey(path), None)
             moved.append({"from_account": src_acc, "to_account": dst_acc, "title": title, "old_path": path, "new_path": new_p})

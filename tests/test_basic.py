@@ -12441,6 +12441,73 @@ def test_short_title_dup_rename_and_manual(tmp: Path):
         and len(seen_vs) == 1 and seen_vs[0].title == "这波操作直接看懵了 #和平精英",
         f"手动改名并发布同步改主视频/封面/竖屏副本并清跳过缓存 -> {rep_ok}",
     )
+
+    # 5) 移到重复删除双向同步：预热生成「竖屏\」后，从竖屏移入重复删除必须连外层横屏原片一起移走，防止下轮巡检重发
+    from qe import apisrc
+    td = tmp / "trash_pair" / "12.25"
+    tv = td / "竖屏"
+    tv.mkdir(parents=True)
+    orig_a = td / "敌人虽众，一击皆斩！.mp4"
+    vert_a = tv / "敌人虽众，一击皆斩！.mp4"
+    orig_a_jpg = td / "敌人虽众，一击皆斩！.jpg"
+    orig_a.write_bytes(b"h" * 500)
+    vert_a.write_bytes(b"v" * 600)
+    orig_a_jpg.write_bytes(b"j" * 100)
+    res_tr = AP.trash_issue_items(
+        [{"account": "LOL玩家聚集地", "title": "敌人虽众，一击皆斩！", "path": str(vert_a)}],
+        day="2026-12-25", watch=watch, deps={"today_fn": lambda: "2026-12-25"},
+    )
+    check(
+        res_tr["ok"]
+        and not vert_a.exists() and not orig_a.exists() and not orig_a_jpg.exists()
+        and (tv / "重复删除" / "敌人虽众，一击皆斩！.mp4").is_file()
+        and (td / "重复删除" / "敌人虽众，一击皆斩！.mp4").is_file()
+        and apisrc._videos_in(str(td), "LOL玩家聚集地", "12.25") == [],
+        f"移到重复删除(竖屏版)同时移走外层横屏原片，巡检彻底不再扫到 -> {res_tr}",
+    )
+
+    # 反向：从外层原片移入重复删除，也必须连「竖屏\」副本一起移走
+    orig_b = td / "外层删测试.mp4"
+    vert_b = tv / "外层删测试.mp4"
+    orig_b.write_bytes(b"h2" * 500)
+    vert_b.write_bytes(b"v2" * 600)
+    dupname.trash(str(orig_b))
+    check(
+        not orig_b.exists() and not vert_b.exists()
+        and (td / "重复删除" / "外层删测试.mp4").is_file()
+        and (tv / "重复删除" / "外层删测试.mp4").is_file()
+        and apisrc._videos_in(str(td), "LOL玩家聚集地", "12.25") == [],
+        "移到重复删除(外层原片)同时移走竖屏副本，绝不留孤儿",
+    )
+
+    # 6) 串游戏跨号挪移：带「竖屏\」预热副本时双向整对挪走，原号绝不留横屏原片
+    g_root = tmp / "mv_pair"
+    src_g = g_root / "LOL--LOL玩家聚集地" / "12.25"
+    src_gv = src_g / "竖屏"
+    dst_g = g_root / "CSGO--CSGO战神君"
+    src_gv.mkdir(parents=True)
+    dst_g.mkdir(parents=True)
+    g_orig = src_g / "串场视频 #CSGO.mp4"
+    g_vert = src_gv / "串场视频 #CSGO.mp4"
+    g_orig.write_bytes(b"gh" * 500)
+    g_vert.write_bytes(b"gv" * 600)
+    st_g = C.Settings(tmp / "mv_pair_s.json")
+    st_g["api_roots"] = [str(g_root)]
+    res_mv = AP.move_to_game_account(
+        st_g,
+        [{"account": "LOL玩家聚集地", "title": "串场视频 #CSGO", "path": str(g_vert),
+          "alien_game": "CSGO", "target_account": "CSGO战神君"}],
+        day="2026-12-25",
+        deps={"accounts": [{"nick": "LOL玩家聚集地"}, {"nick": "CSGO战神君"}], "today_fn": lambda: "2026-12-25"},
+    )
+    check(
+        res_mv["ok"]
+        and not g_orig.exists() and not g_vert.exists()
+        and (dst_g / "12.25" / "串场视频 #CSGO.mp4").is_file()
+        and (dst_g / "12.25" / "竖屏" / "串场视频 #CSGO.mp4").is_file()
+        and apisrc._videos_in(str(src_g), "LOL玩家聚集地", "12.25") == [],
+        f"跨号挪移带竖屏副本整对挪走，原号绝不留横屏原片 -> {res_mv}",
+    )
     rec.close()
 
 

@@ -106,9 +106,15 @@ def new_title(title: str, taken, key, asker=None, tries: int = 3) -> str:
     return ""
 
 
-def trash(path: str, covers=()) -> list[str]:
+def trash(path: str, covers=(), *, _include_pair: bool = True) -> list[str]:
     """把一条视频连同名封面挪进旁边的「重复删除」文件夹(不真删)。covers = 别处配上的这条的封面(教育号按名字配的),
-    也一起挪(和视频同名的才挪,免得挪走别的视频共用的图)。返回挪过去的新位置。出错抛 OSError。"""
+    也一起挪(和视频同名的才挪,免得挪走别的视频共用的图)。
+    2026-12-25: 双向同步挪走配对的「外层横屏原片 <-> 竖屏\\转好版」，防止闲时预热后只移走了竖屏版、
+    留下外层原片被下轮巡检自动改名发出去。返回挪过去的新位置。出错抛 OSError。"""
+    pair = ""
+    if _include_pair:
+        from . import vertical
+        pair = vertical.paired_orig(path) or vertical.paired_vert(path)
     d, base = os.path.split(path)
     stem = os.path.splitext(base)[0]
     dst_dir = os.path.join(d, TRASH)
@@ -122,4 +128,9 @@ def trash(path: str, covers=()) -> list[str]:
                 out.append(safe_move_file(p, unique(os.path.join(dst_dir, os.path.basename(p)))))
             except OSError:
                 pass                                     # 封面挪不动:视频已经挪了
+    if pair and os.path.isfile(pair):
+        try:
+            out.extend(trash(pair, _include_pair=False))
+        except OSError:
+            pass
     return out
