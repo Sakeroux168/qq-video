@@ -817,7 +817,7 @@ class AssistantAgent:
         today_s = (self.deps.get("today_fn") or plan.today)()
         cutoff = parse_day(before_day, self.deps.get("today_fn")) if explicit_cutoff else self._yesterday_iso()
         roots = self._filtered_api_roots(root_filter)
-        from . import apiacc, folder_intent as FI
+        from . import apiacc, folder_intent as FI, vertical as _vert
         known = set(apiacc.nicks()) or None
         acc_map = apisrc.account_folder_list(roots, known) if known else {}
         # 补充未被 known 收录但目录里确实有日期子夹的账号文件夹（防漏）
@@ -858,17 +858,32 @@ class AssistantAgent:
                 for sub in sorted(apisrc._subdirs(acc_dir)):
                     md = apisrc.date_key(sub)
                     loose_only = False
+                    is_non_date_leftover = False
                     if not md:
-                        # 兼容同事简写/漏字的日期夹（如「12.17未」）：排除拦截词/忽略词后仅当它已是空夹/残留夹才纳入清理
+                        # 兼容同事简写/漏字的日期夹（如「12.17未」），以及已发空的敷衍夹/周末夹/直属「竖屏」残夹
                         l_md, l_rem = FI.parse_date_and_remark(sub)
-                        if not l_md or any(w in sub for w in apisrc._BLOCK_DIR_WORDS) or any(w in l_rem for w in FI.WAIT_WORDS):
+                        if l_md:
+                            if any(w in sub for w in apisrc._BLOCK_DIR_WORDS) or any(w in l_rem for w in FI.WAIT_WORDS):
+                                continue
+                            md = l_md
+                            loose_only = True
+                        elif (
+                            sub == _vert.VERT_DIR
+                            or FI.classify_undated_folder(sub, day_iso=today_s)["kind"] == "casual"
+                            or FI.is_sunday_folder(sub)[0]
+                        ):
+                            loose_only = True
+                            is_non_date_leftover = True
+                        else:
                             continue
-                        md = l_md
-                        loose_only = True
-                    d_iso = plan.md_to_day(md)
-                    is_today_empty_cand = (not explicit_cutoff) and (d_iso == today_s)
-                    if not d_iso or (d_iso > cutoff and not is_today_empty_cand):
-                        continue
+                    if is_non_date_leftover:
+                        d_iso = ""
+                        is_today_empty_cand = False
+                    else:
+                        d_iso = plan.md_to_day(md)
+                        is_today_empty_cand = (not explicit_cutoff) and (d_iso == today_s)
+                        if not d_iso or (d_iso > cutoff and not is_today_empty_cand):
+                            continue
                     sp = os.path.join(acc_dir, sub)
                     try:
                         entries = sorted(os.listdir(sp))
@@ -883,17 +898,74 @@ class AssistantAgent:
                     sent_vids, unsent_vids = [], []
                     cover_files, junk_files, other_files = [], [], []
                     backup_dirs, junk_dirs, empty_dirs, other_dirs = [], [], [], []
+
+                    def _classify_video(v_name: str, v_fp: str, display_name: str):
+                        stem_v, _ext_v = os.path.splitext(v_name)
+                        nt = folders.norm_name(stem_v)
+                        row = (
+                            sent_by_pkey.get(pkey(v_fp))
+                            or sent_by_acc_title.get((nick.casefold(), nt))
+                            or sent_by_acc_title.get((alt_nick, nt))
+                        )
+                        if row is not None:
+                            archived_copy = ""
+                            mp = row.get("moved_pkey") or ""
+                            if mp:
+                                q = redo._real(mp) or (mp if os.path.isfile(mp) else "")
+                                if q and os.path.isfile(q) and os.path.normcase(os.path.abspath(q)) != os.path.normcase(os.path.abspath(v_fp)):
+                                    archived_copy = q
+                            if not archived_copy:
+                                loc = redo.locate(self.st, row)
+                                if loc and os.path.isfile(loc) and os.path.normcase(os.path.abspath(loc)) != os.path.normcase(os.path.abspath(v_fp)):
+                                    archived_copy = loc
+                            sent_vids.append({"name": display_name, "path": v_fp, "archived_copy": archived_copy})
+                        else:
+                            unsent_vids.append({"name": display_name, "path": v_fp})
+
                     for name in entries:
                         fp = os.path.join(sp, name)
                         if os.path.isdir(fp):
                             try:
-                                sub_n = len(os.listdir(fp))
+                                sub_entries = sorted(os.listdir(fp))
+                                sub_n = len(sub_entries)
                             except OSError:
+                                sub_entries = []
                                 sub_n = -1
                             if name in apisrc.BACKUP_DIR_NAMES:
                                 backup_dirs.append({"name": name, "file_count": sub_n})
                             elif apisrc.is_removable_subdir(name):
                                 junk_dirs.append({"name": name, "file_count": sub_n})
+                            elif name == _vert.VERT_DIR and sub_n >= 0:
+                                # 深入检查软件自建的「竖屏」子夹：里面的 结尾原片/重复删除/空壳 归为可清理残留，不再误当未知子夹挡路
+                                if sub_n == 0:
+                                    empty_dirs.append({"name": name, "file_count": 0})
+                                else:
+                                    for vn in sub_entries:
+                                        vfp = os.path.join(fp, vn)
+                                        disp = f"{name}/{vn}"
+                                        if os.path.isdir(vfp):
+                                            try:
+                                                vn_cnt = len(os.listdir(vfp))
+                                            except OSError:
+                                                vn_cnt = -1
+                                            if vn in apisrc.BACKUP_DIR_NAMES:
+                                                backup_dirs.append({"name": disp, "file_count": vn_cnt})
+                                            elif apisrc.is_removable_subdir(vn):
+                                                junk_dirs.append({"name": disp, "file_count": vn_cnt})
+                                            elif vn_cnt == 0:
+                                                empty_dirs.append({"name": disp, "file_count": 0})
+                                            else:
+                                                other_dirs.append({"name": disp, "file_count": vn_cnt})
+                                        elif os.path.isfile(vfp):
+                                            vext_l = os.path.splitext(vn)[1].lower()
+                                            if vext_l in apisrc.VIDEO_EXTS:
+                                                _classify_video(vn, vfp, disp)
+                                            elif apisrc.is_junk_file(vn):
+                                                junk_files.append(disp)
+                                            elif vext_l in apicover.IMG_EXT:
+                                                cover_files.append(disp)
+                                            else:
+                                                other_files.append(disp)
                             elif sub_n == 0:
                                 empty_dirs.append({"name": name, "file_count": 0})
                             else:
@@ -901,29 +973,10 @@ class AssistantAgent:
                             continue
                         if not os.path.isfile(fp):
                             continue
-                        stem, ext = os.path.splitext(name)
+                        _stem, ext = os.path.splitext(name)
                         ext_l = ext.lower()
                         if ext_l in apisrc.VIDEO_EXTS:
-                            nt = folders.norm_name(stem)
-                            row = (
-                                sent_by_pkey.get(pkey(fp))
-                                or sent_by_acc_title.get((nick.casefold(), nt))
-                                or sent_by_acc_title.get((alt_nick, nt))
-                            )
-                            if row is not None:
-                                archived_copy = ""
-                                mp = row.get("moved_pkey") or ""
-                                if mp:
-                                    q = redo._real(mp) or (mp if os.path.isfile(mp) else "")
-                                    if q and os.path.isfile(q) and os.path.normcase(os.path.abspath(q)) != os.path.normcase(os.path.abspath(fp)):
-                                        archived_copy = q
-                                if not archived_copy:
-                                    loc = redo.locate(self.st, row)
-                                    if loc and os.path.isfile(loc) and os.path.normcase(os.path.abspath(loc)) != os.path.normcase(os.path.abspath(fp)):
-                                        archived_copy = loc
-                                sent_vids.append({"name": name, "path": fp, "archived_copy": archived_copy})
-                            else:
-                                unsent_vids.append({"name": name, "path": fp})
+                            _classify_video(name, fp, name)
                         elif apisrc.is_junk_file(name):
                             junk_files.append(name)
                         elif ext_l in apicover.IMG_EXT:
@@ -1371,12 +1424,22 @@ class AssistantAgent:
                 })
                 continue
 
-            # 3) 已无未发视频：残留封面/文件挪进归档，清掉垃圾文件与原片/.meowload 子夹，删空目录
+            # 3) 已无未发视频：残留封面/文件挪进归档，清掉垃圾文件、原片/.meowload 及已发空「竖屏」子夹，删空目录
             try:
+                from .vertical import VERT_DIR
                 for entry in list(os.listdir(sp)):
                     fp = os.path.join(sp, entry)
                     if os.path.isdir(fp):
-                        if apisrc.is_removable_subdir(entry) or not os.listdir(fp):
+                        if entry == VERT_DIR and apisrc.is_cleanable_vert_dir(fp):
+                            v_dest = os.path.join(dest, VERT_DIR)
+                            for vn in list(os.listdir(fp)):
+                                vfp = os.path.join(fp, vn)
+                                if os.path.isfile(vfp) and not apisrc.is_junk_file(vn):
+                                    plan.move_noclobber(vfp, v_dest)
+                                    moved_leftovers.append({"account": nick, "name": f"{entry}/{vn}", "to": v_dest})
+                            shutil.rmtree(fp)
+                            deleted_junk_or_backups.append(os.path.join(f["folder_name"], entry))
+                        elif apisrc.is_removable_subdir(entry) or not os.listdir(fp):
                             shutil.rmtree(fp)
                             deleted_junk_or_backups.append(os.path.join(f["folder_name"], entry))
                     elif os.path.isfile(fp):

@@ -3116,15 +3116,30 @@ class ApiTab(QWidget):
         acc_dirs = {os.path.normcase(os.path.abspath(p)) for ps in apisrc.account_folder_list(self.roots()).values() for p in ps}
         picked = {os.path.normcase(os.path.abspath(p)): (day, nick) for day, m in (self.st.get("api_picked") or {}).items()
                   for nick, p in (m or {}).items() if p}
-        n = 0
+        from qe import folder_intent as FI
+        cand_dirs: dict[str, dict] = {}
         for d, acc in dirs.items():
+            if not d:
+                continue
+            cand_dirs[d] = acc
+            if os.path.basename(d.rstrip("\\/")) == vertical.VERT_DIR:
+                parent_d = os.path.dirname(d.rstrip("\\/"))
+                if parent_d:
+                    cand_dirs.setdefault(parent_d, acc)
+        n = 0
+        for d, acc in sorted(cand_dirs.items(), key=lambda kv: len(kv[0]), reverse=True):
             key = os.path.normcase(os.path.abspath(d))
             if key in roots or key in acc_dirs or not os.path.isdir(d):
                 continue
-            if os.path.normcase(os.path.dirname(os.path.abspath(d))) in roots:
+            parent_key = os.path.normcase(os.path.dirname(os.path.abspath(d)))
+            if parent_key in roots:
                 continue                                  # 直接在素材根目录下的(「2电竞赛事」这种号常年用的文件夹)不删
-            if not (apisrc.date_key(os.path.basename(d)) or key in picked):
-                continue                                  # 名字不是日期、也不是手选的:不动
+            base_d = os.path.basename(d)
+            is_direct_vert = (base_d == vertical.VERT_DIR and parent_key in acc_dirs)
+            is_casual = FI.classify_undated_folder(base_d, day_iso=plan.today())["kind"] == "casual"
+            is_sun = FI.is_sunday_folder(base_d)[0]
+            if not (apisrc.date_key(base_d) or FI.parse_date_and_remark(base_d)[0] or key in picked or is_casual or is_sun or is_direct_vert):
+                continue                                  # 名字不是日期、也不是手选/敷衍/周末夹:不动
             try:
                 names = os.listdir(d)
             except OSError:
@@ -3132,12 +3147,16 @@ class ApiTab(QWidget):
             paths = [os.path.join(d, x) for x in names]
             if any(os.path.splitext(x)[1].lower() in apisrc.VIDEO_EXTS and os.path.isfile(os.path.join(d, x)) for x in names):
                 continue                                  # 还有视频:没空
-            # 子文件夹:只拦用户自己的非空子目录;下载器隐藏夹(.meowload)、软件建的原片备份夹(结尾原片等)和空子目录随手清掉
+            # 子文件夹:只拦用户自己的非空子目录;下载器隐藏夹(.meowload)、原片备份夹、发空的「竖屏」子夹和空子目录随手清掉
             subdirs = [p for p in paths if os.path.isdir(p)]
+            vert_subs: list[str] = []
             keep_sub = False
             for sp in subdirs:
                 sn = os.path.basename(sp)
                 if apisrc.is_removable_subdir(sn):
+                    continue
+                if sn == vertical.VERT_DIR and apisrc.is_cleanable_vert_dir(sp):
+                    vert_subs.append(sp)
                     continue
                 try:
                     if os.listdir(sp):
@@ -3153,12 +3172,18 @@ class ApiTab(QWidget):
             junk_files = [p for p in files if apisrc.is_junk_file(os.path.basename(p))]
             try:
                 dest = apisrc.archive_dir(self.st, "", acc)
+                for vp_sub in vert_subs:
+                    v_dest = os.path.join(dest, vertical.VERT_DIR)
+                    for vn in list(os.listdir(vp_sub)):
+                        vfp = os.path.join(vp_sub, vn)
+                        if os.path.isfile(vfp) and not apisrc.is_junk_file(vn):
+                            plan.move_noclobber(vfp, v_dest)
                 for p in rest:
                     plan.move_noclobber(p, dest)          # 剩下的封面图挪进归档(同一天、同一个游戏文件夹),不删
                 for p in junk_files:
                     os.remove(p)                          # Thumbs.db / 临时文件删掉
                 for sp in subdirs:
-                    shutil.rmtree(sp)                     # .meowload / 结尾原片 等发完后的残留子目录清掉
+                    shutil.rmtree(sp)                     # .meowload / 结尾原片 / 已发空竖屏 等残留子目录清掉
                 os.rmdir(d)                               # 只删空的;里面又有了东西就删不掉,不硬删
             except OSError as e:
                 self.say(f"「{d}」发完了,但文件夹没删掉:{e.strerror or e}")
@@ -4641,7 +4666,12 @@ class ApiTab(QWidget):
                 try:
                     old = v.path
                     v.path = apisrc.move_published(v.path, apisrc.archive_dir(self.st, "", a))
-                    self._pub_dirs[os.path.dirname(old)] = a
+                    old_dir = os.path.dirname(old)
+                    self._pub_dirs[old_dir] = a
+                    if os.path.basename(old_dir.rstrip("\\/")) == vertical.VERT_DIR:
+                        parent_od = os.path.dirname(old_dir.rstrip("\\/"))
+                        if parent_od:
+                            self._pub_dirs[parent_od] = a
                     if "id" in rid:                       # 记下新位置:之后在归档里再看到它也认得出发过
                         _retry(lambda: self.rec.mark_moved(rid["id"], v.path))
                 except OSError as e:

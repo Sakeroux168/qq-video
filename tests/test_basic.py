@@ -12511,6 +12511,87 @@ def test_short_title_dup_rename_and_manual(tmp: Path):
     rec.close()
 
 
+def test_clean_vert_and_casual_leftovers(tmp: Path):
+    print("[发空清理 & 查过期/残留文件夹：认得「竖屏\\结尾原片/重复删除」、提级清外层日期夹、覆盖敷衍/直属竖屏残夹]")
+    from qe import apisrc, assistant as A, autopilot as AP, config as C, records as R
+
+    root = tmp / "cln_vert_root"
+    acc_dir = root / "CSGO--CSGO战神君"
+    d_date = acc_dir / "12.24未改"
+    d_date_vert_bak = d_date / "竖屏" / "结尾原片"
+    d_date_vert_bak.mkdir(parents=True)
+    (d_date_vert_bak / "old.mp4").write_bytes(b"o" * 200)
+    (d_date / "竖屏" / "leftover.jpg").write_bytes(b"j" * 80)
+
+    d_casual = acc_dir / "可以发"
+    (d_casual / "竖屏" / "重复删除").mkdir(parents=True)
+    (d_casual / "竖屏" / "重复删除" / "dup.mp4").write_bytes(b"d" * 200)
+
+    d_root_vert = acc_dir / "竖屏"
+    (d_root_vert / "结尾原片").mkdir(parents=True)
+    (d_root_vert / "结尾原片" / "r.mp4").write_bytes(b"r" * 200)
+
+    # 保护用例：竖屏里还有 1 条未发视频的绝不能删
+    d_keep = acc_dir / "12.23未改"
+    (d_keep / "竖屏").mkdir(parents=True)
+    (d_keep / "竖屏" / "还在的.mp4").write_bytes(b"k" * 200)
+
+    st = C.Settings(tmp / "cln_vert_s.json")
+    st["api_roots"] = [str(root)]
+    st["api_archive_root"] = str(tmp / "cln_vert_arch")
+    st.save()
+
+    # 1) _clean_emptied_dirs 传入的是「12.24未改\\竖屏」，应自动提级清掉整个 12.24未改 + 可以发 + 账号直属空竖屏
+    pub_dirs = {
+        str(d_date / "竖屏"): {"nick": "CSGO战神君"},
+        str(d_casual / "竖屏"): {"nick": "CSGO战神君"},
+        str(d_root_vert): {"nick": "CSGO战神君"},
+        str(d_keep / "竖屏"): {"nick": "CSGO战神君"},
+    }
+    removed = AP._clean_emptied_dirs(st, pub_dirs)
+    check(
+        not d_date.exists() and not d_casual.exists() and not d_root_vert.exists()
+        and d_keep.is_dir() and (d_keep / "竖屏" / "还在的.mp4").is_file()
+        and acc_dir.is_dir(),
+        f"自动清理提级删空日期/敷衍/直属竖屏夹，且严格保留含未发视频夹与账号根目录 -> removed={removed}",
+    )
+
+    # 2) tool_scan_old_folders + tool_clean_old_folders：扫出 竖屏/结尾原片、敷衍夹「24」、直属「竖屏」，不碰明天「26」
+    d_old = acc_dir / "12.22未改"
+    (d_old / "竖屏" / "结尾原片").mkdir(parents=True)
+    (d_old / "竖屏" / "结尾原片" / "x.mp4").write_bytes(b"x" * 200)
+    d_cas24 = acc_dir / "24"
+    (d_cas24 / "竖屏" / "重复删除").mkdir(parents=True)
+    (d_cas24 / "竖屏" / "重复删除" / "y.mp4").write_bytes(b"y" * 200)
+    d_tmr26 = acc_dir / "26"
+    d_tmr26.mkdir(parents=True)
+    d_rv2 = acc_dir / "竖屏"
+    (d_rv2 / "结尾原片").mkdir(parents=True)
+    (d_rv2 / "结尾原片" / "z.mp4").write_bytes(b"z" * 200)
+
+    rec = R.Records(tmp / "cln_vert_r.sqlite")
+    ag = A.AssistantAgent(st, rec, deps={"today_fn": lambda: "2026-12-25"})
+    scan = ag.tool_scan_old_folders()
+    by_name = {f["folder_name"]: f for f in scan["folders"]}
+    check(
+        "12.22未改" in by_name and by_name["12.22未改"]["can_clean"] is True
+        and "24" in by_name and by_name["24"]["can_clean"] is True
+        and "竖屏" in by_name and by_name["竖屏"]["can_clean"] is True
+        and "12.23未改" in by_name and by_name["12.23未改"]["can_clean"] is False
+        and len(by_name["12.23未改"]["unsent_videos"]) == 1
+        and "26" not in by_name,
+        f"扫描识别 竖屏/备份夹 + 敷衍夹24 + 直属竖屏，保护含未发视频夹与明天26 -> {list(by_name.keys())}",
+    )
+    cln = ag.tool_clean_old_folders()
+    check(
+        cln["removed_dirs_count"] == 3
+        and not d_old.exists() and not d_cas24.exists() and not d_rv2.exists()
+        and (d_keep / "竖屏" / "还在的.mp4").is_file() and d_tmr26.is_dir(),
+        f"一键清理精准删掉 3 个残留夹且不碰未发夹与明天夹 -> {cln}",
+    )
+    rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -12647,6 +12728,7 @@ if __name__ == "__main__":
     test_worker_slim_offload_and_preheat(tmp)
     test_casual_undated_folder_adoption(tmp)
     test_short_title_dup_rename_and_manual(tmp)
+    test_clean_vert_and_casual_leftovers(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

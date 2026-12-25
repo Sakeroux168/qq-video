@@ -50,6 +50,33 @@ def is_removable_subdir(name: str) -> bool:
     return n in BACKUP_DIR_NAMES or n.lower() in JUNK_DIR_NAMES or n.startswith(".")
 
 
+def is_cleanable_vert_dir(path: str) -> bool:
+    """判断「竖屏」子目录是否已发空可随手清理：
+    只允许目录名正是「竖屏」、且里面已经没有任何视频文件、也没有任何未知的非空子文件夹
+    （只剩软件建的 结尾原片/重复删除/.meowload、空子夹、系统垃圾或残留封面）。"""
+    from .vertical import VERT_DIR
+    if not path or os.path.basename(path.rstrip("\\/")) != VERT_DIR or not os.path.isdir(path):
+        return False
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return False
+    for name in names:
+        fp = os.path.join(path, name)
+        if os.path.isdir(fp):
+            if is_removable_subdir(name):
+                continue
+            try:
+                if os.listdir(fp):
+                    return False
+            except OSError:
+                return False
+        elif os.path.isfile(fp):
+            if os.path.splitext(name)[1].lower() in VIDEO_EXTS:
+                return False
+    return True
+
+
 @dataclass
 class ApiVideo:
     path: str

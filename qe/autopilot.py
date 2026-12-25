@@ -817,7 +817,7 @@ def prepare(
 
 
 def _clean_emptied_dirs(st, pub_dirs: dict[str, dict]) -> list[str]:
-    """清理本次发布后已发空的日期 / 手选文件夹（含 .meowload / 结尾原片 / Thumbs.db / 残留封面）。"""
+    """清理本次发布后已发空的日期 / 手选 / 敷衍 / 周末文件夹及直属空竖屏夹（含 .meowload / 结尾原片 / 竖屏\\结尾原片 / Thumbs.db / 残留封面）。"""
     roots = {os.path.normcase(os.path.abspath(r)) for r in (st.get("api_roots") or apisrc.DEFAULT_ROOTS)}
     acc_dirs = {
         os.path.normcase(os.path.abspath(p))
@@ -830,14 +830,38 @@ def _clean_emptied_dirs(st, pub_dirs: dict[str, dict]) -> list[str]:
         for p in (m or {}).values()
         if p
     }
-    removed: list[str] = []
+    # 若发的是「日期夹\\竖屏\\xxx.mp4」，必须把上一级真正的日期/敷衍夹也纳入清理，否则发空后永远剩一个空日期夹
+    cand_dirs: dict[str, dict] = {}
     for d, acc in list(pub_dirs.items()):
+        if not d:
+            continue
+        cand_dirs[d] = acc
+        if os.path.basename(d.rstrip("\\/")) == vertical.VERT_DIR:
+            parent_d = os.path.dirname(d.rstrip("\\/"))
+            if parent_d:
+                cand_dirs.setdefault(parent_d, acc)
+
+    removed: list[str] = []
+    # 先清更深层（如账号根目录下的 竖屏），再清外层日期/敷衍夹
+    for d, acc in sorted(cand_dirs.items(), key=lambda kv: len(kv[0]), reverse=True):
         key = os.path.normcase(os.path.abspath(d))
         if key in roots or key in acc_dirs or not os.path.isdir(d):
             continue
-        if os.path.normcase(os.path.dirname(os.path.abspath(d))) in roots:
+        parent_key = os.path.normcase(os.path.dirname(os.path.abspath(d)))
+        if parent_key in roots:
             continue
-        if not (apisrc.date_key(os.path.basename(d)) or FI.parse_date_and_remark(os.path.basename(d))[0] or key in picked):
+        base_d = os.path.basename(d)
+        is_direct_vert = (base_d == vertical.VERT_DIR and parent_key in acc_dirs)
+        is_casual = FI.classify_undated_folder(base_d, day_iso=plan.today())["kind"] == "casual"
+        is_sun = FI.is_sunday_folder(base_d)[0]
+        if not (
+            apisrc.date_key(base_d)
+            or FI.parse_date_and_remark(base_d)[0]
+            or key in picked
+            or is_casual
+            or is_sun
+            or is_direct_vert
+        ):
             continue
         try:
             names = os.listdir(d)
@@ -847,9 +871,14 @@ def _clean_emptied_dirs(st, pub_dirs: dict[str, dict]) -> list[str]:
         if any(os.path.splitext(x)[1].lower() in apisrc.VIDEO_EXTS and os.path.isfile(os.path.join(d, x)) for x in names):
             continue
         subdirs = [p for p in paths if os.path.isdir(p)]
+        vert_subs: list[str] = []
         keep_sub = False
         for sp in subdirs:
-            if apisrc.is_removable_subdir(os.path.basename(sp)):
+            sn = os.path.basename(sp)
+            if apisrc.is_removable_subdir(sn):
+                continue
+            if sn == vertical.VERT_DIR and apisrc.is_cleanable_vert_dir(sp):
+                vert_subs.append(sp)
                 continue
             try:
                 if os.listdir(sp):
@@ -865,6 +894,12 @@ def _clean_emptied_dirs(st, pub_dirs: dict[str, dict]) -> list[str]:
         junk = [p for p in files if apisrc.is_junk_file(os.path.basename(p))]
         try:
             dest = apisrc.archive_dir(st, "", acc)
+            for vp_sub in vert_subs:
+                v_dest = os.path.join(dest, vertical.VERT_DIR)
+                for vn in list(os.listdir(vp_sub)):
+                    vfp = os.path.join(vp_sub, vn)
+                    if os.path.isfile(vfp) and not apisrc.is_junk_file(vn):
+                        plan.move_noclobber(vfp, v_dest)
             for p in rest:
                 plan.move_noclobber(p, dest)
             for p in junk:
@@ -1577,6 +1612,10 @@ class _StreamPublisher:
                 v.path = new_p
                 with self.slock:
                     self.pub_dirs[old_dir] = a
+                    if os.path.basename(old_dir.rstrip("\\/")) == vertical.VERT_DIR:
+                        parent_od = os.path.dirname(old_dir.rstrip("\\/"))
+                        if parent_od:
+                            self.pub_dirs[parent_od] = a
                 if "id" in rid:
                     self.rec.mark_moved(rid["id"], new_p)
             except OSError as e:
