@@ -546,7 +546,7 @@ class WorkerHub:
         busy: list[dict] = []
         for t in self._tasks.values():
             if t.worker_id == worker_id and not t.done.is_set():
-                if t.kind in ("vertical", "slim_vertical", "outro_cut", "blur_video", "cut_video"):
+                if t.kind in ("vertical", "slim_vertical", "custom_transcode", "outro_cut", "blur_video", "cut_video"):
                     vc += 1
                 elif t.kind in ("audio_check", "extract_frames", "uplink_bench"):
                     cc += 1
@@ -784,7 +784,7 @@ class WorkerHub:
                     if ok:
                         w["consec_env_fail"] = 0
                         w["last_error"] = ""
-                        if slot.kind in ("vertical", "slim_vertical", "outro_cut", "blur_video", "cut_video"):
+                        if slot.kind in ("vertical", "slim_vertical", "custom_transcode", "outro_cut", "blur_video", "cut_video"):
                             w["stats"]["vert_ok"] += 1
                         elif slot.kind in ("audio_check", "extract_frames", "uplink_bench"):
                             w["stats"]["check_ok"] = int(w["stats"].get("check_ok") or 0) + 1
@@ -834,7 +834,7 @@ class WorkerHub:
                     if wid != pref and w["name"] != pref and w["hostname"] != pref:
                         continue
                 vc, pc, cc, _ = self._active_counts_locked(wid)
-                if kind in ("vertical", "slim_vertical", "outro_cut", "blur_video", "cut_video"):
+                if kind in ("vertical", "slim_vertical", "custom_transcode", "outro_cut", "blur_video", "cut_video"):
                     if vc >= w["max_vert"]:
                         continue
                     load = vc / max(1, w["max_vert"])
@@ -964,6 +964,98 @@ class WorkerHub:
         if not out_abs or not _wait_smb_file(out_abs):
             raise WorkerLostError("子端转竖屏后共享盘找不到成品文件")
         return out_abs, orig_abs
+
+    def run_custom_transcode(
+        self,
+        st: dict,
+        src_path: str,
+        out_path: str,
+        cfg_dict: dict[str, Any],
+        *,
+        worker_id: str,
+        stopped: Callable[[], bool] | None = None,
+        timeout: float = 600.0,
+    ) -> dict[str, Any]:
+        """派给子端执行自定义尺寸/恒定码率转码。
+        若源/成品路径不在共享盘上，自动通过共享盘 .vtool_stage 中转并在完成后自动清理，本机盘文件也能享受全集群加速。"""
+        import shutil
+        sr = common_share_root(st)
+        if not sr or not os.path.isdir(sr):
+            raise WorkerLostError("未配置或无法访问共享盘根目录")
+        if not src_path or not os.path.isfile(src_path):
+            raise WorkerLostError("源视频文件不存在")
+
+        in_rel = to_rel_path(src_path, sr)
+        out_rel = to_rel_path(out_path, sr) if out_path else ""
+        staged_in = ""
+        staged_out = ""
+        stage_dir = os.path.join(sr, ".vtool_stage")
+        jid = uuid.uuid4().hex[:10]
+        try:
+            if not in_rel:
+                os.makedirs(stage_dir, exist_ok=True)
+                ext = os.path.splitext(src_path)[1] or ".mp4"
+                staged_in = os.path.join(stage_dir, f"{jid}_in{ext}")
+                shutil.copyfile(src_path, staged_in)
+                in_rel = to_rel_path(staged_in, sr)
+            if not out_rel:
+                os.makedirs(stage_dir, exist_ok=True)
+                staged_out = os.path.join(stage_dir, f"{jid}_out.mp4")
+                out_rel = to_rel_path(staged_out, sr)
+            else:
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+
+            payload = {
+                "rel_path": in_rel,
+                "out_rel": out_rel,
+                "title": os.path.basename(src_path),
+                "enable_resize": bool(cfg_dict.get("enable_resize", True)),
+                "orientation": str(cfg_dict.get("orientation") or "landscape"),
+                "bg_style": str(cfg_dict.get("bg_style") or "blur"),
+                "enable_bitrate": bool(cfg_dict.get("enable_bitrate", True)),
+                "target_kbps": int(cfg_dict.get("target_kbps") or 6000),
+                "audio_kbps": int(cfg_dict.get("audio_kbps") or 128),
+                "w": int(cfg_dict.get("w") or 0),
+                "h": int(cfg_dict.get("h") or 0),
+            }
+            res = self._submit_and_wait(worker_id, "custom_transcode", payload, timeout=timeout, stopped=stopped)
+            if not res.get("ok"):
+                raise WorkerLostError(str(res.get("error") or "子端转码失败"))
+
+            produced_rel = str(res.get("out_rel") or out_rel)
+            produced_abs = from_rel_path(produced_rel, sr) if produced_rel else ""
+            if not produced_abs or not _wait_smb_file(produced_abs):
+                raise WorkerLostError("子端转码后共享盘找不到成品文件")
+
+            if staged_out:
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                tmp_final = os.path.join(os.path.dirname(out_path), f"_处理中_{jid}.mp4")
+                try:
+                    shutil.copyfile(produced_abs, tmp_final)
+                    os.replace(tmp_final, out_path)
+                finally:
+                    if os.path.exists(tmp_final):
+                        try:
+                            os.remove(tmp_final)
+                        except OSError:
+                            pass
+            return {
+                "ok": True,
+                "out_path": out_path,
+                "worker_name": self.worker_name(worker_id),
+                "new_w": int(res.get("new_w") or 0),
+                "new_h": int(res.get("new_h") or 0),
+                "new_kbps": int(res.get("new_kbps") or 0),
+                "new_bytes": int(res.get("new_bytes") or (os.path.getsize(out_path) if os.path.isfile(out_path) else 0)),
+                "encoder": f"子端「{self.worker_name(worker_id)}」",
+            }
+        finally:
+            for p_tmp in (staged_in, staged_out):
+                if p_tmp and os.path.exists(p_tmp):
+                    try:
+                        os.remove(p_tmp)
+                    except OSError:
+                        pass
 
     def run_slim_vertical(
         self,

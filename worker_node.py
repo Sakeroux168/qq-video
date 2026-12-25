@@ -670,6 +670,136 @@ class WorkerNode:
             except OSError:
                 pass
 
+    # ---------------- Task 1c: Custom resize + CBR bitrate transcode ----------------
+    def _do_custom_transcode(self, task: dict) -> dict:
+        tid = task["task_id"]
+        src = safe_join(self.share_root, task.get("rel_path", ""))
+        out_rel = str(task.get("out_rel") or "").strip()
+        out_abs = safe_join(self.share_root, out_rel)
+        if not src or not os.path.isfile(src):
+            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+        if not out_abs:
+            return {"ok": False, "error": f"invalid out_rel: {out_rel}"}
+        if not self.ff:
+            return {"ok": False, "error": "missing ffmpeg.exe"}
+
+        enable_resize = bool(task.get("enable_resize", True))
+        orientation = str(task.get("orientation") or "landscape")
+        bg_style = str(task.get("bg_style") or "black")
+        enable_bitrate = bool(task.get("enable_bitrate", True))
+        target_kbps = max(300, min(50000, int(task.get("target_kbps") or 6000)))
+        audio_kbps = max(64, min(320, int(task.get("audio_kbps") or 128)))
+
+        src_p = Path(src)
+        out_p = Path(out_abs)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+
+        w = int(task.get("w") or 0)
+        h = int(task.get("h") or 0)
+        if w <= 0 or h <= 0:
+            info = self._probe_media(str(src_p))
+            w, h = int(info.get("w") or 0), int(info.get("h") or 0)
+
+        vf_args: list[str] = []
+        if enable_resize:
+            tw, th = (1920, 1080) if orientation == "landscape" else (1080, 1920)
+            same_ratio = (w > 0 and h > 0 and abs((w / h) - (tw / th)) / (tw / th) <= 0.03)
+            if same_ratio:
+                vf_args = ["-vf", f"scale={tw}:{th},setsar=1,format=yuv420p"]
+            elif bg_style == "black":
+                vf_args = [
+                    "-vf",
+                    f"scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+                    f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p",
+                ]
+            else:
+                vf = (
+                    f"[0:v]split=2[bg][fg];"
+                    f"[bg]scale={tw}:{th}:force_original_aspect_ratio=increase,"
+                    f"crop={tw}:{th},boxblur=25:5,setsar=1[b];"
+                    f"[fg]scale={tw}:{th}:force_original_aspect_ratio=decrease,setsar=1[f];"
+                    f"[b][f]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]"
+                )
+                vf_args = ["-filter_complex", vf, "-map", "[v]", "-map", "0:a?"]
+        else:
+            vf_args = ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"]
+
+        enc_plans: list[tuple[str, list[str]]] = []
+        if enable_bitrate:
+            if self.has_nvenc:
+                enc_plans.append(("显卡 NVENC", [
+                    "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "cbr", "-cbr", "1",
+                    "-b:v", f"{target_kbps}k", "-minrate", f"{target_kbps}k",
+                    "-maxrate", f"{target_kbps}k", "-bufsize", f"{target_kbps}k",
+                ]))
+                enc_plans.append(("显卡 NVENC", [
+                    "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "cbr", "-cbr", "1",
+                    "-b:v", f"{target_kbps}k", "-minrate", f"{target_kbps}k",
+                    "-maxrate", f"{target_kbps}k", "-bufsize", f"{target_kbps}k",
+                ]))
+            enc_plans.append(("CPU x264", [
+                "-c:v", "libx264", "-preset", "veryfast",
+                "-b:v", f"{target_kbps}k", "-minrate", f"{target_kbps}k",
+                "-maxrate", f"{target_kbps}k", "-bufsize", f"{target_kbps}k",
+                "-x264-params", "nal-hrd=cbr:force-cfr=1",
+            ]))
+        else:
+            if self.has_nvenc:
+                enc_plans.append(("显卡 NVENC", ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "22", "-b:v", "0"]))
+            enc_plans.append(("CPU x264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]))
+
+        tmp_local = Path(tempfile.gettempdir()) / f"mw_ct_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4"
+        self._progress(tid, "显卡转码中" if self.has_nvenc else "CPU 转码中")
+        used_enc = ""
+        try:
+            p = None
+            for enc_label, enc in enc_plans:
+                cmd = [
+                    self.ff, "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(src_p), *vf_args, *enc,
+                    "-c:a", "aac", "-b:a", f"{audio_kbps}k",
+                    "-movflags", "+faststart", str(tmp_local),
+                ]
+                p = subprocess.run(cmd, capture_output=True, timeout=600, creationflags=_NOWIN)
+                if p.returncode == 0 and tmp_local.is_file() and tmp_local.stat().st_size >= 1024:
+                    used_enc = enc_label
+                    break
+                try:
+                    if tmp_local.exists():
+                        tmp_local.unlink()
+                except OSError:
+                    pass
+            if p is None or p.returncode != 0 or not tmp_local.is_file() or tmp_local.stat().st_size < 1024:
+                err = ((p.stderr if p else b"") or b"").decode("utf-8", "replace")[-200:]
+                return {"ok": False, "error": f"transcode failed: {err or 'empty output'}"}
+            out_info = self._probe_media(str(tmp_local))
+            out_bytes = int(tmp_local.stat().st_size)
+            dst_tmp = out_p.with_name(f"_处理中_{os.getpid()}_{uuid.uuid4().hex[:6]}.mp4")
+            try:
+                shutil.copy2(str(tmp_local), str(dst_tmp))
+                retry_fs(os.replace, str(dst_tmp), str(out_p))
+            finally:
+                try:
+                    if dst_tmp.exists():
+                        dst_tmp.unlink()
+                except OSError:
+                    pass
+            return {
+                "ok": True,
+                "out_rel": rel_from(self.share_root, str(out_p)),
+                "new_w": int(out_info.get("w") or 0),
+                "new_h": int(out_info.get("h") or 0),
+                "new_kbps": int(out_info.get("kbps") or 0),
+                "new_bytes": out_bytes,
+                "encoder": used_enc,
+            }
+        finally:
+            try:
+                if tmp_local.exists():
+                    tmp_local.unlink()
+            except OSError:
+                pass
+
     # ---------------- Task 2: Trim video tail ----------------
     def _do_outro_cut(self, task: dict) -> dict:
         tid = task["task_id"]
@@ -1238,7 +1368,7 @@ class WorkerNode:
     def _run_task(self, task: dict):
         tid = task.get("task_id") or ""
         kind = task.get("kind") or ""
-        sem = self._vert_sem if kind in ("vertical", "slim_vertical", "outro_cut", "blur_video", "cut_video") else self._check_sem
+        sem = self._vert_sem if kind in ("vertical", "slim_vertical", "custom_transcode", "outro_cut", "blur_video", "cut_video") else self._check_sem
         with self._active_lock:
             self._active_tasks += 1
         try:
@@ -1250,6 +1380,8 @@ class WorkerNode:
                         res = self._do_vertical(task)
                     elif kind == "slim_vertical":
                         res = self._do_slim_vertical(task)
+                    elif kind == "custom_transcode":
+                        res = self._do_custom_transcode(task)
                     elif kind == "outro_cut":
                         res = self._do_outro_cut(task)
                     elif kind == "blur_video":

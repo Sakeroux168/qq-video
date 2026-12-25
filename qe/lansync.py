@@ -474,6 +474,10 @@ class HostServer:
             def log_message(self, fmt, *args):
                 return
 
+            def _is_localhost(self) -> bool:
+                ip = str((self.client_address or ("", 0))[0] or "")
+                return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
             def _auth(self) -> bool:
                 if not srv_ref.token:
                     return True
@@ -498,6 +502,24 @@ class HostServer:
                 self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
             def do_GET(self):
+                u0 = urlparse(self.path)
+                if u0.path == "/local/workers":
+                    if not self._is_localhost():
+                        self._send_json(403, {"ok": False, "err": "localhost only"})
+                        return
+                    from . import worker_hub as _wh
+                    ws = [w for w in srv_ref.workers.list_workers() if w.get("online") and not w.get("paused") and w.get("share_ok", True)]
+                    self._send_json(200, {
+                        "ok": True,
+                        "online": len(ws),
+                        "capacity": srv_ref.workers.remote_vert_capacity(),
+                        "share_root": _wh.common_share_root(srv_ref.st),
+                        "workers": [
+                            {"id": w["worker_id"], "name": w.get("name") or w.get("hostname"), "gpu": w.get("gpu") or "", "busy": int(w.get("busy") or 0)}
+                            for w in ws
+                        ],
+                    })
+                    return
                 if not self._auth():
                     self._send_json(403, {"ok": False, "err": "配对码不对"})
                     return
@@ -574,6 +596,25 @@ class HostServer:
                     _cfg._LOCAL_CTX.data_dir = old_ctx
 
             def do_POST(self):
+                u0 = urlparse(self.path)
+                if u0.path == "/local/custom_transcode":
+                    if not self._is_localhost():
+                        self._send_json(403, {"ok": False, "err": "localhost only"})
+                        return
+                    try:
+                        body = self._json_in()
+                        src_path = str(body.get("src_path") or "").strip()
+                        out_path = str(body.get("out_path") or "").strip()
+                        cfg_dict = dict(body.get("cfg") or {})
+                        wid = srv_ref.workers.pick_worker("", "custom_transcode", srv_ref.st)
+                        if not wid:
+                            self._send_json(200, {"ok": False, "busy": True, "err": "暂无空闲子端"})
+                            return
+                        res = srv_ref.workers.run_custom_transcode(srv_ref.st, src_path, out_path, cfg_dict, worker_id=wid)
+                        self._send_json(200, res)
+                    except Exception as e:
+                        self._send_json(200, {"ok": False, "err": str(e)[:200]})
+                    return
                 if not self._auth():
                     self._send_json(403, {"ok": False, "err": "配对码不对"})
                     return
