@@ -478,6 +478,21 @@ class HostServer:
                 ip = str((self.client_address or ("", 0))[0] or "")
                 return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
+            def _allow_transcode_peer(self) -> bool:
+                """纯转码通道放行策略：仅本机、已授权同网段 IP（默认含 10.1.16.105）或带配对码的请求；绝不暴露任何发布/账号数据。"""
+                if self._is_localhost():
+                    return True
+                ip = str((self.client_address or ("", 0))[0] or "")
+                if ip.startswith("::ffff:"):
+                    ip = ip[7:]
+                allowed = {"10.1.16.105"}
+                extra = srv_ref.st.get("transcode_allow_ips") or []
+                if isinstance(extra, (list, tuple, set)):
+                    allowed |= {str(x).strip() for x in extra if str(x).strip()}
+                if ip in allowed:
+                    return True
+                return bool(srv_ref.token) and self._auth()
+
             def _auth(self) -> bool:
                 if not srv_ref.token:
                     return True
@@ -504,21 +519,23 @@ class HostServer:
             def do_GET(self):
                 u0 = urlparse(self.path)
                 if u0.path == "/local/workers":
-                    if not self._is_localhost():
-                        self._send_json(403, {"ok": False, "err": "localhost only"})
+                    if not self._allow_transcode_peer():
+                        self._send_json(403, {"ok": False, "err": "forbidden"})
                         return
                     from . import worker_hub as _wh
                     ws = [w for w in srv_ref.workers.list_workers() if w.get("online") and not w.get("paused") and w.get("share_ok", True)]
-                    self._send_json(200, {
+                    resp = {
                         "ok": True,
                         "online": len(ws),
                         "capacity": srv_ref.workers.remote_vert_capacity(),
-                        "share_root": _wh.common_share_root(srv_ref.st),
                         "workers": [
                             {"id": w["worker_id"], "name": w.get("name") or w.get("hostname"), "gpu": w.get("gpu") or "", "busy": int(w.get("busy") or 0)}
                             for w in ws
                         ],
-                    })
+                    }
+                    if self._is_localhost():
+                        resp["share_root"] = _wh.common_share_root(srv_ref.st)
+                    self._send_json(200, resp)
                     return
                 if not self._auth():
                     self._send_json(403, {"ok": False, "err": "配对码不对"})
@@ -614,6 +631,85 @@ class HostServer:
                         self._send_json(200, res)
                     except Exception as e:
                         self._send_json(200, {"ok": False, "err": str(e)[:200]})
+                    return
+                if u0.path == "/local/custom_transcode_stream":
+                    if not self._allow_transcode_peer():
+                        self._send_json(403, {"ok": False, "err": "forbidden"})
+                        return
+                    import uuid as _uuid
+                    from urllib.parse import quote as _quote
+                    from . import worker_hub as _wh
+                    n_len = int(self.headers.get("Content-Length") or 0)
+                    if n_len <= 0 or n_len > 4 * 1024 * 1024 * 1024:
+                        self._send_json(400, {"ok": False, "err": "invalid content length"})
+                        return
+                    try:
+                        cfg_b64 = self.headers.get("X-Transcode-Cfg") or ""
+                        cfg_dict = json.loads(base64.b64decode(cfg_b64).decode("utf-8")) if cfg_b64 else {}
+                    except Exception:
+                        cfg_dict = {}
+                    sr = _wh.common_share_root(srv_ref.st)
+                    if not sr or not os.path.isdir(sr):
+                        self._send_json(500, {"ok": False, "err": "shared staging unavailable"})
+                        return
+                    stage_dir = os.path.join(sr, ".vtool_stage")
+                    os.makedirs(stage_dir, exist_ok=True)
+                    jid = _uuid.uuid4().hex[:12]
+                    ext = os.path.splitext(str(cfg_dict.get("filename") or "video.mp4"))[1] or ".mp4"
+                    if not ext.startswith(".") or len(ext) > 8:
+                        ext = ".mp4"
+                    staged_in = os.path.join(stage_dir, f"{jid}_in{ext}")
+                    staged_out = os.path.join(stage_dir, f"{jid}_out.mp4")
+                    try:
+                        rem = n_len
+                        with open(staged_in, "wb") as f_in:
+                            while rem > 0:
+                                chunk = self.rfile.read(min(256 * 1024, rem))
+                                if not chunk:
+                                    break
+                                f_in.write(chunk)
+                                rem -= len(chunk)
+                        if rem > 0:
+                            self._send_json(400, {"ok": False, "err": "incomplete upload"})
+                            return
+                        wid = srv_ref.workers.pick_worker("", "custom_transcode", srv_ref.st)
+                        if not wid:
+                            self._send_json(200, {"ok": False, "busy": True, "err": "暂无空闲子端"})
+                            return
+                        res = srv_ref.workers.run_custom_transcode(
+                            srv_ref.st, staged_in, staged_out, cfg_dict, worker_id=wid,
+                        )
+                        if not res.get("ok") or not os.path.isfile(staged_out):
+                            self._send_json(200, {"ok": False, "err": str(res.get("err") or "转码失败")})
+                            return
+                        out_sz = os.path.getsize(staged_out)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "video/mp4")
+                        self.send_header("Content-Length", str(out_sz))
+                        self.send_header("X-Transcode-Ok", "1")
+                        self.send_header("X-Worker-Name", _quote(str(res.get("worker_name") or "")))
+                        self.send_header("X-Encoder", _quote(str(res.get("encoder") or "局域网子端")))
+                        self.send_header("X-New-W", str(int(res.get("new_w") or 0)))
+                        self.send_header("X-New-H", str(int(res.get("new_h") or 0)))
+                        self.send_header("X-New-Kbps", str(int(res.get("new_kbps") or 0)))
+                        self.send_header("X-New-Bytes", str(out_sz))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        with open(staged_out, "rb") as f_out:
+                            for chunk in iter(lambda: f_out.read(256 * 1024), b""):
+                                self.wfile.write(chunk)
+                    except Exception as e:
+                        try:
+                            self._send_json(200, {"ok": False, "err": str(e)[:200]})
+                        except Exception:
+                            pass
+                    finally:
+                        for p_tmp in (staged_in, staged_out):
+                            if p_tmp and os.path.exists(p_tmp):
+                                try:
+                                    os.remove(p_tmp)
+                                except OSError:
+                                    pass
                     return
                 if not self._auth():
                     self._send_json(403, {"ok": False, "err": "配对码不对"})
