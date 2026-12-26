@@ -684,7 +684,7 @@ class WorkerNode:
             return {"ok": False, "error": "missing ffmpeg.exe"}
 
         enable_resize = bool(task.get("enable_resize", True))
-        orientation = str(task.get("orientation") or "landscape")
+        orientation = str(task.get("orientation") or "auto")
         bg_style = str(task.get("bg_style") or "black")
         enable_bitrate = bool(task.get("enable_bitrate", True))
         target_kbps = max(300, min(50000, int(task.get("target_kbps") or 6000)))
@@ -702,7 +702,12 @@ class WorkerNode:
 
         vf_args: list[str] = []
         if enable_resize:
-            tw, th = (1920, 1080) if orientation == "landscape" else (1080, 1920)
+            if orientation == "landscape":
+                tw, th = 1920, 1080
+            elif orientation == "portrait":
+                tw, th = 1080, 1920
+            else:
+                tw, th = (1080, 1920) if (h > w > 0) else (1920, 1080)
             same_ratio = (w > 0 and h > 0 and abs((w / h) - (tw / th)) / (tw / th) <= 0.03)
             if same_ratio:
                 vf_args = ["-vf", f"scale={tw}:{th},setsar=1,format=yuv420p"]
@@ -728,25 +733,25 @@ class WorkerNode:
         if enable_bitrate:
             if self.has_nvenc:
                 enc_plans.append(("显卡 NVENC", [
-                    "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "cbr", "-cbr", "1",
+                    "-c:v", "h264_nvenc", "-profile:v", "main", "-preset", "p5", "-rc", "cbr", "-cbr", "1",
                     "-b:v", f"{target_kbps}k", "-minrate", f"{target_kbps}k",
                     "-maxrate", f"{target_kbps}k", "-bufsize", f"{target_kbps}k",
                 ]))
                 enc_plans.append(("显卡 NVENC", [
-                    "-c:v", "h264_nvenc", "-preset", "fast", "-rc", "cbr", "-cbr", "1",
+                    "-c:v", "h264_nvenc", "-profile:v", "main", "-preset", "fast", "-rc", "cbr", "-cbr", "1",
                     "-b:v", f"{target_kbps}k", "-minrate", f"{target_kbps}k",
                     "-maxrate", f"{target_kbps}k", "-bufsize", f"{target_kbps}k",
                 ]))
             enc_plans.append(("CPU x264", [
-                "-c:v", "libx264", "-preset", "veryfast",
+                "-c:v", "libx264", "-profile:v", "main", "-preset", "veryfast",
                 "-b:v", f"{target_kbps}k", "-minrate", f"{target_kbps}k",
                 "-maxrate", f"{target_kbps}k", "-bufsize", f"{target_kbps}k",
                 "-x264-params", "nal-hrd=cbr:force-cfr=1",
             ]))
         else:
             if self.has_nvenc:
-                enc_plans.append(("显卡 NVENC", ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "22", "-b:v", "0"]))
-            enc_plans.append(("CPU x264", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]))
+                enc_plans.append(("显卡 NVENC", ["-c:v", "h264_nvenc", "-profile:v", "main", "-preset", "p5", "-rc", "vbr", "-cq", "22", "-b:v", "0"]))
+            enc_plans.append(("CPU x264", ["-c:v", "libx264", "-profile:v", "main", "-preset", "veryfast", "-crf", "21"]))
 
         tmp_local = Path(tempfile.gettempdir()) / f"mw_ct_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4"
         self._progress(tid, "显卡转码中" if self.has_nvenc else "CPU 转码中")
@@ -757,7 +762,7 @@ class WorkerNode:
                 cmd = [
                     self.ff, "-hide_banner", "-loglevel", "error", "-y",
                     "-i", str(src_p), *vf_args, *enc,
-                    "-c:a", "aac", "-b:a", f"{audio_kbps}k",
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", f"{audio_kbps}k",
                     "-movflags", "+faststart", str(tmp_local),
                 ]
                 p = subprocess.run(cmd, capture_output=True, timeout=600, creationflags=_NOWIN)
