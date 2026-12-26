@@ -1091,7 +1091,7 @@ class WorkerHub:
         res = self._submit_and_wait(worker_id, "custom_transcode", payload, timeout=timeout, stopped=stopped)
         if not res.get("ok"):
             raise WorkerLostError(str(res.get("error") or "子端直连 NAS 转码失败"))
-        if not _wait_smb_file(no, timeout=8.0):
+        if not _wait_smb_file(no, tries=25):
             raise WorkerLostError("子端转码后共享盘找不到成品文件")
         return {
             "ok": True,
