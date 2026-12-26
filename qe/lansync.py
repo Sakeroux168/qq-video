@@ -632,6 +632,24 @@ class HostServer:
                     except Exception as e:
                         self._send_json(200, {"ok": False, "err": str(e)[:200]})
                     return
+                if u0.path == "/local/custom_transcode_unc":
+                    if not self._allow_transcode_peer():
+                        self._send_json(403, {"ok": False, "err": "forbidden"})
+                        return
+                    try:
+                        body = self._json_in()
+                        unc_src = str(body.get("unc_src") or "").strip()
+                        unc_out = str(body.get("unc_out") or "").strip()
+                        cfg_dict = dict(body.get("cfg") or {})
+                        wid = srv_ref.workers.pick_worker("", "custom_transcode", srv_ref.st)
+                        if not wid:
+                            self._send_json(200, {"ok": False, "busy": True, "err": "暂无空闲子端"})
+                            return
+                        res = srv_ref.workers.run_custom_transcode_unc(unc_src, unc_out, cfg_dict, worker_id=wid)
+                        self._send_json(200, res)
+                    except Exception as e:
+                        self._send_json(200, {"ok": False, "fallback_stream": True, "err": str(e)[:200]})
+                    return
                 if u0.path == "/local/custom_transcode_stream":
                     if not self._allow_transcode_peer():
                         self._send_json(403, {"ok": False, "err": "forbidden"})

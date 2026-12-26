@@ -673,13 +673,32 @@ class WorkerNode:
     # ---------------- Task 1c: Custom resize + CBR bitrate transcode ----------------
     def _do_custom_transcode(self, task: dict) -> dict:
         tid = task["task_id"]
-        src = safe_join(self.share_root, task.get("rel_path", ""))
-        out_rel = str(task.get("out_rel") or "").strip()
-        out_abs = safe_join(self.share_root, out_rel)
+        unc_src = str(task.get("unc_src") or "").strip()
+        unc_out = str(task.get("unc_out") or "").strip()
+        use_unc = False
+        if unc_src and unc_out:
+            # 安全白名单：只允许同公司 NAS (\\10.1.16.9\) 且不含 .. 越权
+            norm_s = os.path.normpath(unc_src)
+            norm_o = os.path.normpath(unc_out)
+            if (
+                norm_s.startswith("\\\\10.1.16.9\\")
+                and norm_o.startswith("\\\\10.1.16.9\\")
+                and ".." not in norm_s.split("\\")
+                and ".." not in norm_o.split("\\")
+            ):
+                src = norm_s
+                out_abs = norm_o
+                use_unc = True
+            else:
+                return {"ok": False, "error": "invalid unc path"}
+        else:
+            src = safe_join(self.share_root, task.get("rel_path", ""))
+            out_rel = str(task.get("out_rel") or "").strip()
+            out_abs = safe_join(self.share_root, out_rel)
         if not src or not os.path.isfile(src):
-            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+            return {"ok": False, "error": f"source not found: {unc_src or task.get('rel_path')}"}
         if not out_abs:
-            return {"ok": False, "error": f"invalid out_rel: {out_rel}"}
+            return {"ok": False, "error": f"invalid out path: {unc_out or task.get('out_rel')}"}
         if not self.ff:
             return {"ok": False, "error": "missing ffmpeg.exe"}
 
@@ -791,7 +810,8 @@ class WorkerNode:
                     pass
             return {
                 "ok": True,
-                "out_rel": rel_from(self.share_root, str(out_p)),
+                "out_rel": "" if use_unc else rel_from(self.share_root, str(out_p)),
+                "unc_out": str(out_p) if use_unc else "",
                 "new_w": int(out_info.get("w") or 0),
                 "new_h": int(out_info.get("h") or 0),
                 "new_kbps": int(out_info.get("kbps") or 0),

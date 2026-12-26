@@ -1057,6 +1057,53 @@ class WorkerHub:
                     except OSError:
                         pass
 
+    def run_custom_transcode_unc(
+        self,
+        unc_src: str,
+        unc_out: str,
+        cfg_dict: dict[str, Any],
+        *,
+        worker_id: str,
+        stopped: Callable[[], bool] | None = None,
+        timeout: float = 600.0,
+    ) -> dict[str, Any]:
+        """零拷贝直连 NAS 转码：源片与成品都在 \\\\10.1.16.9\\ 共享盘时，子端直接读 NAS -> 本地 SSD 转码 -> 直接写回 NAS，
+        主控与发起端全程 0 字节中转，彻底避免 6 次重复网络拷贝！"""
+        ns = os.path.normpath(str(unc_src or "").strip())
+        no = os.path.normpath(str(unc_out or "").strip())
+        if not ns.startswith("\\\\10.1.16.9\\") or not no.startswith("\\\\10.1.16.9\\"):
+            raise WorkerLostError("非共享盘 UNC 路径")
+        if ".." in ns.split("\\") or ".." in no.split("\\"):
+            raise WorkerLostError("非法路径")
+        payload = {
+            "unc_src": ns,
+            "unc_out": no,
+            "title": os.path.basename(ns),
+            "enable_resize": bool(cfg_dict.get("enable_resize", True)),
+            "orientation": str(cfg_dict.get("orientation") or "auto"),
+            "bg_style": str(cfg_dict.get("bg_style") or "black"),
+            "enable_bitrate": bool(cfg_dict.get("enable_bitrate", True)),
+            "target_kbps": int(cfg_dict.get("target_kbps") or 6000),
+            "audio_kbps": int(cfg_dict.get("audio_kbps") or 128),
+            "w": int(cfg_dict.get("w") or 0),
+            "h": int(cfg_dict.get("h") or 0),
+        }
+        res = self._submit_and_wait(worker_id, "custom_transcode", payload, timeout=timeout, stopped=stopped)
+        if not res.get("ok"):
+            raise WorkerLostError(str(res.get("error") or "子端直连 NAS 转码失败"))
+        if not _wait_smb_file(no, timeout=8.0):
+            raise WorkerLostError("子端转码后共享盘找不到成品文件")
+        return {
+            "ok": True,
+            "out_path": no,
+            "worker_name": self.worker_name(worker_id),
+            "new_w": int(res.get("new_w") or 0),
+            "new_h": int(res.get("new_h") or 0),
+            "new_kbps": int(res.get("new_kbps") or 0),
+            "new_bytes": int(res.get("new_bytes") or (os.path.getsize(no) if os.path.isfile(no) else 0)),
+            "encoder": f"子端「{self.worker_name(worker_id)}」",
+        }
+
     def run_slim_vertical(
         self,
         st: dict,
