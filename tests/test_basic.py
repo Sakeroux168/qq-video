@@ -13202,14 +13202,26 @@ def test_leader_board_web(tmp: Path):
                 AP._ACTIVE_RUNS.pop(999001, None)
             LB.invalidate_cache()
 
-        # 8c. 正在检查中（_BOARD_CHECKING）同样隐藏待核对按钮并拒绝改名/移走/点可发，防边查边改冲突
+        # 8c. 正在检查中（_BOARD_CHECKING）同样隐藏待核对按钮并拒绝改名/移走/点可发，同时带出 5 项分步检查进度
         with LB._LOCK:
-            LB._BOARD_CHECKING["CSGO战神君"] = {"done": 1, "total": 5, "detail": "检查中 1/5"}
+            LB._BOARD_CHECKING["CSGO战神君"] = {
+                "done": 1, "total": 5, "detail": "正在逐项检查（已完成 1/5 条）…",
+                "current": "正在查无声检测：《测试片》",
+                "steps": [
+                    {"key": "dup", "label": "重名核对", "done": 5, "total": 5, "hits": 0},
+                    {"key": "corrupt", "label": "文件损坏", "done": 3, "total": 5, "hits": 0},
+                    {"key": "long", "label": "时长超长", "done": 3, "total": 5, "hits": 0},
+                    {"key": "audio", "label": "无声检测", "done": 1, "total": 5, "hits": 1},
+                    {"key": "outro", "label": "片尾求关注", "done": 1, "total": 5, "hits": 0},
+                ],
+            }
         try:
             st_ck = LB.get_state(st, rec, day_iso=day_iso, force_scan=False)
             acc_ck = next(a for a in st_ck["accounts"] if a["nick"] == "CSGO战神君")
-            check(acc_ck["state"] == "checking" and acc_ck["issues"] == [] and acc_ck["videos"] == [],
-                  f"检查中隐藏操作项与视频列表 -> {acc_ck}")
+            cp = acc_ck.get("check_progress") or {}
+            check(acc_ck["state"] == "checking" and acc_ck["issues"] == [] and acc_ck["videos"] == []
+                  and len(cp.get("steps") or []) == 5 and "无声检测" in (cp.get("current") or ""),
+                  f"检查中展示 5 项分步进度且隐藏操作按钮 -> {acc_ck}")
             r_ck_blk = LB.handle_action(st, rec, {"action": "trash_item", "id": au_id})
             check(not r_ck_blk["ok"] and "检查中" in r_ck_blk["err"], f"检查中拒绝移走 -> {r_ck_blk}")
         finally:

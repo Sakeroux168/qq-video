@@ -569,12 +569,17 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
             c_tot = max(1, int(chk_info.get("total") or 1))
             badge = f"检查中 {c_done}/{c_tot}"
             tone = "acc"
-            detail = str(chk_info.get("detail") or f"正在逐条核查损坏、超长、无声与片尾（{c_done}/{c_tot}）…")
+            detail = str(chk_info.get("detail") or f"正在逐条检查（已完成 {c_done}/{c_tot} 条），查完自动显示结果…")
             can_release = False
             can_check = False
             issues = []                               # 检查未完先锁住修改按钮，查完自动弹出完整问题清单
             all_vids = []
-            chk_prog = {"done": c_done, "total": c_tot}
+            chk_prog = {
+                "done": c_done,
+                "total": c_tot,
+                "current": str(chk_info.get("current") or ""),
+                "steps": [dict(x) for x in (chk_info.get("steps") or [])],
+            }
         elif quota > 0 and sent >= quota and not is_free:
             state = "done"
             badge = "已发满 ✓"
@@ -605,24 +610,24 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
             if unchecked_cnt > 0:
                 badge = f"待检查 {total_local} 条"
                 tone = "warn"
-                detail = f"「{w_lbl}」共 {total_local} 条（有 {unchecked_cnt} 条还没查声音/片尾），点「开始检查」过一遍"
+                detail = f"「{w_lbl}」共 {total_local} 条，点「开始检查」核查：损坏、重名、超长、无声、片尾求关注"
                 can_check = True
             else:
                 badge = "已查完 · 待放行"
                 tone = "ok"
-                detail = f"「{w_lbl}」{ready_cnt} 条已查完无硬伤，点右侧「已检查，可发」立即开跑"
+                detail = f"「{w_lbl}」{ready_cnt} 条已查完无问题，点右侧「已检查，可发」立即安排发布"
             can_release = True
         elif ready_cnt > 0:
             state = "ready"
             if unchecked_cnt > 0:
                 badge = f"待检查 {total_local} 条"
                 tone = "acc"
-                detail = f"今日素材已到位共 {total_local} 条（有 {unchecked_cnt} 条还没查声音/片尾），可先点检查或直接放行"
+                detail = f"今日素材共 {total_local} 条，点「开始检查」核查：损坏、重名、超长、无声、片尾求关注"
                 can_check = True
             else:
                 badge = f"已查完 · {ready_cnt} 条"
                 tone = "ok"
-                detail = f"✓ {ready_cnt} 条已查完无硬伤，点右侧可立即开发"
+                detail = f"✓ {ready_cnt} 条已查完无问题，点右侧「已检查，可发」立即安排发布"
             can_release = True
         else:
             state = "empty"
@@ -785,8 +790,9 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
         vids = sc["videos"]
         if not vids:
             return {"ok": False, "err": f"「{nick}」今天文件夹里还没有未发视频"}
+        dup_hits = sum(1 for it in (sc.get("issues") or []) if "dup" in (it.get("kinds") or [it.get("kind")]))
         aplog.write("组长看板", f"组长发起质检：「{nick}」（共 {len(vids)} 条，主机+在线子端并行核查 5 项硬伤）", level="INFO", account=nick, day_iso=day_iso)
-        _spawn_cluster_check(st, nick, vids, day_iso)
+        _spawn_cluster_check(st, nick, vids, day_iso, dup_hits=dup_hits)
         return {"ok": True, "msg": f"已开始检查「{nick}」（共 {len(vids)} 条）"}
 
     if action == "release_account":
@@ -835,13 +841,36 @@ def _notify_mutated():
             pass
 
 
-def _spawn_cluster_check(st, nick: str, vids: list[apisrc.ApiVideo], day_iso: str, deps: dict | None = None):
+def _spawn_cluster_check(st, nick: str, vids: list[apisrc.ApiVideo], day_iso: str, deps: dict | None = None, dup_hits: int = 0):
     """主机 + 全部在线子端并行跑完单号 5 项硬伤检查（损坏 / 重名 / 超长 / 无声 / 片尾求关注），
     结果直接写进各共享缓存（dimcache / audiocheck.STORE / wmstore.OUTRO），本机发视频时秒命中不重复跑。"""
     deps = deps or {}
     total = len(vids)
+    vis_ai = aiconf.vision(st)
+    want_long = bool(st.get("long_check", True))
+    want_audio = bool(st.get("audio_check", True))
+    want_outro = bool(st.get("outro_check", True)) and (bool(vis_ai.key) or deps.get("outro_check_fn") is not None)
+
+    init_steps: list[dict[str, Any]] = [
+        {"key": "dup", "label": "重名核对", "done": total, "total": total, "hits": int(dup_hits)},
+        {"key": "corrupt", "label": "文件损坏", "done": 0, "total": total, "hits": 0},
+    ]
+    if want_long:
+        init_steps.append({"key": "long", "label": "时长超长", "done": 0, "total": total, "hits": 0})
+    if want_audio:
+        init_steps.append({"key": "audio", "label": "无声检测", "done": 0, "total": total, "hits": 0})
+    if want_outro:
+        init_steps.append({"key": "outro", "label": "片尾求关注", "done": 0, "total": total, "hits": 0})
+
     with _LOCK:
-        _BOARD_CHECKING[nick] = {"done": 0, "total": total, "detail": f"正在检查 0/{total} 条…", "started_at": time.time()}
+        _BOARD_CHECKING[nick] = {
+            "done": 0,
+            "total": total,
+            "detail": f"正在检查这 {len(init_steps)} 项（已完成 0/{total} 条）…",
+            "current": "正在准备开始逐条检查…",
+            "steps": init_steps,
+            "started_at": time.time(),
+        }
 
     def _run():
         ff = str(deps.get("ffmpeg_path") or vertical.ffmpeg_path() or "")
@@ -849,19 +878,38 @@ def _spawn_cluster_check(st, nick: str, vids: list[apisrc.ApiVideo], day_iso: st
         rem_cap = whub.remote_check_capacity() if whub is not None else 0
         # 本机最多 2 路 + 所有在线子端并发（最多 16 路），40 条视频几秒扫完且绝不卡主机
         max_w = min(max(3, rem_cap + 2), 16, max(1, total))
-        vis_ai = aiconf.vision(st)
-        want_audio = bool(st.get("audio_check", True))
-        want_outro = bool(st.get("outro_check", True)) and (bool(vis_ai.key) or deps.get("outro_check_fn") is not None)
         au_fn = deps.get("audio_check_fn", audiocheck.check)
         ou_fn = deps.get("outro_check_fn", outrocheck.check)
         done_n = [0]
         dlock = threading.Lock()
 
+        def _set_cur(msg: str):
+            with _LOCK:
+                if nick in _BOARD_CHECKING:
+                    _BOARD_CHECKING[nick]["current"] = msg
+
+        def _bump_step(key: str, hit: bool = False):
+            with _LOCK:
+                ent_c = _BOARD_CHECKING.get(nick)
+                if not ent_c:
+                    return
+                for s_it in ent_c.get("steps") or []:
+                    if s_it.get("key") == key:
+                        s_it["done"] = min(total, int(s_it.get("done") or 0) + 1)
+                        if hit:
+                            s_it["hits"] = int(s_it.get("hits") or 0) + 1
+                        break
+
         def _one(v: apisrc.ApiVideo):
+            did_corrupt = did_long = did_audio = did_outro = False
+            short_t = (v.title or "")[:20]
             try:
                 if nick in _all_running(st):
                     return
+                _set_cur(f"正在查文件损坏与时长：《{short_t}》")
                 if not os.path.isfile(v.path) or os.path.getsize(v.path) < 1024:
+                    _bump_step("corrupt", hit=True)
+                    did_corrupt = True
                     return
                 # 1) 基础探针（分辨率 / 时长 / 有无音轨）
                 wh = dimcache.get(v.path)
@@ -878,60 +926,92 @@ def _spawn_cluster_check(st, nick: str, vids: list[apisrc.ApiVideo], day_iso: st
                         if has_audio is False and audiocheck.STORE.get(v.path) is None:
                             audiocheck.STORE.put(v.path, {"hits": [{"kind": "none"}]})
                     else:
+                        _bump_step("corrupt", hit=True)
+                        did_corrupt = True
                         return
+                _bump_step("corrupt", hit=False)
+                did_corrupt = True
                 dur_f = float(dur or 0.0)
+                if want_long:
+                    is_long = dur_f > 600.0 and not longcheck.store().ok(nick, v.title)
+                    _bump_step("long", hit=is_long)
+                    did_long = True
 
                 # 2) 无声检查（优先派给在线子端并行跑，无空闲子端则本机限流 2 路跑）
-                if want_audio and audiocheck.STORE.get(v.path) is None:
-                    rem_au = None
-                    if au_fn is audiocheck.check and whub is not None and has_audio is not False:
-                        wid = whub.pick_worker(nick, "audio_check", st)
-                        if wid:
-                            try:
-                                rem_au = whub.run_audio_check(
-                                    st, v.path, dur=dur_f, has_audio=has_audio,
-                                    account=nick, title=v.title, worker_id=wid,
-                                )
-                            except Exception:
-                                rem_au = None
-                    if rem_au is not None:
-                        audiocheck.STORE.put(v.path, rem_au)
-                    elif au_fn is audiocheck.check and ff:
-                        with _LOCAL_FF_SEM:
-                            audiocheck.STORE.put(v.path, au_fn(v.path, ff, has_audio=has_audio, dur=dur_f))
-                    elif au_fn is not audiocheck.check:
-                        audiocheck.STORE.put(v.path, au_fn(v.path, ff, has_audio=has_audio, dur=dur_f))
+                if want_audio:
+                    _set_cur(f"正在查无声检测：《{short_t}》")
+                    au_res = audiocheck.STORE.get(v.path)
+                    if au_res is None:
+                        rem_au = None
+                        if au_fn is audiocheck.check and whub is not None and has_audio is not False:
+                            wid = whub.pick_worker(nick, "audio_check", st)
+                            if wid:
+                                try:
+                                    rem_au = whub.run_audio_check(
+                                        st, v.path, dur=dur_f, has_audio=has_audio,
+                                        account=nick, title=v.title, worker_id=wid,
+                                    )
+                                except Exception:
+                                    rem_au = None
+                        if rem_au is not None:
+                            au_res = rem_au
+                            audiocheck.STORE.put(v.path, au_res)
+                        elif au_fn is audiocheck.check and ff:
+                            with _LOCAL_FF_SEM:
+                                au_res = au_fn(v.path, ff, has_audio=has_audio, dur=dur_f)
+                            audiocheck.STORE.put(v.path, au_res)
+                        elif au_fn is not audiocheck.check:
+                            au_res = au_fn(v.path, ff, has_audio=has_audio, dur=dur_f)
+                            audiocheck.STORE.put(v.path, au_res)
+                    _bump_step("audio", hit=bool(au_res and audiocheck.flagged(au_res)))
+                    did_audio = True
 
                 # 3) 片尾求关注检查（优先派给在线子端抽尾帧，主机只做轻判断；无空闲子端则本机限流 2 路跑）
-                if want_outro and wmstore.OUTRO.get(v.path) is None:
-                    pre_o = None
-                    if ou_fn is outrocheck.check and whub is not None:
-                        wid = whub.pick_worker(nick, "extract_frames", st)
-                        if wid:
-                            try:
-                                _d_o, pre_o = whub.run_extract_frames(
-                                    st, v.path, mode="outro", dur=dur_f,
-                                    account=nick, title=v.title, worker_id=wid,
-                                )
-                            except Exception:
-                                pre_o = None
-                    if ou_fn is outrocheck.check and pre_o is not None:
-                        wmstore.OUTRO.put(v.path, outrocheck.check(v.path, ff, dur_f or 1.0, vis_ai, pre_frames=pre_o))
-                    elif ou_fn is outrocheck.check and ff:
-                        with _LOCAL_FF_SEM:
-                            wmstore.OUTRO.put(v.path, ou_fn(v.path, ff, dur_f or 1.0, vis_ai))
-                    elif ou_fn is not outrocheck.check:
-                        wmstore.OUTRO.put(v.path, ou_fn(v.path, ff, dur_f or 1.0, vis_ai))
+                if want_outro:
+                    _set_cur(f"正在查片尾求关注：《{short_t}》")
+                    ou_res = wmstore.OUTRO.get(v.path)
+                    if ou_res is None:
+                        pre_o = None
+                        if ou_fn is outrocheck.check and whub is not None:
+                            wid = whub.pick_worker(nick, "extract_frames", st)
+                            if wid:
+                                try:
+                                    _d_o, pre_o = whub.run_extract_frames(
+                                        st, v.path, mode="outro", dur=dur_f,
+                                        account=nick, title=v.title, worker_id=wid,
+                                    )
+                                except Exception:
+                                    pre_o = None
+                        if ou_fn is outrocheck.check and pre_o is not None:
+                            ou_res = outrocheck.check(v.path, ff, dur_f or 1.0, vis_ai, pre_frames=pre_o)
+                            wmstore.OUTRO.put(v.path, ou_res)
+                        elif ou_fn is outrocheck.check and ff:
+                            with _LOCAL_FF_SEM:
+                                ou_res = ou_fn(v.path, ff, dur_f or 1.0, vis_ai)
+                            wmstore.OUTRO.put(v.path, ou_res)
+                        elif ou_fn is not outrocheck.check:
+                            ou_res = ou_fn(v.path, ff, dur_f or 1.0, vis_ai)
+                            wmstore.OUTRO.put(v.path, ou_res)
+                    _bump_step("outro", hit=bool(ou_res and wmstore.blocks(ou_res)))
+                    did_outro = True
             except Exception:
                 pass
             finally:
+                if not did_corrupt:
+                    _bump_step("corrupt", hit=False)
+                if want_long and not did_long:
+                    _bump_step("long", hit=False)
+                if want_audio and not did_audio:
+                    _bump_step("audio", hit=False)
+                if want_outro and not did_outro:
+                    _bump_step("outro", hit=False)
                 with dlock:
                     done_n[0] += 1
                     dn = done_n[0]
                 with _LOCK:
                     if nick in _BOARD_CHECKING:
                         _BOARD_CHECKING[nick]["done"] = dn
-                        _BOARD_CHECKING[nick]["detail"] = f"正在逐条核查损坏、超长、无声与片尾（{dn}/{total}）…"
+                        _BOARD_CHECKING[nick]["detail"] = f"正在逐项检查（已完成 {dn}/{total} 条），查完自动显示全部结果…"
 
         try:
             with ThreadPoolExecutor(max_workers=max_w) as ex:
@@ -1140,6 +1220,14 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .acc-card.done{opacity:.72}
 .acc-card.issues{border-color:var(--warn)}
 .acc-card.running,.acc-card.checking{border-color:var(--acc)}
+.chk-box{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.chk-hdr{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--acc);font-weight:600}
+.chk-steps{display:flex;flex-wrap:wrap;gap:6px}
+.chk-pill{font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--mu)}
+.chk-pill.doing{background:var(--acc-bg);border-color:var(--acc);color:var(--acc)}
+.chk-pill.ok{background:var(--ok-bg);border-color:transparent;color:var(--ok)}
+.chk-pill.warn{background:var(--warn-bg);border-color:transparent;color:var(--warn)}
+.chk-cur{font-size:11px;color:var(--mu);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .vlist{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;max-height:280px;overflow:auto}
 .vrow{display:flex;align-items:center;gap:8px;font-size:12px;padding:5px 7px;border-radius:7px;background:var(--card);border:1px solid var(--line)}
 .vrow-t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1387,7 +1475,7 @@ function render(){
   const list = (STATE.accounts||[]).filter(a=>{
     if(undoneOnly && a.state==='done') return false;
     if(FLT==='issues' && a.state!=='issues') return false;
-    if(FLT==='waiting' && a.state!=='waiting' && a.state!=='ready') return false;
+    if(FLT==='waiting' && a.state!=='waiting' && a.state!=='ready' && a.state!=='checking') return false;
     if(FLT==='running' && a.state!=='running') return false;
     if(FLT==='done' && a.state!=='done') return false;
     if(kw){
@@ -1416,6 +1504,23 @@ function render(){
     const relBtn = a.can_release
       ? `<button class="btn-ok" onclick="releaseAccount('${esc(a.nick)}',${a.ready_count},${a.unchecked_count||0})">✓ 已检查，可发</button>`
       : '';
+    let chkHtml = '';
+    if(a.state==='checking' && chkProg && chkProg.steps && chkProg.steps.length){
+      const pills = chkProg.steps.map(s=>{
+        const d = s.done||0, t = Math.max(1, s.total||1), h = s.hits||0;
+        const finished = d >= t;
+        const cls = h > 0 ? 'warn' : (finished ? 'ok' : (d > 0 ? 'doing' : ''));
+        const ico = h > 0 ? '⚠ ' : (finished ? '✓ ' : (d > 0 ? '⏳ ' : '○ '));
+        const tail = finished ? (h > 0 ? ` · 发现 ${h} 条` : '') : ` ${d}/${t}` + (h > 0 ? ` · 发现 ${h} 条` : '');
+        return `<span class="chk-pill ${cls}">${ico}${esc(s.label)}${tail}</span>`;
+      }).join('');
+      const curLine = chkProg.current ? `<div class="chk-cur">${esc(chkProg.current)}</div>` : '';
+      chkHtml = `<div class="chk-box">
+        <div class="chk-hdr"><span>检查项目进度（共 ${chkProg.steps.length} 项）</span><span>${chkProg.done} / ${chkProg.total} 条</span></div>
+        <div class="chk-steps">${pills}</div>
+        ${curLine}
+      </div>`;
+    }
     let issueHtml = '';
     if(a.issues && a.issues.length){
       const rows = a.issues.map(it=>{
@@ -1474,6 +1579,7 @@ function render(){
         <div class="prog-track"><div class="prog-fill ${fillCls}" style="width:${pct}%"></div></div>
         <div class="prog-num">${progTxt}</div>
       </div>
+      ${chkHtml}
       ${issueHtml}
       ${vidsHtml}
     </div>`;
