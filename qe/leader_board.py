@@ -13,6 +13,7 @@ import json
 import os
 import random
 import re
+import struct
 import subprocess
 import threading
 import time
@@ -46,6 +47,8 @@ _NOWIN = 0x08000000 if os.name == "nt" else 0
 _LOCK = threading.RLock()
 _LOCAL_FF_SEM = threading.Semaphore(2)              # 本机 FFmpeg 最多 2 路，其余全部自动分流给在线子端并行跑
 _MEDIA_MAP: dict[str, dict[str, Any]] = {}          # vid_id -> {path, account, title, dur, shot, kind, day_iso}
+_DUR_CACHE: dict[tuple[str, int, int], float] = {}  # (norm_path, size, mtime_ns) -> exact duration sec
+_BG_PROBE_SEEN: set[str] = set()                    # 已排队后台探针的非 MP4 文件，避免重复起线程
 _SCAN_CACHE: dict[str, Any] = {"ts": 0.0, "day": "", "data": None}
 _SCAN_COOLDOWN = 12.0                               # 组长手动刷新冷却秒数，防狂点打满磁盘/CPU
 _BOARD_RUNNING: dict[str, dict[str, Any]] = {}      # 本模块正在后台发布的账号 -> {stage, detail, started_at}
@@ -278,6 +281,121 @@ def _is_checking(nick: str) -> bool:
         return str(nick or "") in _BOARD_CHECKING
 
 
+def _fast_mp4_dur(path: str) -> float | None:
+    """毫秒级读取 MP4/MOV/M4V 的 moov->mvhd 精确时长（纯 Python 读头，不起 FFmpeg，零卡顿）。"""
+    try:
+        st_f = os.stat(path)
+        if st_f.st_size < 1024:
+            return None
+        ck = (os.path.normcase(path), int(st_f.st_size), int(st_f.st_mtime_ns))
+        if ck in _DUR_CACHE:
+            return _DUR_CACHE[ck]
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in (".mp4", ".mov", ".m4v"):
+            return None
+        fsize = st_f.st_size
+        with open(path, "rb") as f:
+            pos = 0
+            for _ in range(64):
+                if pos + 8 > fsize:
+                    break
+                f.seek(pos)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                size, btype = struct.unpack(">I4s", hdr)
+                hdr_len = 8
+                if size == 1:
+                    ext8 = f.read(8)
+                    if len(ext8) < 8:
+                        break
+                    size = struct.unpack(">Q", ext8)[0]
+                    hdr_len = 16
+                elif size == 0:
+                    size = fsize - pos
+                if size < hdr_len:
+                    break
+                if btype == b"moov":
+                    end_moov = min(fsize, pos + size)
+                    sub_pos = pos + hdr_len
+                    for _ in range(64):
+                        if sub_pos + 8 > end_moov:
+                            break
+                        f.seek(sub_pos)
+                        sh = f.read(8)
+                        if len(sh) < 8:
+                            break
+                        ssize, stype = struct.unpack(">I4s", sh)
+                        sh_len = 8
+                        if ssize == 1:
+                            s8 = f.read(8)
+                            if len(s8) < 8:
+                                break
+                            ssize = struct.unpack(">Q", s8)[0]
+                            sh_len = 16
+                        elif ssize == 0:
+                            ssize = end_moov - sub_pos
+                        if ssize < sh_len:
+                            break
+                        if stype == b"mvhd":
+                            data = f.read(min(40, ssize - sh_len))
+                            if len(data) >= 20:
+                                ver = data[0]
+                                if ver == 0:
+                                    timescale, duration = struct.unpack(">II", data[12:20])
+                                elif ver == 1 and len(data) >= 32:
+                                    timescale, duration = struct.unpack(">IQ", data[20:32])
+                                else:
+                                    timescale, duration = 0, 0
+                                if timescale > 0 and duration > 0:
+                                    dur_s = round(duration / timescale, 2)
+                                    if len(_DUR_CACHE) > 4000:
+                                        _DUR_CACHE.clear()
+                                    _DUR_CACHE[ck] = dur_s
+                                    return dur_s
+                            break
+                        sub_pos += ssize
+                    break
+                pos += size
+    except OSError:
+        return None
+    return None
+
+
+def _enqueue_bg_probe(paths: list[str], ff: str):
+    """对非 MP4 或未能快速读出时长的少量视频，后台静默限流探针一次并写入 dimcache。"""
+    if not ff or not paths:
+        return
+    todo: list[str] = []
+    with _LOCK:
+        for p in paths:
+            kp = os.path.normcase(p)
+            if kp not in _BG_PROBE_SEEN:
+                _BG_PROBE_SEEN.add(kp)
+                todo.append(p)
+    if not todo:
+        return
+
+    def _run():
+        changed = False
+        for p in todo[:60]:
+            try:
+                if not os.path.isfile(p) or os.path.getsize(p) < 1024:
+                    continue
+                with _LOCAL_FF_SEM:
+                    info = vertical.probe(p, ff)
+                if info.get("w"):
+                    dimcache.put(p, int(info["w"]), int(info["h"]), dur=float(info.get("dur") or 0.0))
+                    changed = True
+            except Exception:
+                pass
+        if changed:
+            dimcache.save()
+            invalidate_cache()
+
+    threading.Thread(target=_run, daemon=True, name="board_bg_probe").start()
+
+
 def _vid_id(path: str) -> str:
     return hashlib.sha256(os.path.normcase(os.path.abspath(path)).encode("utf-8", errors="ignore")).hexdigest()[:16]
 
@@ -452,6 +570,7 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
     landscape_cnt = 0
     outro_unchecked_cnt = 0
     has_vision_key = bool(aiconf.vision(st).key)
+    bg_need_dur: list[str] = []
 
     for v in videos:
         vid = _vid_id(v.path)
@@ -473,6 +592,12 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
                 bad_read = True
         elif not os.path.isfile(v.path) or os.path.getsize(v.path) < 1024:
             bad_read = True
+        if not bad_read and (dur is None or float(dur or 0.0) <= 0.0):
+            fd = _fast_mp4_dur(v.path)
+            if fd is not None and fd > 0:
+                dur = fd
+            else:
+                bg_need_dur.append(v.path)
 
         dur_f = float(dur or 0.0)
         v_issues: list[dict[str, Any]] = []
@@ -621,6 +746,8 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
         else:
             ready_vs.append(v)
 
+    if bg_need_dur and ff:
+        _enqueue_bg_probe(bg_need_dur, ff)
     return {
         "videos": videos,
         "ready_videos": ready_vs,
@@ -692,6 +819,7 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
     new_media: dict[str, dict[str, Any]] = {}
     unchecked_cnt = unprobed_cnt = landscape_cnt = outro_unchecked_cnt = 0
     has_vision_key = bool(aiconf.vision(st).key)
+    edu_bg_need_dur: list[str] = []
 
     for v in videos:
         vid = _vid_id(v.path)
@@ -713,6 +841,12 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
                 bad_read = True
         elif not os.path.isfile(v.path) or os.path.getsize(v.path) < 1024:
             bad_read = True
+        if not bad_read and (dur is None or float(dur or 0.0) <= 0.0):
+            fd = _fast_mp4_dur(v.path)
+            if fd is not None and fd > 0:
+                dur = fd
+            else:
+                edu_bg_need_dur.append(v.path)
 
         dur_f = float(dur or 0.0)
         v_issues: list[dict[str, Any]] = []
@@ -821,6 +955,8 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
         else:
             ready_vs.append(v)
 
+    if edu_bg_need_dur and ff:
+        _enqueue_bg_probe(edu_bg_need_dur, ff)
     return {
         "videos": videos, "ready_videos": ready_vs, "all_videos": all_videos_out,
         "issues": issues, "outro_items": outro_items,
@@ -942,9 +1078,9 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
 
         if run_info:
             state = "running"
-            badge = "正在发布中"
+            badge = "已通知发布"
             tone = "acc"
-            detail = "发布人员正在发布这个号的视频，暂时不能检查和修改"
+            detail = "已通知发布人员处理这个号的视频，暂时不能检查和修改"
             issues = []
             outro_items = []
             all_vids = []
@@ -2143,6 +2279,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .vlist{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;max-height:280px;overflow:auto}
 .vrow{display:flex;align-items:center;gap:8px;font-size:12px;padding:5px 7px;border-radius:7px;background:var(--card);border:1px solid var(--line)}
 .vrow-t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vrow-dur{font-size:11px;font-weight:600;color:var(--mu);font-variant-numeric:tabular-nums;padding:2px 6px;border-radius:6px;background:var(--card2);flex-shrink:0}
+.vrow-dur.warn{color:var(--warn);background:var(--warn-bg)}
 .acc-head{display:flex;align-items:center;gap:10px}
 .avatar{width:34px;height:34px;border-radius:50%;background:var(--acc-bg);color:var(--acc);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;flex-shrink:0}
 .acc-name{font-size:15px;font-weight:700}
@@ -2219,7 +2357,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
       <button data-f="submitted" id="segSub" hidden>待复核</button>
       <button data-f="issues">待核对问题</button>
       <button data-f="waiting">待放行</button>
-      <button data-f="running">发布中</button>
+      <button data-f="running">已通知发布</button>
       <button data-f="done">已发满</button>
     </div>
     <label id="lblUndone" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--mu);cursor:pointer">
@@ -2280,6 +2418,13 @@ function toast(msg){
   clearTimeout(el._t); el._t = setTimeout(()=>el.classList.remove('show'), 2600);
 }
 function esc(s){return String(s||'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
+function fmtDur(sec){
+  const s = Math.round(Number(sec)||0);
+  if(s <= 0) return '';
+  const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), r = s%60;
+  const p2 = n => String(n).padStart(2,'0');
+  return h > 0 ? `${h}:${p2(m)}:${p2(r)}` : `${p2(m)}:${p2(r)}`;
+}
 function copyText(txt, tip){
   if(navigator.clipboard && window.isSecureContext){
     navigator.clipboard.writeText(txt).then(()=>toast(tip||'已复制')).catch(()=>fallbackCopy(txt,tip));
@@ -2439,7 +2584,7 @@ function render(){
   // 分段计数
   const c = STATE.counts || {};
   $('segSub').hidden = !(c.submitted > 0);
-  const mapLbl = {all:`全部 ${c.all||0}`, submitted:`待复核 ${c.submitted||0}`, issues:`待核对 ${c.issues||0}`, waiting:`待放行 ${c.waiting||0}`, running:`发布中 ${c.running||0}`, done:`已发满 ${c.done||0}`};
+  const mapLbl = {all:`全部 ${c.all||0}`, submitted:`待复核 ${c.submitted||0}`, issues:`待核对 ${c.issues||0}`, waiting:`待放行 ${c.waiting||0}`, running:`已通知发布 ${c.running||0}`, done:`已发满 ${c.done||0}`};
   $('segBar').querySelectorAll('button').forEach(b=>{
     const k=b.dataset.f; b.textContent=mapLbl[k]||k; b.classList.toggle('on', FLT===k);
   });
@@ -2519,10 +2664,14 @@ function render(){
     // 成员端片尾求关注命中清单（带看最后 8 秒、截帧、单条剪片尾）
     let outroHtml = '';
     if(isMember && a.outro_items && a.outro_items.length){
-      const orows = a.outro_items.map(it=>`<div class="issue-item">
+      const orows = a.outro_items.map(it=>{
+        const dTxt = fmtDur(it.dur);
+        const dEl = dTxt ? `<span class="vrow-dur ${it.dur>600?'warn':''}">${dTxt}</span>` : '';
+        return `<div class="issue-item">
         <div class="issue-top">
           <span class="pill warn">片尾求关注</span>
           <div class="issue-title">${esc(it.title)}</div>
+          ${dEl}
         </div>
         <div class="issue-desc">${esc(it.label)}（将从 ${it.start}s 处剪掉片尾，原片自动备份留底）</div>
         <div class="issue-acts">
@@ -2530,7 +2679,8 @@ function render(){
           <button class="btn-sm" onclick="openOutroPreview('${it.id}','shot')">🖼 截帧</button>
           <button class="btn-primary" style="padding:5px 11px;font-size:12px" onclick="cutOutroOne('${it.id}','${esc(it.title)}')">✂ 剪掉片尾</button>
         </div>
-      </div>`).join('');
+      </div>`;
+      }).join('');
       outroHtml = `<div class="issue-box">
         <div class="issue-hdr">
           <span>查到片尾求关注（${a.outro_items.length} 条）</span>
@@ -2553,10 +2703,13 @@ function render(){
           ? `<button class="btn-link" onclick="approveItem('${it.id}',true)">仍按原名放行</button>` : '';
         const bTrash = it.can_trash
           ? `<button class="btn-sm" onclick="trashItem('${it.id}')">移走不发</button>` : '';
+        const dTxt = fmtDur(it.dur);
+        const dEl = dTxt ? `<span class="vrow-dur ${it.dur>600?'warn':''}">${dTxt}</span>` : '';
         return `<div class="issue-item">
           <div class="issue-top">
             <span class="pill ${esc(it.tone)}">${esc(it.badge)}</span>
             <div class="issue-title">${esc(it.title)}</div>
+            ${dEl}
           </div>
           <div class="issue-desc">${esc(it.desc)}</div>
           <div class="issue-acts">${bPrev}${bShot}${bCut}${bOk}${bTrash}${bForceDup}</div>
@@ -2583,8 +2736,10 @@ function render(){
                 : `<span class="pill ok">${esc(v.res||'已就绪')}</span>`))
             : (v.badge ? `<span class="pill ${esc(v.tone)}">${esc(v.badge)}</span>`
               : (v.checked ? `<span class="pill ok">无硬伤</span>` : `<span class="pill">未查</span>`));
+          const dTxt = fmtDur(v.dur);
+          const dEl = dTxt ? `<span class="vrow-dur ${v.dur>600?'warn':''}">${dTxt}</span>` : '';
           const pb = v.can_preview ? `<button class="btn-sm" onclick="openAnyPreview('${v.id}')">▶ 预览</button>` : '';
-          return `<div class="vrow"><span style="color:var(--dim);min-width:22px">${idx+1}.</span>${tag}<span class="vrow-t" title="${esc(v.title)}">${esc(v.title)}</span>${pb}</div>`;
+          return `<div class="vrow"><span style="color:var(--dim);min-width:22px">${idx+1}.</span>${tag}<span class="vrow-t" title="${esc(v.title)}">${esc(v.title)}</span>${dEl}${pb}</div>`;
         }).join('') + `</div>`;
       }
       vidsHtml = toggleBtn + listBox;

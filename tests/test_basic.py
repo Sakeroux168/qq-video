@@ -13229,8 +13229,8 @@ def test_leader_board_web(tmp: Path):
             LB.invalidate_cache()
             st_lck = json.loads(urllib.request.urlopen(req_st, timeout=5).read().decode("utf-8"))
             acc_lck = next(a for a in st_lck["accounts"] if a["nick"] == "CSGO战神君")
-            check(acc_lck["state"] == "running" and acc_lck["badge"] == "正在发布中"
-                  and "发布人员正在发布" in acc_lck["detail"] and "自动改名" not in acc_lck["detail"]
+            check(acc_lck["state"] == "running" and acc_lck["badge"] == "已通知发布"
+                  and "已通知发布人员" in acc_lck["detail"] and "自动改名" not in acc_lck["detail"]
                   and acc_lck["issues"] == [] and acc_lck["videos"] == []
                   and st_lck.get("any_running") is True,
                   f"主机全自动运行时组长端立即锁死且用大白话提示 -> {acc_lck}")
