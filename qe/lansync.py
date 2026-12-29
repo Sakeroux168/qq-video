@@ -518,6 +518,50 @@ class HostServer:
 
             def do_GET(self):
                 u0 = urlparse(self.path)
+                if u0.path in ("/board", "/board/") or u0.path.startswith("/board/api/"):
+                    from . import config as _cfg, leader_board as _lb
+                    _TLS.in_host = True
+                    old_ctx = getattr(_cfg._LOCAL_CTX, "data_dir", "")
+                    _cfg._LOCAL_CTX.data_dir = srv_ref.data_root
+                    try:
+                        if not _lb.is_enabled(srv_ref.st):
+                            if u0.path in ("/board", "/board/"):
+                                self._send(403, "<!doctype html><meta charset=utf-8><body style='font-family:sans-serif;padding:40px;background:#0d1321;color:#cbd5e1'><h3>看板暂未开放</h3><p>主机当前已关闭组长看板访问。</p></body>".encode("utf-8"), "text/html; charset=utf-8")
+                            else:
+                                self._send_json(403, {"ok": False, "err": "主机已关闭组长看板"})
+                            return
+                        if u0.path in ("/board", "/board/"):
+                            self._send(200, _lb.BOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                            return
+                        qs0 = parse_qs(u0.query)
+                        tok = _lb.extract_token_from_headers(self.headers, qs0)
+                        if not _lb.verify_token(srv_ref.st, tok):
+                            self._send_json(401, {"ok": False, "err": "请先输入访问口令"})
+                            return
+                        if u0.path == "/board/api/state":
+                            day_arg = str((qs0.get("day") or [""])[0] or "")
+                            force = (qs0.get("force") or ["0"])[0] == "1"
+                            self._send_json(200, _lb.get_state(srv_ref.st, srv_ref.rec, day_iso=day_arg, force_scan=force))
+                            return
+                        if u0.path == "/board/api/shot":
+                            vid_id = str((qs0.get("id") or [""])[0] or "")
+                            jb = _lb.get_shot_bytes(vid_id)
+                            if jb:
+                                self._send(200, jb, "image/jpeg")
+                            else:
+                                self._send_json(404, {"ok": False, "err": "暂无截帧"})
+                            return
+                        if u0.path == "/board/api/media":
+                            vid_id = str((qs0.get("id") or [""])[0] or "")
+                            _lb.serve_video_range(self, vid_id)
+                            return
+                        self._send_json(404, {"ok": False, "err": "unknown board endpoint"})
+                    except Exception as e:
+                        self._send_json(500, {"ok": False, "err": str(e)[:160]})
+                    finally:
+                        _TLS.in_host = False
+                        _cfg._LOCAL_CTX.data_dir = old_ctx
+                    return
                 if u0.path == "/local/workers":
                     if not self._allow_transcode_peer():
                         self._send_json(403, {"ok": False, "err": "forbidden"})
@@ -614,6 +658,46 @@ class HostServer:
 
             def do_POST(self):
                 u0 = urlparse(self.path)
+                if u0.path.startswith("/board/api/"):
+                    from . import config as _cfg, leader_board as _lb
+                    _TLS.in_host = True
+                    old_ctx = getattr(_cfg._LOCAL_CTX, "data_dir", "")
+                    _cfg._LOCAL_CTX.data_dir = srv_ref.data_root
+                    try:
+                        if not _lb.is_enabled(srv_ref.st):
+                            self._send_json(403, {"ok": False, "err": "主机已关闭组长看板"})
+                            return
+                        body = self._json_in()
+                        if u0.path == "/board/api/login":
+                            pin = str(body.get("pin") or "").strip()
+                            if not _lb.verify_pin(srv_ref.st, pin):
+                                self._send_json(200, {"ok": False, "err": "口令不对，请重新输入"})
+                                return
+                            tok = _lb.make_token(_lb.ensure_pin(srv_ref.st))
+                            raw = json.dumps({"ok": True, "token": tok}, ensure_ascii=False).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json; charset=utf-8")
+                            self.send_header("Content-Length", str(len(raw)))
+                            self.send_header("Set-Cookie", f"lb_tok={tok}; Path=/board; SameSite=Lax; Max-Age=2592000")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(raw)
+                            return
+                        tok = _lb.extract_token_from_headers(self.headers, parse_qs(u0.query))
+                        if not _lb.verify_token(srv_ref.st, tok):
+                            self._send_json(401, {"ok": False, "err": "登录已失效，请重新输入口令"})
+                            return
+                        if u0.path == "/board/api/action":
+                            res = _lb.handle_action(srv_ref.st, srv_ref.rec, body)
+                            self._send_json(200, res)
+                            return
+                        self._send_json(404, {"ok": False, "err": "unknown board endpoint"})
+                    except Exception as e:
+                        self._send_json(500, {"ok": False, "err": str(e)[:160]})
+                    finally:
+                        _TLS.in_host = False
+                        _cfg._LOCAL_CTX.data_dir = old_ctx
+                    return
                 if u0.path == "/local/custom_transcode":
                     if not self._is_localhost():
                         self._send_json(403, {"ok": False, "err": "localhost only"})

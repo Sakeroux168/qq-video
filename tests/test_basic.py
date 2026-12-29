@@ -13010,6 +13010,145 @@ def test_verify_pending_pullback_deletes_remote(tmp: Path):
     rec.close()
 
 
+def test_leader_board_web(tmp: Path):
+    print("[组长局域网实时看板(2026-12-29):4~6位口令/5类硬伤/Range视频流/截帧/放行改名移走/正在发不予检查/总开关]")
+    import json, socket, urllib.request, urllib.error
+    from qe import apiacc, audiocheck, dimcache, lansync, leader_board as LB, longcheck, wmstore
+    from qe.config import Settings, bj_now
+    from qe.records import Records
+
+    root = tmp / "lb_mat"
+    n = bj_now()
+    day_iso = n.strftime("%Y-%m-%d")
+    md = f"{n.month}.{n.day}"
+    acc_dir = root / "游戏视频" / "CSGO--CSGO战神君" / f"{md} 待审核"
+    acc_dir.mkdir(parents=True, exist_ok=True)
+    # 造 4 个测试文件：正常片、损坏片、片尾片、超长片
+    v_ok = acc_dir / "正常可发片 #CSGO.mp4"
+    v_ok.write_bytes(b"0" * 4096)
+    v_bad = acc_dir / "坏掉的视频 #CSGO.mp4"
+    v_bad.write_bytes(b"x")                                   # <1KB 触发损坏
+    v_outro = acc_dir / "带片尾片 #CSGO.mp4"
+    v_outro.write_bytes(b"1" * 4096)
+    v_long = acc_dir / "超长片 #CSGO.mp4"
+    v_long.write_bytes(b"2" * 4096)
+    shot_jpg = tmp / "outro_shot.jpg"
+    _img(shot_jpg, 320, 180)
+
+    dimcache.put(str(v_ok), 1080, 1920, dur=45.0)
+    dimcache.put(str(v_outro), 1080, 1920, dur=30.0)
+    dimcache.put(str(v_long), 1080, 1920, dur=720.0)
+    wmstore.OUTRO.put(str(v_outro), {"hits": [{"kind": "follow", "shot": str(shot_jpg)}]})
+
+    apiacc.save([{"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "c1", "secret": apiacc.seal("s1"), "category": 1604, "enabled": True}])
+    st = Settings(tmp / "st_lb.json")
+    st["api_roots"] = [str(root / "游戏视频")]
+    st["board_enabled"] = True
+    st["board_pin"] = "4829"
+    rec = Records(tmp / "rec_lb.sqlite")
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+
+    running_map = {}
+    triggered = []
+    LB.register_runtime(
+        get_running=lambda: dict(running_map),
+        trigger_publish=lambda nk, vs, d: (triggered.append((nk, [v.title for v in vs], d)), (True, f"已启动 {nk}"))[1],
+    )
+    LB.invalidate_cache()
+    srv = lansync.HostServer(st, rec, port=port, token="lan123")
+    srv.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. GET /board 返回干净驾驶舱 HTML，零技术词汇泄露
+        html = urllib.request.urlopen(f"{base}/board", timeout=5).read().decode("utf-8")
+        check("今日发布进度看板" in html and "client_secret" not in html and "创作罐头" not in html and "显卡集群" not in html,
+              "网页正常加载且零技术/敏感词暴露")
+
+        # 2. 未登录访问 /board/api/state 返回 401
+        got_401 = False
+        try:
+            urllib.request.urlopen(f"{base}/board/api/state", timeout=5)
+        except urllib.error.HTTPError as e:
+            got_401 = (e.code == 401)
+        check(got_401, "无口令拦截返回 401")
+
+        # 3. 错口令拒绝、对口令签发 token + Cookie
+        def _post(path, obj, tok=""):
+            req = urllib.request.Request(
+                f"{base}{path}", data=json.dumps(obj).encode("utf-8"),
+                headers={"Content-Type": "application/json", **({"X-Board-Token": tok} if tok else {})},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.loads(r.read().decode("utf-8")), r.headers.get("Set-Cookie", "")
+
+        bad_r, _ = _post("/board/api/login", {"pin": "0000"})
+        check(not bad_r.get("ok"), "错口令登录拒绝")
+        ok_r, ck = _post("/board/api/login", {"pin": "4829"})
+        tok = ok_r.get("token") or ""
+        check(ok_r.get("ok") and bool(tok) and "lb_tok=" in ck, f"正确口令登录签发 token 与 Cookie -> {ok_r}")
+
+        # 4. 读取状态：精准识别 3 类硬伤（损坏、片尾、超长），正常片不进问题清单
+        req_st = urllib.request.Request(f"{base}/board/api/state", headers={"X-Board-Token": tok})
+        st_j = json.loads(urllib.request.urlopen(req_st, timeout=5).read().decode("utf-8"))
+        acc_j = next(a for a in st_j["accounts"] if a["nick"] == "CSGO战神君")
+        kinds = {it["kind"]: it for it in acc_j["issues"]}
+        check(set(kinds.keys()) == {"corrupt", "outro", "long"} and acc_j["ready_count"] == 1,
+              f"准确识别损坏/片尾/超长 3 项硬伤 + 1 条正常片 -> {list(kinds.keys())}, ready={acc_j['ready_count']}")
+
+        # 5. Range 206 视频流与截帧预览
+        req_m = urllib.request.Request(
+            f"{base}/board/api/media?id={kinds['outro']['id']}",
+            headers={"X-Board-Token": tok, "Range": "bytes=0-63"},
+        )
+        with urllib.request.urlopen(req_m, timeout=5) as r:
+            body_m = r.read()
+            check(r.status == 206 and len(body_m) == 64 and r.headers.get("Content-Range", "").startswith("bytes 0-63/"),
+                  f"Range 206 视频预览流正常 -> status={r.status}, len={len(body_m)}")
+
+        req_s = urllib.request.Request(f"{base}/board/api/shot?id={kinds['outro']['id']}", headers={"X-Board-Token": tok})
+        with urllib.request.urlopen(req_s, timeout=5) as r:
+            jb = r.read()
+            check(r.status == 200 and jb[:2] == b"\xff\xd8", f"片尾截帧 JPEG 正常返回 -> len={len(jb)}")
+
+        # 6. 损坏片禁止放行；片尾与超长放行成功；损坏片移走不发
+        r_bad, _ = _post("/board/api/action", {"action": "approve_item", "id": kinds["corrupt"]["id"], "day_iso": day_iso}, tok)
+        check(not r_bad.get("ok"), f"损坏视频严禁放行 -> {r_bad}")
+        r_ou, _ = _post("/board/api/action", {"action": "approve_item", "id": kinds["outro"]["id"], "day_iso": day_iso}, tok)
+        r_lg, _ = _post("/board/api/action", {"action": "approve_item", "id": kinds["long"]["id"], "day_iso": day_iso}, tok)
+        r_tr, _ = _post("/board/api/action", {"action": "trash_item", "id": kinds["corrupt"]["id"], "day_iso": day_iso}, tok)
+        check(r_ou.get("ok") and r_lg.get("ok") and r_tr.get("ok"), f"片尾/超长放行 + 损坏移走均成功 -> {(r_ou, r_lg, r_tr)}")
+
+        # 7. 点「已检查，可发」立即触发发布（包含待审核夹里的 3 条已通过视频）
+        r_rel, _ = _post("/board/api/action", {"action": "release_account", "nick": "CSGO战神君", "day_iso": day_iso}, tok)
+        check(r_rel.get("ok") and len(triggered) == 1 and len(triggered[0][1]) == 3,
+              f"组长点已检查可发触发发布 3 条 -> {r_rel}, triggered={triggered}")
+
+        # 8. 本机正在发布该号时，看板显示「发布中 · 不予检查」
+        running_map["CSGO战神君"] = {"stage": "发布中", "detail": "正在上传"}
+        LB.invalidate_cache()
+        st_run = json.loads(urllib.request.urlopen(req_st, timeout=5).read().decode("utf-8"))
+        acc_r = next(a for a in st_run["accounts"] if a["nick"] == "CSGO战神君")
+        check(acc_r["state"] == "running" and not acc_r["can_release"] and acc_r["issues"] == [],
+              f"正在发布中不予检查 -> {acc_r}")
+
+        # 9. 总开关关闭立即返回 403
+        st["board_enabled"] = False
+        got_403 = False
+        try:
+            urllib.request.urlopen(req_st, timeout=5)
+        except urllib.error.HTTPError as e:
+            got_403 = (e.code == 403)
+        check(got_403, "总开关关闭后立即返回 403 禁止访问")
+    finally:
+        srv.stop()
+        LB.register_runtime(None, None, None)
+        rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -13152,6 +13291,7 @@ if __name__ == "__main__":
     test_eduweb_standalone(tmp)
     test_platform_title_auto_clean_and_ui_boot(tmp)
     test_verify_pending_pullback_deletes_remote(tmp)
+    test_leader_board_web(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

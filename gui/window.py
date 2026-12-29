@@ -517,6 +517,7 @@ class MainWindow(QMainWindow):
         self._lan_timer.setInterval(3000)
         self._lan_timer.timeout.connect(self._lan_poll_tick)
         self._update_lan_ui()
+        self._register_leader_board_hooks()
         # 共享盘防撞车与汇总同步（每 8 秒增量把另一台电脑的已发/撤回同步进本机，零配置生效）
         from qe import sharedsync
         sharedsync.bind_records(self.st, self.rec)
@@ -1174,6 +1175,7 @@ class MainWindow(QMainWindow):
             if not kinds:
                 return
         self._update_lan_ui()
+        self._register_leader_board_hooks()
         cur = self.stack.currentWidget()
         if cur is self.today:
             self.today.refresh(animate_=False)
@@ -1204,6 +1206,7 @@ class MainWindow(QMainWindow):
 
     def _lan_after_start(self):
         self._update_lan_ui()
+        self._register_leader_board_hooks()
         if self._lan_bind_err:
             QMessageBox.warning(self, "局域网主机没开起来", f"这台电脑开了「局域网主机」,但端口被别的程序占了:\n{self._lan_bind_err}\n\n去「设置」里换个端口号。")
             return
@@ -1297,12 +1300,48 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "局域网设置", f"切换失败:{e}")
             self._swap_rec(Records())
         self._update_lan_ui()
+        self._register_leader_board_hooks()
         c = lansync.active_client()
         if c is not None and not c.online:
             QMessageBox.warning(self, "连不上主机", f"连不上主机({self.st.get('lan_host')}),请确认主机软件已打开、防火墙已放行端口。")
         self.today.refresh(animate_=False)
         self._refresh_buttons()
         self.api_tab.load()
+
+    def _register_leader_board_hooks(self):
+        """把本机实时运行状态与发布回调挂到组长局域网看板（qe/leader_board.py）。"""
+        from qe import leader_board as _lb
+
+        def _get_running() -> dict:
+            out = {}
+            try:
+                hub = getattr(self, "ai_hub", None)
+                if hub is not None:
+                    for item in (getattr(hub, "_last_accounts", None) or []):
+                        if isinstance(item, dict) and item.get("status") == "running" and item.get("nick"):
+                            out[item["nick"]] = {
+                                "stage": str(item.get("stage") or "发布中"),
+                                "detail": str(item.get("detail") or "正在发布，不予检查"),
+                            }
+            except Exception:
+                pass
+            try:
+                atab = getattr(self, "api_tab", None)
+                if atab is not None and hasattr(atab, "running_jobs"):
+                    for j in atab.running_jobs():
+                        for nk in (getattr(j, "accounts", None) or ()):
+                            out[nk] = {"stage": "发布中", "detail": "主机正在处理，不予检查"}
+            except Exception:
+                pass
+            return out
+
+        def _on_mutated():
+            try:
+                self._lan_sig.changed.emit([])
+            except Exception:
+                pass
+
+        _lb.register_runtime(get_running=_get_running, trigger_publish=None, on_mutated=_on_mutated)
 
     # ---------------- 黑封面 ----------------
     BLACK_SCAN = True                                 # 测试里关掉(不去读真号)
@@ -4815,7 +4854,72 @@ class MainWindow(QMainWindow):
         _sync_lan_vis()
         outer.addWidget(g5)
 
-        labs = [fl.itemAt(r, QFormLayout.ItemRole.LabelRole).widget() for fl in (f, f2, f4, f3, fs, f_cache, f5, fh, fc) for r in range(fl.rowCount())
+        # 组长局域网网页看板（2026-12-29：对方电脑零安装、4~6位口令登录、只看发布量与5类硬伤）
+        from qe import leader_board as _LB
+        g_lb = QGroupBox("组长实时看板（局域网网页 · 对方零安装）")
+        flb = QFormLayout(g_lb)
+        k_board = QCheckBox("开启组长局域网网页看板（看实时发布量 + 5 项质检预览 + 点「已检查，可发」立即开跑）")
+        k_board.setChecked(bool(self.st.get("board_enabled", True)))
+        flb.addRow("", k_board)
+        w_bpin = QWidget()
+        h_bpin = QHBoxLayout(w_bpin)
+        h_bpin.setContentsMargins(0, 0, 0, 0)
+        h_bpin.setSpacing(6)
+        e_bpin = QLineEdit(_LB.ensure_pin(self.st))
+        e_bpin.setMaxLength(12)
+        e_bpin.setMaximumWidth(140)
+        e_bpin.setPlaceholderText("4~6 位数字口令")
+        b_rand_bpin = QPushButton("随机换口令")
+        b_rand_bpin.clicked.connect(lambda: e_bpin.setText(str(__import__("random").randint(1000, 9999))))
+        h_bpin.addWidget(e_bpin)
+        h_bpin.addWidget(b_rand_bpin)
+        h_bpin.addStretch(1)
+        flb.addRow("访问口令", w_bpin)
+
+        w_burl = QWidget()
+        h_burl = QHBoxLayout(w_burl)
+        h_burl.setContentsMargins(0, 0, 0, 0)
+        h_burl.setSpacing(6)
+        lab_burl = QLabel("")
+        lab_burl.setWordWrap(True)
+        lab_burl.setObjectName("muted")
+        b_copy_burl = QPushButton("复制网址和口令")
+        b_open_burl = QPushButton("本机预览")
+
+        def _board_url_str() -> str:
+            p_ = sp_lport.value()
+            ip0 = hips[0] if hips else "127.0.0.1"
+            return f"http://{ip0}:{p_}/board"
+
+        def _upd_burl():
+            url_s = _board_url_str()
+            if c_lan_role.currentData() == lansync.ROLE_HOST:
+                lab_burl.setText(f"{url_s}  （组长用浏览器或手机连公司 WiFi 直接打开）")
+            else:
+                lab_burl.setText(f"{url_s}  （需将上方「本台电脑角色」设为主机后生效）")
+
+        def _copy_burl():
+            from PySide6.QtWidgets import QApplication
+            txt = f"今日发布进度看板：{_board_url_str()}\n访问口令：{e_bpin.text().strip() or _LB.ensure_pin(self.st)}"
+            QApplication.clipboard().setText(txt)
+            QMessageBox.information(d, "已复制", f"已复制到剪贴板，直接发给组长即可：\n\n{txt}")
+
+        def _open_burl():
+            import webbrowser
+            webbrowser.open(_board_url_str())
+
+        b_copy_burl.clicked.connect(_copy_burl)
+        b_open_burl.clicked.connect(_open_burl)
+        sp_lport.valueChanged.connect(lambda _v: _upd_burl())
+        c_lan_role.currentIndexChanged.connect(lambda _i: _upd_burl())
+        _upd_burl()
+        h_burl.addWidget(lab_burl, 1)
+        h_burl.addWidget(b_copy_burl)
+        h_burl.addWidget(b_open_burl)
+        flb.addRow("看板网址", w_burl)
+        outer.addWidget(g_lb)
+
+        labs = [fl.itemAt(r, QFormLayout.ItemRole.LabelRole).widget() for fl in (f, f2, f4, f3, fs, f_cache, f5, fh, fc, flb) for r in range(fl.rowCount())
                 if fl.itemAt(r, QFormLayout.ItemRole.LabelRole) and fl.itemAt(r, QFormLayout.ItemRole.LabelRole).widget()]
         lw = max((x.sizeHint().width() for x in labs), default=0)
         for x in labs:                                   # 四组的左边标签一样宽:输入框左边对齐(设计师试用)
@@ -4864,7 +4968,9 @@ class MainWindow(QMainWindow):
             machine_name=e_mname.text().strip(),
             machine_scope_mode=str(c_scope.currentData() or "auto"),
             machine_scope_accounts=[nk for nk, cb in scope_cbs if cb.isChecked()],
-            lan_role=new_role, lan_port=new_port, lan_host=new_host, lan_token=new_token)
+            lan_role=new_role, lan_port=new_port, lan_host=new_host, lan_token=new_token,
+            board_enabled=k_board.isChecked(),
+            board_pin=(e_bpin.text().strip() if len(e_bpin.text().strip()) >= 4 else _LB.ensure_pin(self.st)))
         changed_vals = {k: v for k, v in new_vals.items() if self.st.get(k) != v}
         if changed_vals:
             self.st.update(changed_vals)

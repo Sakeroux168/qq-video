@@ -97,6 +97,8 @@ DEFAULTS = {
     "shared_sync_dir": "",         # 共享盘防撞车与汇总同步目录(留空自动取素材盘公共父目录/.qe_sync)
     "worker_mode": "full",         # 远程子端模式:full(转竖屏+上传发布全包) / transcode_only(仅帮转竖屏与剪片尾,上传发布留本机)
     "worker_assign": {},           # 按账号指定算力节点:{账号名: "auto" | "local" | "<子端名>"}
+    "board_enabled": True,         # 组长局域网网页看板总开关(/board，对方电脑零安装)
+    "board_pin": "",               # 组长看板 4~6 位访问口令(留空首次自动生成)
 }
 
 
