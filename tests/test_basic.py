@@ -13488,6 +13488,8 @@ def test_board_members_and_edu_pilot(tmp: Path):
     ed_dir.mkdir(parents=True, exist_ok=True)
     v_land = ed_dir / "横屏带片尾教学.mp4"
     v_land.write_bytes(b"v" * 4096)
+    v_cov = ed_dir / "横屏带片尾教学.png"
+    _img(v_cov, 1280, 720)
     dimcache.put(str(v_land), 1920, 1080, dur=35.0)
     wmstore.OUTRO.put(str(v_land), {"hits": [{"kind": "follow", "start": 30.0}]})
 
@@ -13584,6 +13586,35 @@ def test_board_members_and_edu_pilot(tmp: Path):
         )
         t_c.join(timeout=5)
         check(not wmstore.blocks(wmstore.OUTRO.get(str(v_land))), "剪片尾完成后片尾报警清除")
+
+        # 3b. 教育号封面仅显示 9:16 与 2.35:1，成员拖框保存直接落盘 封面调整.json 与桌面发布共享
+        ed_vid_id = ed_card["videos"][0]["id"]
+        check(ed_card["can_cover"] and ed_card["can_trim"] and ed_card["cover_count"] == 1 and ed_card["cover_adjusted_count"] == 0,
+              f"教育卡片开放看/调封面与自由剪辑 -> cover={ed_card['cover_count']}, adj={ed_card['cover_adjusted_count']}")
+        c_info = _post("/board/api/action", {"action": "get_cover_info", "id": ed_vid_id}, mtok)
+        c_labels = [sp["label"] for sp in (c_info.get("specs") or [])]
+        check(c_info.get("ok") and c_labels == ["9:16", "2.35:1"], f"封面接口仅返回 9:16 和 2.35:1 -> {c_labels}")
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/board/api/cover?id={ed_vid_id}", headers={"X-Board-Token": mtok}), timeout=5) as rcov:
+            cov_bytes = rcov.read()
+            check(rcov.status == 200 and len(cov_bytes) > 100, f"封面图片流正常返回 -> {len(cov_bytes)}B")
+        c_save = _post("/board/api/action", {
+            "action": "save_cover_box", "id": ed_vid_id,
+            "boxes": {"0.562": [0.35, 0.5], "2.350": [0.5, 0.32]},
+        }, mtok)
+        from qe.adjust import Adjustments
+        man_saved = Adjustments().manual(str(v_land), str(v_cov), "横屏带片尾教学")
+        check(c_save.get("ok") and man_saved.get("0.562") == [0.35, 0.5] and man_saved.get("2.350") == [0.5, 0.32],
+              f"成员保存封面裁框直接写入 封面调整.json -> save={c_save}, man={man_saved}")
+        m_st_after_cov = _get("/board/api/state", mtok)
+        check(m_st_after_cov["accounts"][0]["cover_adjusted_count"] == 1, "保存后卡片显示已调封面 1/1")
+
+        # 3c. 自由区间剪辑（从哪开始剪到哪）更新时长缓存与片尾状态
+        t_tr = LB._spawn_trim_job(
+            st, "家长小天地", str(v_land), "横屏带片尾教学", 2.5, 29.0, day_iso,
+            deps={"trim_range_fn": lambda p, s0, e0, ff: (p, "", round(e0 - s0, 2))},
+        )
+        t_tr.join(timeout=5)
+        check(dimcache.get_dur(str(v_land)) == 26.5, f"自由区间剪辑后时长更新为 26.5s -> {dimcache.get_dur(str(v_land))}")
 
         # 4. 成员点「通知组长」→ 组长端立刻收到右下角未读通知卡片且该号置顶
         r_nt = _post("/board/api/action", {"action": "notify_leader", "nick": "家长小天地", "note": "已转竖屏并剪完片尾"}, mtok)

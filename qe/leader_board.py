@@ -765,9 +765,11 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
 
 
 def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str, allow_probe: bool) -> dict[str, Any]:
-    """扫描教育号（如 家长小天地 / 家长研习空间）今日或最新日期目录下的未发视频，支持转竖屏、查/剪片尾及 5 项硬伤核查。"""
+    """扫描教育号（如 家长小天地 / 家长研习空间）今日或最新日期目录下的未发视频，支持转竖屏、查/剪片尾、看/调封面及 5 项硬伤核查。"""
+    from .adjust import Adjustments
     mr = str((st.get("material_root") if st is not None else "") or "").strip()
     videos: list[apisrc.ApiVideo] = []
+    edu_cover_meta: dict[str, dict[str, str]] = {}
     seen_stems: set[str] = set()
     used_date = md
     if mr and os.path.isdir(mr):
@@ -794,13 +796,18 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
                     continue
                 seen_stems.add(sk)
                 videos.append(apisrc.ApiVideo(path=fv.path, title=fv.title, account=nick, date=used_date, folder=os.path.dirname(fv.path)))
+                edu_cover_meta[fv.path] = {"png": str(fv.png or ""), "vpng": str(fv.vpng or ""), "jpg": str(fv.jpg or "")}
 
     if not videos:
         return {
             "videos": [], "ready_videos": [], "all_videos": [], "issues": [], "outro_items": [],
             "unchecked_count": 0, "unprobed_count": 0, "landscape_count": 0, "outro_unchecked_count": 0,
+            "cover_count": 0, "cover_adjusted_count": 0, "cover_missing_count": 0,
             "has_wait_dir": False, "wait_labels": [], "media": {}, "date_label": used_date,
         }
+
+    adj = Adjustments()
+    cover_cnt = cover_adj_cnt = cover_miss_cnt = 0
 
     # 复用同一套 5 项硬伤 + 横屏/片尾分析逻辑
     sent_titles: dict[str, str] = {}
@@ -924,17 +931,30 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
                     })
         if not v_checked:
             unchecked_cnt += 1
+        cm = edu_cover_meta.get(v.path) or {}
+        own_c = adj.own_cover(v.path)
+        cov_src = own_c if (own_c and os.path.isfile(own_c)) else cm.get("png", "")
+        has_cov = bool(cov_src and os.path.isfile(cov_src))
+        cov_adj = bool(has_cov and adj.manual(v.path, cov_src, v.title))
+        if has_cov:
+            cover_cnt += 1
+            if cov_adj:
+                cover_adj_cnt += 1
+        else:
+            cover_miss_cnt += 1
         primary = v_issues[0] if v_issues else None
         new_media[vid] = {
             "path": v.path, "account": nick, "title": v.title, "dur": dur_f,
             "shot": (primary["shot"] if primary else ""), "kind": (primary["kind"] if primary else ""),
-            "day_iso": day_iso,
+            "day_iso": day_iso, "is_edu": True,
+            "png": cm.get("png", ""), "vpng": cm.get("vpng", ""), "jpg": cm.get("jpg", ""),
         }
         badge_str = " / ".join(dict.fromkeys(x["badge"] for x in v_issues)) if v_issues else ""
         all_videos_out.append({
             "id": vid, "account": nick, "title": v.title, "dur": round(dur_f, 1),
             "res": res_txt, "needs_vertical": is_land,
             "outro_hit": any(x["kind"] == "outro" for x in v_issues),
+            "has_cover": has_cov, "cover_adjusted": cov_adj,
             "checked": v_checked, "badge": badge_str,
             "tone": ("bad" if any(x["kind"] == "corrupt" for x in v_issues) else ("warn" if v_issues else ("ok" if v_checked else ""))),
             "can_preview": not bad_read, "has_shot": not bad_read,
@@ -962,6 +982,7 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
         "issues": issues, "outro_items": outro_items,
         "unchecked_count": unchecked_cnt, "unprobed_count": unprobed_cnt,
         "landscape_count": landscape_cnt, "outro_unchecked_count": outro_unchecked_cnt,
+        "cover_count": cover_cnt, "cover_adjusted_count": cover_adj_cnt, "cover_missing_count": cover_miss_cnt,
         "has_wait_dir": False, "wait_labels": [], "media": new_media, "date_label": used_date,
     }
 
@@ -1064,17 +1085,24 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
         unprobed_cnt = int(sc.get("unprobed_count") or 0)
         landscape_cnt = int(sc.get("landscape_count") or 0)
         outro_unchk = int(sc.get("outro_unchecked_count") or 0)
+        cover_cnt = int(sc.get("cover_count") or 0)
+        cover_adj_cnt = int(sc.get("cover_adjusted_count") or 0)
+        cover_miss_cnt = int(sc.get("cover_missing_count") or 0)
         has_wait = bool(sc.get("has_wait_dir"))
         can_check = False
         can_release = False
         can_vertical = False
         can_outro_check = False
         can_outro_cut = False
+        can_trim = False
+        can_cover = False
         can_notify = False
         chk_prog = None
 
         allow_vert = ("all" in user_tools) or ("vertical" in user_tools)
         allow_outro = ("all" in user_tools) or ("outro" in user_tools)
+        # 教育号成员默认开放看/调封面（9:16 和 2.35:1），即使旧成员配置只勾了 vertical+outro 也自动兼容
+        allow_cover = is_edu_acc and (("all" in user_tools) or ("cover" in user_tools) or (role == "member"))
 
         if run_info:
             state = "running"
@@ -1114,6 +1142,8 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
                 can_vertical = allow_vert and (landscape_cnt > 0 or unprobed_cnt > 0)
                 can_outro_check = allow_outro and total_local > 0
                 can_outro_cut = allow_outro and len(outro_items) > 0
+                can_trim = allow_outro and total_local > 0
+                can_cover = allow_cover and cover_cnt > 0
                 can_notify = True
                 parts = [f"共 {total_local} 条视频"]
                 if landscape_cnt:
@@ -1128,6 +1158,11 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
                     parts.append(f"片尾未查 {outro_unchk} 条")
                 else:
                     parts.append("片尾已查完 ✓")
+                if is_edu_acc:
+                    if cover_miss_cnt:
+                        parts.append(f"封面已调 {cover_adj_cnt}/{cover_cnt}（缺无字封面 {cover_miss_cnt} 条）")
+                    elif cover_cnt:
+                        parts.append(f"封面已调 {cover_adj_cnt}/{cover_cnt}（可调 9:16 和 2.35:1）")
                 if sub_info:
                     state = "submitted"
                     badge = "已通知组长"
@@ -1247,6 +1282,11 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
             "can_vertical": can_vertical,
             "can_outro_check": can_outro_check,
             "can_outro_cut": can_outro_cut,
+            "can_trim": can_trim or (role == "leader" and total_local > 0 and not run_info and not chk_info),
+            "can_cover": can_cover or (role == "leader" and is_edu_acc and cover_cnt > 0 and not run_info and not chk_info),
+            "cover_count": cover_cnt,
+            "cover_adjusted_count": cover_adj_cnt,
+            "cover_missing_count": cover_miss_cnt,
             "can_notify": can_notify,
             "check_progress": chk_prog,
         })
@@ -1434,6 +1474,65 @@ def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> di
         aplog.write("成员看板" if role != "leader" else "组长看板", f"「{actor}」发起一键剪片尾：「{nick}」（{len(targets)} 条）", level="INFO", account=nick, day_iso=day_iso)
         _spawn_outro_cut_job(st, nick, targets, day_iso)
         return {"ok": True, "msg": f"已开始剪片尾（{len(targets)} 条，原片自动备份留底）"}
+
+    if action == "trim_video":
+        vid_id = str(body.get("id") or "").strip()
+        ent = get_media_entry(vid_id)
+        if not ent or not os.path.isfile(ent["path"]):
+            return {"ok": False, "err": "找不到这条视频，请刷新重试"}
+        nick = ent["account"]
+        deny = _auth_check_nick(auth, nick, "outro")
+        if deny:
+            return {"ok": False, "err": deny}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能剪辑"}
+        if _is_checking(nick):
+            return {"ok": False, "err": f"「{nick}」正在处理中，请等几秒完成再剪辑"}
+        try:
+            start_s = max(0.0, float(body.get("start") or 0.0))
+            end_s = float(body.get("end") or 0.0)
+        except (TypeError, ValueError):
+            return {"ok": False, "err": "起止时间格式不对"}
+        if end_s <= start_s + 0.8:
+            return {"ok": False, "err": "保留片段太短（至少保留 1 秒），请重新调起止时间"}
+        aplog.write(
+            "成员看板" if role != "leader" else "组长看板",
+            f"「{actor}」自由剪辑：《{ent['title']}》（保留 {start_s:.1f}s ~ {end_s:.1f}s）",
+            level="INFO", account=nick, day_iso=day_iso,
+        )
+        _spawn_trim_job(st, nick, ent["path"], ent["title"], start_s, end_s, day_iso)
+        return {"ok": True, "msg": f"已开始剪辑《{ent['title'][:20]}》（保留 {start_s:.1f}s ~ {end_s:.1f}s，原片自动留底）"}
+
+    if action == "get_cover_info":
+        vid_id = str(body.get("id") or "").strip()
+        ent = get_media_entry(vid_id)
+        if not ent:
+            return {"ok": False, "err": "找不到这条视频，请刷新重试"}
+        nick = ent["account"]
+        if role != "leader" and nick not in set((auth or {}).get("accounts") or []):
+            return {"ok": False, "err": f"当前口令无权查看「{nick}」的封面"}
+        return get_cover_info(vid_id)
+
+    if action == "save_cover_box":
+        vid_id = str(body.get("id") or "").strip()
+        ent = get_media_entry(vid_id)
+        if not ent:
+            return {"ok": False, "err": "找不到这条视频，请刷新重试"}
+        nick = ent["account"]
+        if role != "leader" and nick not in set((auth or {}).get("accounts") or []):
+            return {"ok": False, "err": f"当前口令无权调整「{nick}」的封面"}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能调封面"}
+        res = save_cover_box(vid_id, body.get("boxes") or {}, reset=bool(body.get("reset")))
+        if res.get("ok"):
+            aplog.write(
+                "成员看板" if role != "leader" else "组长看板",
+                f"「{actor}」{'重置' if body.get('reset') else '调整'}了封面裁框（9:16 / 2.35:1）：《{ent['title']}》",
+                level="INFO", account=nick, day_iso=day_iso,
+            )
+            invalidate_cache()
+            _notify_mutated()
+        return res
 
     if action == "approve_item":
         vid_id = str(body.get("id") or "").strip()
@@ -1859,6 +1958,208 @@ def _spawn_outro_cut_job(st, nick: str, targets: list[dict[str, Any]], day_iso: 
     t = threading.Thread(target=_run, daemon=True, name=f"board_oucut_{nick}")
     t.start()
     return t
+
+
+def _spawn_trim_job(st, nick: str, path: str, title: str, start_s: float, end_s: float, day_iso: str, deps: dict | None = None):
+    """按用户自由指定的 [start_s, end_s] 剪辑视频（原片自动备份到 结尾原片/，剪完刷新时长与缓存）。"""
+    deps = deps or {}
+    init_steps = [{"key": "trim", "label": "视频区间剪辑", "done": 0, "total": 1, "hits": 0}]
+    with _LOCK:
+        _BOARD_CHECKING[nick] = {
+            "label": "剪辑中", "done": 0, "total": 1,
+            "detail": f"正在剪辑《{title[:20]}》（保留 {start_s:.1f}s ~ {end_s:.1f}s，原片自动留底）…",
+            "current": f"正在剪辑：《{title[:20]}》",
+            "steps": init_steps, "started_at": time.time(),
+        }
+
+    def _run():
+        ff = str(deps.get("ffmpeg_path") or vertical.ffmpeg_path() or "")
+        trim_fn = deps.get("trim_range_fn", outrocheck.trim_range)
+        try:
+            if trim_fn is outrocheck.trim_range:
+                with _LOCAL_FF_SEM:
+                    new_p, _bk, keep_dur = trim_fn(path, start_s, end_s, ff)
+            else:
+                new_p, _bk, keep_dur = trim_fn(path, start_s, end_s, ff)
+            if new_p and os.path.isfile(new_p):
+                wmstore.OUTRO.put(new_p, {"hits": [], "trimmed": [round(start_s, 2), round(end_s, 2)]})
+                wh = dimcache.get(path)
+                if wh:
+                    dimcache.put(new_p, wh[0], wh[1], dur=float(keep_dur))
+                dimcache.save()
+                # 清除内存 MP4 时长缓存，确保立刻读到剪后新时长
+                _DUR_CACHE.clear()
+                aplog.write("成员看板", f"「{nick}」自由剪辑成功：《{title}》（保留 {keep_dur:.1f}s，原片已备份）", level="OK", account=nick, day_iso=day_iso)
+        except Exception as e:
+            aplog.write("成员看板", f"「{nick}」自由剪辑失败：《{title}》—— {e}", level="ERROR", account=nick, day_iso=day_iso)
+        finally:
+            with _LOCK:
+                _BOARD_CHECKING.pop(nick, None)
+            invalidate_cache()
+            _notify_mutated()
+
+    t = threading.Thread(target=_run, daemon=True, name=f"board_trim_{nick}")
+    t.start()
+    return t
+
+
+# ---------------- 教育号封面 9:16 与 2.35:1 预览与调框（直接落盘 封面调整.json 与桌面端共享） ----------------
+
+_COVER_RATIOS = (
+    ("9:16", 9 / 16),
+    ("2.35:1", 2.35),
+)
+
+
+def _resolve_cover_for_entry(ent: dict) -> tuple[Any, Any]:
+    """根据 _MEDIA_MAP 条目构建 folders.Video 并计算 cover.decide + 合并已保存的手动调框。"""
+    from . import cover as COV
+    from .adjust import Adjustments
+    adj = Adjustments()
+    vp = str(ent.get("path") or "")
+    title = str(ent.get("title") or "")
+    own = adj.own_cover(vp)
+    png = own if (own and os.path.isfile(own)) else str(ent.get("png") or "")
+    vpng = "" if (own and os.path.isfile(own)) else str(ent.get("vpng") or "")
+    fv = folders.Video(
+        path=vp, title=title, account=str(ent.get("account") or ""),
+        employee="", date="", png=png, vpng=vpng, jpg=str(ent.get("jpg") or ""),
+    )
+    COV.decide(fv)
+    return fv, adj
+
+
+def get_cover_info(vid_id: str) -> dict[str, Any]:
+    """返回该教育视频的 9:16 与 2.35:1 封面裁剪信息（尺寸、当前框坐标、是否已手动调整）。"""
+    from . import cover as COV
+    ent = get_media_entry(vid_id)
+    if not ent:
+        return {"ok": False, "err": "找不到该视频"}
+    fv, adj = _resolve_cover_for_entry(ent)
+    if not fv.cover or not os.path.isfile(fv.cover):
+        return {
+            "ok": False,
+            "err": fv.cover_why or "这条视频还没有无字封面（.png），请先放入无字封面图",
+        }
+    with _LOCK:
+        if vid_id in _MEDIA_MAP:
+            _MEDIA_MAP[vid_id]["cover_file"] = fv.cover
+            _MEDIA_MAP[vid_id]["vcover_file"] = fv.vcover or ""
+
+    man_main = adj.manual(fv.path, fv.cover, fv.title)
+    plan_main = dict(fv.plan or {})
+    if man_main:
+        plan_main["manual"] = man_main
+    iw, ih = COV.image_size(fv.cover)
+
+    has_vcov = bool(fv.vcover and os.path.isfile(fv.vcover))
+    if has_vcov:
+        viw, vih = COV.image_size(fv.vcover)
+        man_v = adj.manual(fv.path, fv.vcover, fv.title)
+        plan_v = dict(fv.vplan or {})
+        if man_v:
+            plan_v["manual"] = man_v
+    else:
+        viw, vih, man_v, plan_v = iw, ih, man_main, plan_main
+
+    specs = []
+    for label, ratio in _COVER_RATIOS:
+        rk = COV.rkey(ratio)
+        use_v = bool(has_vcov and ratio < 1.0)
+        w0, h0 = (viw, vih) if use_v else (iw, ih)
+        pl = plan_v if use_v else plan_main
+        man = man_v if use_v else man_main
+        tx, ty, bw, bh = COV.crop_rect(w0, h0, ratio, pl)
+        cx = round((tx + bw / 2) / w0, 4) if w0 else 0.5
+        cy = round((ty + bh / 2) / h0, 4) if h0 else 0.5
+        specs.append({
+            "label": label,
+            "rkey": rk,
+            "ratio": round(ratio, 4),
+            "use_vcover": use_v,
+            "img_w": int(w0),
+            "img_h": int(h0),
+            "box": [round(tx, 1), round(ty, 1), round(bw, 1), round(bh, 1)],
+            "cx": cx,
+            "cy": cy,
+            "is_manual": rk in (man or {}),
+        })
+
+    return {
+        "ok": True,
+        "id": vid_id,
+        "account": fv.account,
+        "title": fv.title,
+        "why": fv.cover_why or "",
+        "adjusted": bool(man_main or (has_vcov and man_v)),
+        "specs": specs,
+    }
+
+
+def get_cover_bytes(vid_id: str, vertical_cov: bool = False) -> tuple[bytes | None, str]:
+    """返回教育视频封面图片字节与 Content-Type（自动按需运行 deborder 与 decide）。"""
+    ent = get_media_entry(vid_id)
+    if not ent:
+        return None, "image/jpeg"
+    key = "vcover_file" if vertical_cov else "cover_file"
+    fp = str(ent.get(key) or "")
+    if not fp or not os.path.isfile(fp):
+        info = get_cover_info(vid_id)
+        if not info.get("ok"):
+            return None, "image/jpeg"
+        ent = get_media_entry(vid_id) or {}
+        fp = str(ent.get(key) or ent.get("cover_file") or "")
+    if not fp or not os.path.isfile(fp):
+        return None, "image/jpeg"
+    try:
+        ext = os.path.splitext(fp)[1].lower()
+        ctype = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+        return open(fp, "rb").read(), ctype
+    except OSError:
+        return None, "image/jpeg"
+
+
+def save_cover_box(vid_id: str, boxes: dict, *, reset: bool = False) -> dict[str, Any]:
+    """保存成员/组长拖好的 9:16 / 2.35:1 封面裁剪框到 封面调整.json（桌面端发布直接生效）。"""
+    from . import cover as COV
+    ent = get_media_entry(vid_id)
+    if not ent:
+        return {"ok": False, "err": "找不到该视频"}
+    fv, adj = _resolve_cover_for_entry(ent)
+    if not fv.cover or not os.path.isfile(fv.cover):
+        return {"ok": False, "err": "找不到无字封面文件"}
+    has_vcov = bool(fv.vcover and os.path.isfile(fv.vcover))
+    allowed_rkeys = {COV.rkey(r): (r < 1.0 and has_vcov) for _l, r in _COVER_RATIOS}
+
+    if reset:
+        with _LOCK:
+            pass
+        # 清掉该视频的手动调框，恢复自动人脸/主体居中
+        k_vid = adj._vkey(fv.path, fv.title)
+        if k_vid in adj.d and isinstance(adj.d[k_vid], dict):
+            adj.d[k_vid].pop("manual", None)
+            adj._save()
+        return {"ok": True, "msg": "已恢复默认自动居中位置"}
+
+    if not isinstance(boxes, dict) or not boxes:
+        return {"ok": False, "err": "没有收到要保存的裁剪位置"}
+
+    saved_n = 0
+    for rk, xy in boxes.items():
+        if rk not in allowed_rkeys or not isinstance(xy, (list, tuple)) or len(xy) != 2:
+            continue
+        try:
+            cx = min(max(float(xy[0]), 0.0), 1.0)
+            cy = min(max(float(xy[1]), 0.0), 1.0)
+        except (TypeError, ValueError):
+            continue
+        cov_path = fv.vcover if allowed_rkeys[rk] else fv.cover
+        adj.set_box(fv.path, cov_path, rk, cx, cy, title=fv.title)
+        saved_n += 1
+
+    if not saved_n:
+        return {"ok": False, "err": "裁剪坐标无效"}
+    return {"ok": True, "saved": saved_n, "msg": "已保存封面位置（发布时自动按你调的位置裁）"}
 
 
 def _notify_mutated():
@@ -2320,6 +2621,24 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 .prev-tabs{display:flex;gap:8px;margin:10px 0}
 .prev-media{background:#000;border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:320px;max-height:62vh}
 .prev-media video,.prev-media img{max-width:100%;max-height:62vh;display:block}
+/* 自由剪辑弹窗 */
+.dlg-trim{width:760px}
+.trim-bar{position:relative;height:14px;border-radius:99px;background:var(--track);margin:10px 0 8px;overflow:hidden}
+.trim-keep{position:absolute;top:0;bottom:0;background:var(--ok);opacity:.78;border-radius:99px}
+.trim-playhead{position:absolute;top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 4px rgba(0,0,0,.7)}
+.trim-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}
+@media(max-width:640px){.trim-grid{grid-template-columns:1fr}}
+.trim-card{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:7px}
+.trim-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.trim-in{width:92px;padding:5px 8px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--tx);font-variant-numeric:tabular-nums;font-weight:600;text-align:center}
+/* 教育封面 9:16 与 2.35:1 调框弹窗 */
+.dlg-cov{width:920px}
+.cov-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:10px 0}
+@media(max-width:740px){.cov-grid{grid-template-columns:1fr}}
+.cov-card{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.cov-stage{position:relative;background:#0b1020;border-radius:9px;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:240px;user-select:none;touch-action:none}
+.cov-stage canvas{display:block;max-width:100%;max-height:360px;cursor:grab}
+.cov-stage canvas:active{cursor:grabbing}
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#111827;color:#fff;padding:9px 18px;border-radius:999px;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.35);z-index:99;opacity:0;pointer-events:none;transition:opacity .25s}
 .toast.show{opacity:1}
 </style>
@@ -2384,6 +2703,64 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
   </div>
   <div class="prev-media" id="prevMedia"></div>
   <div class="dlg-row" id="prevActs"></div>
+</dialog>
+
+<dialog id="trimDlg" class="dlg-trim">
+  <div style="display:flex;align-items:center;gap:8px">
+    <strong id="trimTitle" style="font-size:15px;flex:1;word-break:break-all"></strong>
+    <span class="pill acc" id="trimNow">00:00.0 / 00:00.0</span>
+  </div>
+  <div style="font-size:12px;color:var(--mu);margin:4px 0 8px">播放或拖动进度条到想要的画面，点「设为起点 / 设为终点」即可精准设定保留区间（原片自动备份到「结尾原片」文件夹）</div>
+  <div class="prev-media" style="min-height:240px;max-height:46vh" id="trimMedia"></div>
+  <div class="trim-bar"><div class="trim-keep" id="trimKeep"></div><div class="trim-playhead" id="trimHead"></div></div>
+  <div class="trim-grid">
+    <div class="trim-card">
+      <div style="font-size:12px;font-weight:700">起点（从哪开始保留）</div>
+      <div class="trim-row">
+        <input class="trim-in" id="trimStart" value="00:00.0">
+        <button class="btn-sm" onclick="nudgeTrim('start',-0.5)">-0.5秒</button>
+        <button class="btn-sm" onclick="nudgeTrim('start',0.5)">+0.5秒</button>
+        <button class="btn-sm" onclick="setTrimFromCur('start')">📌 设为当前位置</button>
+        <button class="btn-link" onclick="seekTrim('start')">试播起点</button>
+      </div>
+    </div>
+    <div class="trim-card">
+      <div style="font-size:12px;font-weight:700">终点（剪到哪一秒停）</div>
+      <div class="trim-row">
+        <input class="trim-in" id="trimEnd" value="00:00.0">
+        <button class="btn-sm" onclick="nudgeTrim('end',-0.5)">-0.5秒</button>
+        <button class="btn-sm" onclick="nudgeTrim('end',0.5)">+0.5秒</button>
+        <button class="btn-sm" onclick="setTrimFromCur('end')">📌 设为当前位置</button>
+        <button class="btn-link" onclick="seekTrim('end')">试播最后3秒</button>
+      </div>
+    </div>
+  </div>
+  <div id="trimSum" style="font-size:12px;color:var(--ok);margin-top:8px;font-weight:600"></div>
+  <div class="dlg-row">
+    <button class="btn-sm" onclick="resetTrim()">重置全片</button>
+    <div class="spacer"></div>
+    <button class="btn" onclick="closeTrim()">先不</button>
+    <button class="btn-primary" id="btnDoTrim" onclick="submitTrim()">✂ 确认剪辑</button>
+  </div>
+</dialog>
+
+<dialog id="covDlg" class="dlg-cov">
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <strong id="covTitle" style="font-size:15px;flex:1;word-break:break-all"></strong>
+    <span class="pill" id="covPos">1 / 1</span>
+    <button class="btn-sm" id="btnCovPrev" onclick="stepCover(-1)">‹ 上一条</button>
+    <button class="btn-sm" id="btnCovNext" onclick="stepCover(1)">下一条 ›</button>
+  </div>
+  <div id="covWhy" style="font-size:12px;color:var(--mu);margin-top:4px"></div>
+  <div class="cov-grid" id="covGrid"></div>
+  <div style="font-size:12px;color:var(--mu)">按住白框拖动即可调整构图（只调 9:16 和 2.35:1；觉得默认位置已经合适可以直接点「下一条」跳过，发布时自动生效）</div>
+  <div class="dlg-row">
+    <button class="btn-sm" onclick="resetCoverBox()">恢复自动居中</button>
+    <div class="spacer"></div>
+    <button class="btn" onclick="closeCover()">关闭</button>
+    <button class="btn" id="btnCovSave" onclick="saveCover(false)">保存本条</button>
+    <button class="btn-primary" id="btnCovSaveNext" onclick="saveCover(true)">保存并看下一条</button>
+  </div>
 </dialog>
 
 <div class="toast" id="toast"></div>
@@ -2504,7 +2881,9 @@ async function doLogin(){
 function startPoll(){
   clearInterval(POLL_TIMER);
   const ms = (STATE?.any_checking || STATE?.any_running) ? 2500 : 6000;
-  POLL_TIMER = setInterval(()=>{ if(!$('prevDlg').open) loadState(false); }, ms);
+  POLL_TIMER = setInterval(()=>{
+    if(!$('prevDlg').open && !$('trimDlg').open && !$('covDlg').open) loadState(false);
+  }, ms);
 }
 
 async function loadState(force=false){
@@ -2633,6 +3012,10 @@ function render(){
     if(a.can_outro_cut){
       acts.push(`<button class="btn-warn" onclick="cutOutroAll('${esc(a.nick)}',${(a.outro_items||[]).length})">✂ 一键剪片尾 (${(a.outro_items||[]).length}条)</button>`);
     }
+    if(a.can_cover){
+      const cTxt = `🖼 看/调封面 (${a.cover_adjusted_count||0}/${a.cover_count||0})`;
+      acts.push(`<button class="btn" style="padding:6px 12px;font-size:12px" onclick="openAccountCovers('${esc(a.nick)}')">${cTxt}</button>`);
+    }
     if(a.can_notify){
       acts.push(`<button class="btn-ok" onclick="notifyLeader('${esc(a.nick)}',${a.local_count})">${a.submitted ? '✓ 再次通知组长' : '✓ 弄好了，通知组长'}</button>`);
     }
@@ -2677,7 +3060,8 @@ function render(){
         <div class="issue-acts">
           <button class="btn-sm" onclick="openOutroPreview('${it.id}','vid')">▶ 看最后 8 秒</button>
           <button class="btn-sm" onclick="openOutroPreview('${it.id}','shot')">🖼 截帧</button>
-          <button class="btn-primary" style="padding:5px 11px;font-size:12px" onclick="cutOutroOne('${it.id}','${esc(it.title)}')">✂ 剪掉片尾</button>
+          <button class="btn-sm" onclick="openTrim('${it.id}',0,${it.start||0})">✂ 自选区间剪辑</button>
+          <button class="btn-primary" style="padding:5px 11px;font-size:12px" onclick="cutOutroOne('${it.id}','${esc(it.title)}')">✂ 一键剪尾</button>
         </div>
       </div>`;
       }).join('');
@@ -2738,8 +3122,13 @@ function render(){
               : (v.checked ? `<span class="pill ok">无硬伤</span>` : `<span class="pill">未查</span>`));
           const dTxt = fmtDur(v.dur);
           const dEl = dTxt ? `<span class="vrow-dur ${v.dur>600?'warn':''}">${dTxt}</span>` : '';
+          const covTag = (a.is_edu && v.has_cover)
+            ? `<button class="btn-sm" style="${v.cover_adjusted?'border-color:var(--ok);color:var(--ok)':''}" onclick="openCoverById('${esc(a.nick)}','${v.id}')">${v.cover_adjusted?'🖼 已调封面':'🖼 调封面'}</button>`
+            : (a.is_edu ? `<span class="pill bad">无封面</span>` : '');
+          const trimBtn = (a.can_trim && v.can_preview)
+            ? `<button class="btn-sm" onclick="openTrim('${v.id}',0,0)">✂ 剪辑</button>` : '';
           const pb = v.can_preview ? `<button class="btn-sm" onclick="openAnyPreview('${v.id}')">▶ 预览</button>` : '';
-          return `<div class="vrow"><span style="color:var(--dim);min-width:22px">${idx+1}.</span>${tag}<span class="vrow-t" title="${esc(v.title)}">${esc(v.title)}</span>${dEl}${pb}</div>`;
+          return `<div class="vrow"><span style="color:var(--dim);min-width:22px">${idx+1}.</span>${tag}<span class="vrow-t" title="${esc(v.title)}">${esc(v.title)}</span>${dEl}${covTag}${trimBtn}${pb}</div>`;
         }).join('') + `</div>`;
       }
       vidsHtml = toggleBtn + listBox;
@@ -2982,6 +3371,308 @@ function closePreview(){
   $('prevDlg').close();
 }
 
+/* ---------------- 自由区间剪辑弹窗（从哪开始剪到哪） ---------------- */
+let TRIM_CTX = null;
+function fmtTimeDec(sec){
+  const s = Math.max(0, Number(sec)||0);
+  const m = Math.floor(s/60), r = (s%60).toFixed(1).padStart(4,'0');
+  return `${String(m).padStart(2,'0')}:${r}`;
+}
+function parseTimeDec(txt, fallback=0){
+  const s = String(txt||'').trim().replace(/：/g,':');
+  if(!s) return fallback;
+  if(s.includes(':')){
+    const ps = s.split(':').map(Number);
+    if(ps.some(isNaN)) return fallback;
+    if(ps.length===2) return ps[0]*60 + ps[1];
+    if(ps.length===3) return ps[0]*3600 + ps[1]*60 + ps[2];
+  }
+  const n = Number(s);
+  return isNaN(n) ? fallback : n;
+}
+function updateTrimUI(){
+  if(!TRIM_CTX) return;
+  const dur = Math.max(0.1, TRIM_CTX.dur || 0.1);
+  let s = Math.max(0, Math.min(TRIM_CTX.start, dur));
+  let e = Math.max(0, Math.min(TRIM_CTX.end, dur));
+  TRIM_CTX.start = Number(s.toFixed(1));
+  TRIM_CTX.end = Number(e.toFixed(1));
+  $('trimStart').value = fmtTimeDec(TRIM_CTX.start);
+  $('trimEnd').value = fmtTimeDec(TRIM_CTX.end);
+  const leftP = Math.max(0, Math.min(100, (TRIM_CTX.start / dur) * 100));
+  const rightP = Math.max(leftP, Math.min(100, (TRIM_CTX.end / dur) * 100));
+  $('trimKeep').style.left = leftP + '%';
+  $('trimKeep').style.width = Math.max(0.5, rightP - leftP) + '%';
+  const keep = TRIM_CTX.end - TRIM_CTX.start;
+  const cut = Math.max(0, dur - keep);
+  if(keep < 1.0){
+    $('trimSum').style.color = 'var(--bad)';
+    $('trimSum').textContent = '⚠ 保留时长不足 1 秒，请把终点调晚一点或起点调早一点';
+    $('btnDoTrim').disabled = true;
+  } else if(cut < 0.1){
+    $('trimSum').style.color = 'var(--mu)';
+    $('trimSum').textContent = `当前覆盖全片（共 ${keep.toFixed(1)} 秒），请调整起点或终点后再剪辑`;
+    $('btnDoTrim').disabled = true;
+  } else {
+    $('trimSum').style.color = 'var(--ok)';
+    $('trimSum').textContent = `将保留 ${fmtTimeDec(TRIM_CTX.start)} ～ ${fmtTimeDec(TRIM_CTX.end)}（保留 ${keep.toFixed(1)} 秒，剪掉 ${cut.toFixed(1)} 秒 · 原片自动备份）`;
+    $('btnDoTrim').disabled = false;
+  }
+}
+function openTrim(id, initStart=0, initEnd=0){
+  const v = findVideo(id) || findItem(id) || findOutroItem(id);
+  if(!v) return;
+  const dur = Number(v.dur || 0);
+  TRIM_CTX = {id: v.id, account: v.account, title: v.title, dur: dur, start: Math.max(0, Number(initStart)||0), end: (Number(initEnd)>0 ? Number(initEnd) : dur)};
+  $('trimTitle').textContent = `✂ 剪辑：[${v.account}] ${v.title}`;
+  $('trimNow').textContent = `00:00.0 / ${fmtTimeDec(dur)}`;
+  const tokQ = TOKEN ? '&tok=' + encodeURIComponent(TOKEN) : '';
+  $('trimMedia').innerHTML = `<video id="trimVid" controls playsinline src="/board/api/media?id=${v.id}${tokQ}"></video>`;
+  const vid = $('trimVid');
+  vid.addEventListener('loadedmetadata', ()=>{
+    if(vid.duration && isFinite(vid.duration)){
+      TRIM_CTX.dur = vid.duration;
+      if(TRIM_CTX.end <= 0 || TRIM_CTX.end > vid.duration) TRIM_CTX.end = vid.duration;
+      if(Number(initEnd) > 0 && Number(initEnd) < vid.duration){
+        try{ vid.currentTime = Math.max(0, Number(initEnd) - 3); }catch(e){}
+      }
+      updateTrimUI();
+    }
+  });
+  vid.addEventListener('timeupdate', ()=>{
+    const d = vid.duration || TRIM_CTX.dur || 1;
+    $('trimNow').textContent = `${fmtTimeDec(vid.currentTime)} / ${fmtTimeDec(d)}`;
+    $('trimHead').style.left = Math.max(0, Math.min(100, (vid.currentTime / d) * 100)) + '%';
+  });
+  updateTrimUI();
+  $('trimDlg').showModal();
+}
+function closeTrim(){
+  $('trimMedia').innerHTML = '';
+  TRIM_CTX = null;
+  $('trimDlg').close();
+}
+function nudgeTrim(which, delta){
+  if(!TRIM_CTX) return;
+  TRIM_CTX[which] = Math.max(0, Math.min(TRIM_CTX.dur||9999, (TRIM_CTX[which]||0) + delta));
+  updateTrimUI();
+  const vid = $('trimVid');
+  if(vid) try{ vid.currentTime = which==='end' ? Math.max(0, TRIM_CTX.end - 1.5) : TRIM_CTX.start; }catch(e){}
+}
+function setTrimFromCur(which){
+  const vid = $('trimVid');
+  if(!TRIM_CTX || !vid) return;
+  TRIM_CTX[which] = Number((vid.currentTime||0).toFixed(1));
+  updateTrimUI();
+}
+function seekTrim(which){
+  const vid = $('trimVid');
+  if(!TRIM_CTX || !vid) return;
+  try{
+    vid.currentTime = which==='end' ? Math.max(TRIM_CTX.start, TRIM_CTX.end - 3) : TRIM_CTX.start;
+    vid.play();
+  }catch(e){}
+}
+function resetTrim(){
+  if(!TRIM_CTX) return;
+  TRIM_CTX.start = 0; TRIM_CTX.end = TRIM_CTX.dur || 0;
+  updateTrimUI();
+}
+async function submitTrim(){
+  if(!TRIM_CTX) return;
+  const {id, title, start, end} = TRIM_CTX;
+  const ok = await ask({
+    title:'确认剪辑视频',
+    text:`将保留《${title}》的 ${fmtTimeDec(start)} ～ ${fmtTimeDec(end)}（共 ${(end-start).toFixed(1)} 秒）。\n原片会自动备份到「结尾原片」文件夹，可随时找回。`,
+    yes:'开始剪辑', no:'先不'
+  });
+  if(!ok) return;
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'trim_video',id,start,end,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'剪辑失败'); return;}
+  toast(j.msg||'已开始剪辑');
+  closeTrim();
+  await loadState(false);
+}
+
+/* ---------------- 教育封面 9:16 & 2.35:1 调框弹窗 ---------------- */
+let COV_LIST = [], COV_IDX = 0, COV_DATA = null, COV_EDITORS = [];
+
+function openAccountCovers(nick){
+  const a = (STATE?.accounts||[]).find(x=>x.nick===nick);
+  if(!a) return;
+  const vs = (a.videos||[]).filter(v=>v.has_cover);
+  if(!vs.length){toast('当前还没有配好无字封面(.png)的视频'); return;}
+  COV_LIST = vs;
+  const firstUnadj = vs.findIndex(v=>!v.cover_adjusted);
+  COV_IDX = firstUnadj >= 0 ? firstUnadj : 0;
+  loadCoverAt(COV_IDX);
+  $('covDlg').showModal();
+}
+function openCoverById(nick, id){
+  const a = (STATE?.accounts||[]).find(x=>x.nick===nick);
+  if(!a) return;
+  const vs = (a.videos||[]).filter(v=>v.has_cover);
+  if(!vs.length){toast('该视频暂无无字封面(.png)'); return;}
+  COV_LIST = vs;
+  const idx = vs.findIndex(v=>v.id===id);
+  COV_IDX = idx >= 0 ? idx : 0;
+  loadCoverAt(COV_IDX);
+  $('covDlg').showModal();
+}
+function stepCover(delta){
+  if(!COV_LIST.length) return;
+  const ni = COV_IDX + delta;
+  if(ni < 0 || ni >= COV_LIST.length) return;
+  COV_IDX = ni;
+  loadCoverAt(COV_IDX);
+}
+function closeCover(){
+  COV_EDITORS = [];
+  COV_DATA = null;
+  $('covDlg').close();
+}
+
+async function loadCoverAt(idx){
+  const v = COV_LIST[idx]; if(!v) return;
+  $('covTitle').textContent = `[${v.account}] ${v.title}`;
+  $('covPos').textContent = `${idx+1} / ${COV_LIST.length}`;
+  $('btnCovPrev').disabled = idx <= 0;
+  $('btnCovNext').disabled = idx >= COV_LIST.length - 1;
+  $('btnCovSaveNext').textContent = (idx >= COV_LIST.length - 1) ? '保存并关闭' : '保存并看下一条';
+  $('covWhy').textContent = '正在加载封面和裁框位置…';
+  $('covGrid').innerHTML = '';
+  COV_EDITORS = [];
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'get_cover_info',id:v.id,day_iso:STATE?.day_iso})});
+  if(!j.ok){$('covWhy').textContent = '⚠ ' + (j.err||'封面加载失败'); return;}
+  COV_DATA = j;
+  $('covWhy').textContent = (j.adjusted ? '✓ 已手动调过 · ' : '自动居中 · ') + (j.why || '按住白框可拖动调整 9:16 和 2.35:1 裁框');
+  const tokQ = TOKEN ? '&tok=' + encodeURIComponent(TOKEN) : '';
+  $('covGrid').innerHTML = (j.specs||[]).map((sp, i)=>`<div class="cov-card">
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <strong style="font-size:13px">${esc(sp.label)} ${sp.label==='9:16'?'竖屏封面':'横幅封面'}</strong>
+      <span class="pill ${sp.is_manual?'ok':''}" id="covTag_${i}">${sp.is_manual?'已手动调过':'默认居中'}</span>
+    </div>
+    <div class="cov-stage"><canvas id="covCv_${i}"></canvas></div>
+  </div>`).join('');
+
+  (j.specs||[]).forEach((sp, i)=>{
+    const cv = $('covCv_' + i);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const ed = {
+      spec: sp, cv, img,
+      tx: sp.box[0], ty: sp.box[1], bw: sp.box[2], bh: sp.box[3],
+      scale: 1, dirty: false, drag: null
+    };
+    COV_EDITORS.push(ed);
+    const draw = ()=>{
+      const ctx = cv.getContext('2d');
+      const W = cv.width, H = cv.height, s = ed.scale;
+      ctx.clearRect(0,0,W,H);
+      ctx.drawImage(img, 0, 0, W, H);
+      // 框外压暗
+      ctx.fillStyle = 'rgba(0,0,0,0.58)';
+      const x = ed.tx*s, y = ed.ty*s, w = ed.bw*s, h = ed.bh*s;
+      ctx.fillRect(0, 0, W, y);
+      ctx.fillRect(0, y+h, W, H-(y+h));
+      ctx.fillRect(0, y, x, h);
+      ctx.fillRect(x+w, y, W-(x+w), h);
+      // 2.35:1 底部标题遮挡参考虚线
+      if(sp.ratio >= 2){
+        ctx.save();
+        ctx.strokeStyle = 'rgba(245,158,11,0.75)';
+        ctx.setLineDash([5,4]); ctx.lineWidth = 1.5;
+        const safeY = y + h * 0.72;
+        ctx.beginPath(); ctx.moveTo(x, safeY); ctx.lineTo(x+w, safeY); ctx.stroke();
+        ctx.restore();
+      }
+      // 白框 + 三分参考线
+      ctx.strokeStyle = ed.dirty ? '#22c55e' : '#ffffff';
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(x+1, y+1, Math.max(1,w-2), Math.max(1,h-2));
+      ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x+w/3, y); ctx.lineTo(x+w/3, y+h);
+      ctx.moveTo(x+w*2/3, y); ctx.lineTo(x+w*2/3, y+h);
+      ctx.moveTo(x, y+h/3); ctx.lineTo(x+w, y+h/3);
+      ctx.moveTo(x, y+h*2/3); ctx.lineTo(x+w, y+h*2/3);
+      ctx.stroke();
+    };
+    ed.draw = draw;
+    img.onload = ()=>{
+      const maxW = 410, maxH = 340;
+      const sc = Math.min(maxW / sp.img_w, maxH / sp.img_h, 1);
+      ed.scale = sc;
+      cv.width = Math.max(120, Math.round(sp.img_w * sc));
+      cv.height = Math.max(100, Math.round(sp.img_h * sc));
+      draw();
+    };
+    img.src = `/board/api/cover?id=${v.id}&v=${sp.use_vcover?1:0}${tokQ}&_t=${Date.now()}`;
+
+    const ptOf = e => {
+      const r = cv.getBoundingClientRect();
+      const c = e.touches ? e.touches[0] : e;
+      return {x: (c.clientX - r.left) * (cv.width / r.width), y: (c.clientY - r.top) * (cv.height / r.height)};
+    };
+    const onDown = e => {
+      e.preventDefault();
+      const p = ptOf(e);
+      ed.drag = {px: p.x, py: p.y, tx0: ed.tx, ty0: ed.ty};
+    };
+    const onMove = e => {
+      if(!ed.drag) return;
+      e.preventDefault();
+      const p = ptOf(e);
+      const dx = (p.x - ed.drag.px) / ed.scale;
+      const dy = (p.y - ed.drag.py) / ed.scale;
+      ed.tx = Math.max(0, Math.min(sp.img_w - ed.bw, ed.drag.tx0 + dx));
+      ed.ty = Math.max(0, Math.min(sp.img_h - ed.bh, ed.drag.ty0 + dy));
+      ed.dirty = true;
+      const tag = $('covTag_' + i);
+      if(tag){ tag.textContent = '已拖动（待保存）'; tag.className = 'pill warn'; }
+      draw();
+    };
+    const onUp = () => { ed.drag = null; };
+    cv.addEventListener('mousedown', onDown);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    cv.addEventListener('touchstart', onDown, {passive:false});
+    cv.addEventListener('touchmove', onMove, {passive:false});
+    cv.addEventListener('touchend', onUp);
+  });
+}
+
+async function saveCover(goNext){
+  if(!COV_DATA || !COV_EDITORS.length) return;
+  const boxes = {};
+  COV_EDITORS.forEach(ed=>{
+    const cx = (ed.tx + ed.bw/2) / ed.spec.img_w;
+    const cy = (ed.ty + ed.bh/2) / ed.spec.img_h;
+    boxes[ed.spec.rkey] = [Number(cx.toFixed(4)), Number(cy.toFixed(4))];
+  });
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'save_cover_box',id:COV_DATA.id,boxes,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'保存失败'); return;}
+  toast(j.msg||'已保存封面位置');
+  if(COV_LIST[COV_IDX]) COV_LIST[COV_IDX].cover_adjusted = true;
+  await loadState(false);
+  if(goNext){
+    if(COV_IDX < COV_LIST.length - 1){ COV_IDX++; await loadCoverAt(COV_IDX); }
+    else closeCover();
+  } else {
+    await loadCoverAt(COV_IDX);
+  }
+}
+async function resetCoverBox(){
+  if(!COV_DATA) return;
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'save_cover_box',id:COV_DATA.id,reset:true,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'恢复失败'); return;}
+  toast(j.msg||'已恢复默认自动居中');
+  if(COV_LIST[COV_IDX]) COV_LIST[COV_IDX].cover_adjusted = false;
+  await loadState(false);
+  await loadCoverAt(COV_IDX);
+}
+
 $('btnLogin').onclick = doLogin;
 $('pinInput').addEventListener('keydown', e=>{if(e.key==='Enter') doLogin();});
 $('btnRefresh').onclick = ()=>{toast('正在刷新检查…'); loadState(true);};
@@ -3003,6 +3694,9 @@ $('tabVid').onclick = ()=>showPrevTab('vid');
 $('tabShot').onclick = ()=>showPrevTab('shot');
 $('btnSeekEnd').onclick = ()=>{const v=$('prevVid'); if(v && v.duration>8) v.currentTime=Math.max(0,v.duration-8);};
 $('prevDlg').addEventListener('cancel', ()=>{$('prevMedia').innerHTML='';});
+$('trimDlg').addEventListener('cancel', ()=>{$('trimMedia').innerHTML=''; TRIM_CTX=null;});
+$('trimStart').addEventListener('change', ()=>{if(TRIM_CTX){TRIM_CTX.start=parseTimeDec($('trimStart').value, TRIM_CTX.start); updateTrimUI();}});
+$('trimEnd').addEventListener('change', ()=>{if(TRIM_CTX){TRIM_CTX.end=parseTimeDec($('trimEnd').value, TRIM_CTX.end); updateTrimUI();}});
 
 (async()=>{
   if(!TOKEN){showLogin(); return;}

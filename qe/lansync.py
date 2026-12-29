@@ -555,6 +555,18 @@ class HostServer:
                             else:
                                 self._send_json(404, {"ok": False, "err": "暂无截帧"})
                             return
+                        if u0.path == "/board/api/cover":
+                            vid_id = str((qs0.get("id") or [""])[0] or "")
+                            use_v = (qs0.get("v") or ["0"])[0] == "1"
+                            if not _lb.can_access_media(auth, vid_id):
+                                self._send_json(403, {"ok": False, "err": "无权查看该封面"})
+                                return
+                            cb, ctype = _lb.get_cover_bytes(vid_id, vertical_cov=use_v)
+                            if cb:
+                                self._send(200, cb, ctype)
+                            else:
+                                self._send_json(404, {"ok": False, "err": "暂无无字封面"})
+                            return
                         if u0.path == "/board/api/media":
                             vid_id = str((qs0.get("id") or [""])[0] or "")
                             if not _lb.can_access_media(auth, vid_id):

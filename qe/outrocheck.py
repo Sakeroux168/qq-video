@@ -397,3 +397,61 @@ def cut(path: str, start: float, ffmpeg: str = "", stop=None) -> tuple[str, str,
         raise RuntimeError(f"剪结尾失败(文件挪不动:{ex.strerror or ex})")
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def trim_range(path: str, start: float, end: float, ffmpeg: str = "", stop=None) -> tuple[str, str, float]:
+    """按用户指定的起止区间 [start, end] 精准剪辑保留片段，并把原片挪进同级「结尾原片」文件夹备份。
+    返回 (新文件位置, 原片备份位置, 保留时长秒数)。"""
+    ff = ffmpeg or vertical.ffmpeg_path()
+    if not ff:
+        raise RuntimeError("找不到 ffmpeg.exe")
+    info = vertical.probe(path, ff)
+    if not info["w"] or not info["dur"]:
+        raise RuntimeError("视频读不出来")
+    dur = float(info["dur"])
+    s = max(0.0, round(float(start), 2))
+    e = min(dur, round(float(end), 2))
+    if e <= s + 0.8:
+        raise RuntimeError("保留时长太短（至少保留 1 秒），请重新调整起止时间")
+    if s <= 0.05 and e >= dur - 0.05:
+        raise RuntimeError("起止时间几乎覆盖整条视频，无需剪辑")
+    keep = round(e - s, 3)
+    src = Path(path)
+    tmp = src.with_name(f"_处理中_{os.getpid()}_{uuid.uuid4().hex[:8]}.mp4")
+    try:
+        err = ""
+        for nvenc in (True, False):
+            enc = (["-c:v", "h264_nvenc", "-preset", "fast", "-b:v", "6M"] if nvenc
+                   else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
+            # 把 -ss 放在 -i 之后实现逐帧精准裁剪（不因关键帧偏移多剪或少剪）
+            cmd = [ff, "-hide_banner", "-loglevel", "error", "-y", "-i", str(src)]
+            if s > 0.02:
+                cmd += ["-ss", f"{s:.3f}"]
+            cmd += ["-t", f"{keep:.3f}",
+                    "-map", "0:v:0", "-map", "0:a?", *enc, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+                    "-movflags", "+faststart", str(tmp)]
+            try:
+                p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=_NOWIN)
+                while p.poll() is None:
+                    try:
+                        p.wait(0.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if stop and stop():
+                        p.kill()
+                        p.wait()
+                        raise RuntimeError("停下了")
+                err = (p.stderr.read() or b"").decode("utf-8", "replace").strip()
+                if p.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 1024:
+                    break
+            except OSError as ex:
+                err = str(ex)
+            tmp.unlink(missing_ok=True)
+        else:
+            raise RuntimeError(f"视频剪辑失败:{err[-200:] or '不知道为什么'}")
+        new, orig = blur._swap_into(src, tmp, ORIG_DIR)
+        return new, orig, round(keep, 2)
+    except OSError as ex:
+        raise RuntimeError(f"视频剪辑失败(文件挪不动:{ex.strerror or ex})")
+    finally:
+        tmp.unlink(missing_ok=True)

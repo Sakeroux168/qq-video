@@ -69,14 +69,17 @@ class _MemberEditDialog(QDialog):
         fm.addRow("专属口令:", w_pin)
         v.addLayout(fm)
 
-        v.addWidget(QLabel("开放功能（建议教育试点只勾下面两项）："))
-        tools = set((member or {}).get("tools") or ["vertical", "outro"])
+        v.addWidget(QLabel("开放功能（教育试点默认勾选以下 3 项）："))
+        tools = set((member or {}).get("tools") or ["vertical", "outro", "cover"])
         self.k_vert = QCheckBox("一键转竖屏（自动调动主机与子端加速）")
         self.k_vert.setChecked("vertical" in tools)
-        self.k_outro = QCheckBox("查/剪片尾求关注（剪完自动留底备份）")
+        self.k_outro = QCheckBox("查片尾 + 自由剪辑起止区间（原片自动留底备份）")
         self.k_outro.setChecked("outro" in tools)
+        self.k_cov = QCheckBox("看/调教育封面（仅显示 9:16 和 2.35:1，调完自动同步发布端）")
+        self.k_cov.setChecked(("cover" in tools) or (member is None))
         v.addWidget(self.k_vert)
         v.addWidget(self.k_outro)
+        v.addWidget(self.k_cov)
 
         v.addWidget(QLabel("允许查看和处理的账号（成员只看得到勾选的）："))
         self.lst_acc = QListWidget()
@@ -134,7 +137,9 @@ class _MemberEditDialog(QDialog):
             tools.append("vertical")
         if self.k_outro.isChecked():
             tools.append("outro")
-        self.member_out = {"name": name, "pin": pin, "accounts": accs, "tools": tools or ["vertical", "outro"], "enabled": True}
+        if self.k_cov.isChecked():
+            tools.append("cover")
+        self.member_out = {"name": name, "pin": pin, "accounts": accs, "tools": tools or ["vertical", "outro", "cover"], "enabled": True}
         self.accept()
 
 
@@ -189,7 +194,7 @@ class BoardMembersDialog(QDialog):
 
     def _reload(self):
         self.lst.clear()
-        tool_cn = {"vertical": "转竖屏", "outro": "查/剪片尾"}
+        tool_cn = {"vertical": "转竖屏", "outro": "剪片尾/剪辑", "cover": "调封面(9:16/2.35:1)"}
         for m in self.members:
             accs = "、".join(m.get("accounts") or [])
             tls = " + ".join(tool_cn.get(t, t) for t in (m.get("tools") or []))
