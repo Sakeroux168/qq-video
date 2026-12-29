@@ -13643,6 +13643,185 @@ def test_board_members_and_edu_pilot(tmp: Path):
     _ = app
 
 
+def test_board_anomalies_and_inplace_cover(tmp: Path):
+    print("[组长/成员端后台异常（黑/模糊封面原地改封面 + 超2小时加工/审核中删后台重发）]")
+    import json
+    import urllib.error
+    import urllib.request
+    from datetime import datetime, timedelta
+    from qe import apiacc, blackcover, lansync, leader_board as LB, folders as F
+    from qe.config import BJ, Settings, bj_now
+    from qe.records import Records
+
+    base_dir = tmp / "anom_test"
+    base_dir.mkdir(parents=True)
+    cov_dir = base_dir / "清晰封面"
+    cov_dir.mkdir()
+    clear_jpg = cov_dir / "黑封面视频.jpg"
+    _img(clear_jpg, 720, 1280)
+
+    now_dt = bj_now()
+    day_iso = now_dt.strftime("%Y-%m-%d")
+    md = f"{now_dt.month}.{now_dt.day}"
+
+    st = Settings(tmp / "st_anom.json")
+    st["bad_cover_dir"] = str(cov_dir)
+    st["board_enabled"] = True
+    st["board_pin"] = "9999"
+    st["board_members"] = [
+        {"name": "教育小王", "pin": "1234", "accounts": ["家长小天地"], "tools": ["vertical", "outro", "cover"], "enabled": True},
+    ]
+    st.save()
+    rec = Records(tmp / "rec_anom.sqlite")
+    apiacc.save([
+        {"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "c1", "secret": apiacc.seal("s1"), "category": 1604, "enabled": True},
+    ])
+
+    # 1. 原地换封面协议校验：调用 articleInfo + uploadImageCommon + publishService.modify，绝不调用 delete
+    blackcover.save(day_iso, [
+        {"nick": "CSGO战神君", "title": "黑封面视频", "aid": "AID_BLK_1", "kind": "黑封面", "time": f"{day_iso} 10:00:00", "cover_file": str(clear_jpg), "img": "https://inews.gtimg.com/bad1"},
+        {"nick": "家长小天地", "title": "教育模糊封面", "aid": "AID_BLR_2", "kind": "模糊封面", "time": f"{day_iso} 10:10:00", "cover_file": str(clear_jpg), "img": "https://inews.gtimg.com/bad2"},
+    ])
+    eval_scripts = []
+    ok_cov, msg_cov = blackcover.replace_cover_in_place(
+        st, rec,
+        {"nick": "CSGO战神君", "title": "黑封面视频", "aid": "AID_BLK_1", "cover_file": str(clear_jpg)},
+        day=day_iso,
+        deps={
+            "web_eval": lambda nick, js, item: (eval_scripts.append((nick, js)), {"ok": True, "msg": "已原地修改为清晰封面"})[1],
+        },
+    )
+    js_sent = eval_scripts[0][1] if eval_scripts else ""
+    left_cov = blackcover.load(day_iso)
+    check(ok_cov and "publishService.articleInfo" in js_sent and "publishService.modify" in js_sent
+          and "deleteV2" not in js_sent and len(left_cov) == 1 and left_cov[0]["aid"] == "AID_BLR_2",
+          f"原地换封面走 modify 不删稿，成功后自动从当日列表移除 -> ok={ok_cov}, left={len(left_cov)}")
+
+    # 失败时绝不把条目误移除
+    ok_fail, msg_fail = blackcover.replace_cover_in_place(
+        st, rec,
+        {"nick": "家长小天地", "title": "教育模糊封面", "aid": "AID_BLR_2", "cover_file": str(clear_jpg)},
+        day=day_iso,
+        deps={"web_eval": lambda nick, js, item: {"ok": False, "err": "该视频当前状态暂不允许修改封面"}},
+    )
+    check((not ok_fail) and len(blackcover.load(day_iso)) == 1, f"原地换封面失败保留条目不丢失 -> ok={ok_fail}, msg={msg_fail}")
+
+    # 2. 发布超过 2 小时阈值过滤（115 分钟不显示，125 分钟显示）
+    t_fresh = (now_dt - timedelta(minutes=115)).strftime("%Y-%m-%d %H:%M:%S")
+    t_stale1 = (now_dt - timedelta(minutes=125)).strftime("%Y-%m-%d %H:%M:%S")
+    t_stale2 = (now_dt - timedelta(minutes=190)).strftime("%Y-%m-%d %H:%M:%S")
+    scan_res = LB.scan_anomalies_sync(
+        st, rec, ["CSGO战神君", "家长小天地"], day_iso,
+        include_covers=False, now_dt=now_dt,
+        deps={
+            "fetch_batch": lambda *a, **k: {
+                "items": [
+                    {"nick": "CSGO战神君", "aid": "P_FRESH", "vid": "V1", "title": "刚发115分钟的加工中", "flag": "加工中", "status_group": "processing", "time": t_fresh},
+                    {"nick": "CSGO战神君", "aid": "P_STALE_CS", "vid": "V2", "title": "卡了125分钟的加工中", "flag": "加工中", "status_group": "processing", "time": t_stale1},
+                    {"nick": "家长小天地", "aid": "P_STALE_ED", "vid": "V3", "title": "卡了3小时的审核中", "flag": "审核中", "status_group": "auditing", "time": t_stale2},
+                ],
+            },
+        },
+    )
+    saved_pnd = LB.load_pending_anomalies(day_iso)
+    check(scan_res["pending_stale"] == 2 and {x["aid"] for x in saved_pnd} == {"P_STALE_CS", "P_STALE_ED"},
+          f"严格过滤超2小时加工/审核中（115分钟不进，125分钟和3小时进） -> {[x['aid'] for x in saved_pnd]}")
+
+    # 3. 组长端看全部异常，成员端只看自己号（且越权操作/看图被拦）
+    blackcover.save(day_iso, [
+        {"nick": "CSGO战神君", "title": "CSGO黑封面", "aid": "AID_CS_BLK", "kind": "黑封面", "time": f"{day_iso} 09:00:00", "cover_file": str(clear_jpg), "img": ""},
+        {"nick": "家长小天地", "title": "教育模糊封面", "aid": "AID_ED_BLR", "kind": "模糊封面", "time": f"{day_iso} 09:30:00", "cover_file": str(clear_jpg), "img": ""},
+    ])
+    LB._ANOMALY_JOB.clear()
+    LB.invalidate_cache()
+    import socket as _sk
+    _s = _sk.socket()
+    _s.bind(("127.0.0.1", 0))
+    port = _s.getsockname()[1]
+    _s.close()
+    srv = lansync.HostServer(st, rec, port=port, token="anom-test")
+    srv.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        def _post(path, payload, tok=""):
+            hdrs = {"Content-Type": "application/json"}
+            if tok:
+                hdrs["X-Board-Token"] = tok
+            req = urllib.request.Request(f"{base}{path}", data=json.dumps(payload).encode("utf-8"), headers=hdrs, method="POST")
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        def _get(path, tok=""):
+            req = urllib.request.Request(f"{base}{path}", headers={"X-Board-Token": tok} if tok else {})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        ltok = _post("/board/api/login", {"pin": "9999"})["token"]
+        mtok = _post("/board/api/login", {"pin": "1234"})["token"]
+
+        l_st = _get("/board/api/state", ltok)
+        m_st = _get("/board/api/state", mtok)
+        l_aids = {x["aid"] for x in l_st["anomalies"]}
+        m_aids = {x["aid"] for x in m_st["anomalies"]}
+        check(l_aids == {"AID_CS_BLK", "AID_ED_BLR", "P_STALE_CS", "P_STALE_ED"}, f"组长看到全部 4 条异常 -> {l_aids}")
+        check(m_aids == {"AID_ED_BLR", "P_STALE_ED"}, f"成员只看到自己负责的家长小天地 2 条异常 -> {m_aids}")
+
+        cs_cov_id = next(x["id"] for x in l_st["anomalies"] if x["aid"] == "AID_CS_BLK")
+        ed_cov_id = next(x["id"] for x in m_st["anomalies"] if x["aid"] == "AID_ED_BLR")
+        # 成员越权点 CSGO 的通知发布 -> 拒绝
+        r_deny = _post("/board/api/action", {"action": "notify_anomaly", "id": cs_cov_id, "day_iso": day_iso}, mtok)
+        got_403 = False
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{base}/board/api/anomaly_img?id={cs_cov_id}&which=new", headers={"X-Board-Token": mtok}), timeout=5)
+        except urllib.error.HTTPError as e:
+            got_403 = (e.code == 403)
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/board/api/anomaly_img?id={ed_cov_id}&which=new", headers={"X-Board-Token": mtok}), timeout=5) as rimg:
+            own_img_ok = (rimg.status == 200 and len(rimg.read()) > 100)
+        check((not r_deny["ok"]) and got_403 and own_img_ok,
+              f"成员越权触发他人异常被拦、越权看图 403、看自己异常封面 200 -> deny={r_deny}, 403={got_403}, own={own_img_ok}")
+
+        # 4. fix_anomaly_sync：封面异常走原地改封面（不删稿）；卡住超2小时必须先删后台成功才挪回并自动重发
+        pulled_calls, repub_calls, del_calls = [], [], []
+        v_mock = base_dir / "卡了125分钟的加工中.mp4"
+        v_mock.write_bytes(b"mp4bytes")
+        rid = rec.api_begin(F.Video(path=str(v_mock), title="卡了125分钟的加工中", account="CSGO战神君", employee="", date=md))
+        rec.api_finish(rid, "已发", "article_id=P_STALE_CS vid=V2")
+
+        cs_pnd_anom = dict(LB._ANOMALY_MAP[next(x["id"] for x in l_st["anomalies"] if x["aid"] == "P_STALE_CS")])
+        # 4a) 删后台失败 -> 绝不挪回也绝不重发
+        ok_pfail, _ = LB.fix_anomaly_sync(
+            st, rec, cs_pnd_anom, day_iso, md, "组长",
+            deps={
+                "delete_pending_fn": lambda _st, row, **_k: (del_calls.append(("fail", row["remote_aid"])), (False, "模拟删除失败"))[1],
+                "pull_back_fn": lambda *a, **k: (pulled_calls.append(1), (str(v_mock), ""))[1],
+                "republish_fn": lambda *a, **k: (repub_calls.append(1), (True, "ok"))[1],
+            },
+        )
+        check((not ok_pfail) and not pulled_calls and not repub_calls and len(LB.load_pending_anomalies(day_iso)) == 2,
+              "卡住视频后台删除失败时绝不挪回原片也绝不重发")
+
+        # 4b) 删后台成功 -> 挪回原片 + 自动重发 + 从异常列表清掉
+        ok_pok, _ = LB.fix_anomaly_sync(
+            st, rec, cs_pnd_anom, day_iso, md, "组长",
+            deps={
+                "delete_pending_fn": lambda _st, row, **_k: (del_calls.append(("ok", row["remote_aid"])), (True, "已删"))[1],
+                "pull_back_fn": lambda _st, _rec, lrow, _md: (pulled_calls.append(lrow["title"]), (str(v_mock), ""))[1],
+                "republish_fn": lambda nick, vs, d: (repub_calls.append((nick, [v.title for v in vs])), (True, "已启动重发"))[1],
+            },
+        )
+        check(ok_pok and pulled_calls == ["卡了125分钟的加工中"]
+              and repub_calls == [("CSGO战神君", ["卡了125分钟的加工中"])]
+              and all(x["aid"] != "P_STALE_CS" for x in LB.load_pending_anomalies(day_iso)),
+              f"卡住超2小时删后台成功后自动挪回并触发重发 -> ok={ok_pok}, pull={pulled_calls}, repub={repub_calls}")
+
+        # 5. 前端页面话术安全检查：包含「通知发布」，绝不泄露底层删稿/罐头/OpenAPI字眼
+        check("通知发布" in LB.BOARD_HTML and "创作罐头" not in LB.BOARD_HTML and "OpenAPI" not in LB.BOARD_HTML and "deleteV2" not in LB.BOARD_HTML,
+              "看板网页只用大白话「通知发布」，不暴露底层实现")
+    finally:
+        srv.stop()
+        rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -13788,6 +13967,7 @@ if __name__ == "__main__":
     test_leader_board_web(tmp)
     test_wecom_sheet_autofill(tmp)
     test_board_members_and_edu_pilot(tmp)
+    test_board_anomalies_and_inplace_cover(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

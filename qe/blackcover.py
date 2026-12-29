@@ -149,7 +149,8 @@ def scan_one(a: dict, start: str, end: str, stopped=None, make_client=None, fetc
                 kind = bad_kind_img(im)
                 if kind:
                     found.append({"nick": a.get("nick") or "", "title": p.get("title") or "", "time": p.get("time") or "",
-                                  "url": p.get("url") or "", "aid": p.get("aid") or "", "kind": kind})
+                                  "url": p.get("url") or "", "aid": p.get("aid") or "", "kind": kind,
+                                  "img": p.get("img") or ""})
         except Exception:
             bad += 1
     if stats is not None:
@@ -216,9 +217,9 @@ def find_video(st, rec, nick: str, title: str, aid: str = "") -> str:
     return ""
 
 
-def export_cover(item: dict, st, rec=None, ffmpeg: str = "", pick_fn=None) -> str:
-    """给单条黑封面 / 模糊封面从原视频截一帧清晰图存到设置里的封面文件夹。开着选项才截。"""
-    if not st or not st.get("bad_cover_auto", True):
+def export_cover(item: dict, st, rec=None, ffmpeg: str = "", pick_fn=None, *, force: bool = False) -> str:
+    """给单条黑封面 / 模糊封面从原视频截一帧清晰图存到设置里的封面文件夹。开着选项或 force=True 时截。"""
+    if not st or (not force and not st.get("bad_cover_auto", True)):
         return ""
     out_dir = str(st.get("bad_cover_dir") or r"E:\图片\企鹅号").strip()
     if not out_dir:
@@ -586,3 +587,293 @@ def open_in_czgt(nick: str, title: str, day: str = "", find_ports_fn=None, targe
     finally:
         pg.close()
     return f"已在创作罐头「{nick}」里筛选 {day or '全部'} 并搜索「{q[:24]}」"
+
+
+# ---------------- 原地修改已发视频封面（不删稿、不重发，走企鹅号网页 modifyContent） ----------------
+
+def _prepare_cover_crops(cover_file: str) -> tuple[bool, dict]:
+    """把本地清晰封面按企鹅号网页规格裁成 JPEG base64 字典，返回 (is_horiz, crops)。"""
+    import base64
+    import cv2
+    from . import cover as C
+
+    im = C.read_image(cover_file)
+    if im is None:
+        raise RuntimeError(f"无法读取清晰封面图：{os.path.basename(cover_file)}")
+    ih, iw = im.shape[:2]
+    is_horiz = iw >= ih
+    specs = (
+        ("main",   16 / 9 if is_horiz else 9 / 16, 1280 if is_horiz else 720, 720 if is_horiz else 1280,
+         {"opCode": 157 if is_horiz else 169}),
+        ("v34",    3 / 4, 720, 960, {"appid": "Jhh9CgObP7wPsuKGJ948Cp1ViqkNK4Q9", "opCode": 0}),
+        ("w235",   2.35,  752, 320, {"appid": "Jhh9CgObP7wPsuKGJ948Cp1ViqkNK4Q9", "opCode": 1025}),
+        ("square", 1.0,   720, 720, {"appid": "Jhh9CgObP7wPsuKGJ948Cp1ViqkNK4Q9", "opCode": 1025}),
+    )
+    crops: dict[str, dict] = {}
+    for key, ratio, ow, oh, extra in specs:
+        rx, ry, rw, rh = C.crop_rect(iw, ih, ratio, {})
+        x0 = max(0, min(iw - 1, int(round(rx))))
+        y0 = max(0, min(ih - 1, int(round(ry))))
+        x1 = max(x0 + 1, min(iw, int(round(rx + rw))))
+        y1 = max(y0 + 1, min(ih, int(round(ry + rh))))
+        sub = im[y0:y1, x0:x1]
+        if sub.shape[1] != ow or sub.shape[0] != oh:
+            interp = cv2.INTER_AREA if (sub.shape[1] > ow or sub.shape[0] > oh) else cv2.INTER_LANCZOS4
+            sub = cv2.resize(sub, (ow, oh), interpolation=interp)
+        ok, buf = cv2.imencode(".jpg", sub, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        if not ok:
+            raise RuntimeError("清晰封面编码 JPEG 失败")
+        crops[key] = {"b64": base64.b64encode(buf.tobytes()).decode("ascii"), "extra": dict(extra)}
+    return is_horiz, crops
+
+
+def _build_in_place_cover_js(aid: str, fallback_title: str, is_horiz: bool, crops: dict) -> str:
+    """生成在企鹅号已登录页面原地修改视频封面的官方脚本（先读 omInfo，再传新封面，再调 modifyContent，绝不删稿）。"""
+    return r"""(async (aid, fallbackTitle, isHoriz, crops) => {
+  const u = await window.System.import('@om-mixin/utility');
+  if (!u || !u.publishService || !u.publishService.articleInfo || !u.publishService.modify || !u.imageService || !u.imageService.uploadImageCommon) {
+    return {ok: false, err: '企鹅号页面缺少编辑服务，请刷新页面后重试'};
+  }
+  const info = await u.publishService.articleInfo({articleId: aid});
+  const ic = info && info.response && info.response.code;
+  if (Number(ic) !== 0 || !info.data || !info.data.article) {
+    if (String(ic) === '-10403' || String(ic) === '401') {
+      return {ok: false, code: ic, err: '该账号登录已过期，请重新登录后再换封面'};
+    }
+    return {ok: false, code: ic, err: '读取视频信息失败：' + ((info && info.response && info.response.msg) || ('code=' + ic))};
+  }
+  const art = info.data.article;
+  if (art.can_modify === false) {
+    return {ok: false, err: '该视频当前状态（如审核中或已达修改次数上限）暂不允许修改封面'};
+  }
+  if (Array.isArray(art.can_modify_fields) && art.can_modify_fields.length && !art.can_modify_fields.includes('imgurl')) {
+    return {ok: false, err: '企鹅号当前不允许修改这条视频的封面'};
+  }
+  let vidObj = {};
+  try { vidObj = typeof art.video === 'string' ? JSON.parse(art.video || '{}') : (art.video || {}); } catch (e) {}
+  const vid = String(vidObj.vid || art.vid || '').trim();
+  if (!vid) {
+    return {ok: false, err: '未读取到视频 vid，无法原地修改封面'};
+  }
+  const uploadOne = async (it) => {
+    const bin = atob(it.b64);
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const file = new File([u8], 'cover.jpg', {type: 'image/jpeg'});
+    const params = Object.assign({}, u.imageService.defaultParams, it.extra || {}, {file});
+    const r = await u.imageService.uploadImageCommon(4, params);
+    const rc = r && (r.code ?? (r.response && r.response.code));
+    if (Number(rc) !== 0 || !r.data || !r.data.url) {
+      throw new Error('封面上传失败(code=' + rc + ')');
+    }
+    return r.data.url;
+  };
+  let mainUrlObj;
+  try {
+    mainUrlObj = await uploadOne(crops.main);
+  } catch (e) {
+    return {ok: false, err: String(e && e.message || e)};
+  }
+  const sizeKey = isHoriz ? '640360' : '7201280';
+  const newImgUrl = mainUrlObj[sizeKey] || mainUrlObj['1'] || (mainUrlObj.url ? mainUrlObj.url + '/0' : '');
+  if (!newImgUrl || !/^https?:\/\//.test(newImgUrl)) {
+    return {ok: false, err: '封面上传未返回有效图片地址'};
+  }
+  const extObj = Object.assign({}, mainUrlObj, {layout: isHoriz ? 'h' : 'v'});
+  let extBaseStr = String(art.ext_base || '');
+  try {
+    if (extBaseStr) {
+      const eb = JSON.parse(extBaseStr);
+      if (eb && typeof eb === 'object' && ('plugin_cover' in eb || 'plugin_cover_square' in eb || 'plugin_cover_vertical' in eb)) {
+        if (crops.w235) {
+          const u235 = await uploadOne(crops.w235);
+          eb.plugin_cover = u235['752320'] || u235['1'] || newImgUrl;
+          eb.plugin_cover_imgurlsrc = 'custom';
+        }
+        if (crops.square) {
+          const uSq = await uploadOne(crops.square);
+          eb.plugin_cover_square = uSq['1'] || newImgUrl;
+          eb.plugin_cover_square_imgurlsrc = 'custom';
+        }
+        if (crops.v34) {
+          const u34 = await uploadOne(crops.v34);
+          eb.plugin_cover_vertical = u34['1'] || newImgUrl;
+          eb.plugin_cover_vertical_imgurlsrc = 'custom';
+        }
+        extBaseStr = JSON.stringify(eb);
+      }
+    }
+  } catch (e) {}
+  const payload = {
+    articleType: 56,
+    articleId: art.article_id || aid,
+    vid: vid,
+    title: art.title || vidObj.title || fallbackTitle,
+    newcat: art.newcat || vidObj.newcat || '',
+    newsubcat: art.newsubcat || vidObj.newsubcat || '',
+    tags: art.tags || art.tag || '',
+    tagsid: {},
+    img_direct: isHoriz ? 0 : 1,
+    vdesc: art.desc ?? vidObj.desc ?? art.abstract ?? '',
+    apply_video_originalFlag: 0,
+    apply_video_vrFlag: 0,
+    tabtype: 'system',
+    edit_type: 1,
+    imgurl: newImgUrl,
+    imgurl_ext: JSON.stringify(extObj),
+    imgurlsrc: 'custom',
+    daihuoInfo: art.daihuoInfo || '',
+    copyrightAssociation: art.copyrightAssociation || '',
+    source: art.source ?? 0,
+    sub_source: art.sub_source ?? 0,
+    self_declare: art.self_declare || '',
+    parent_article_id: art.parent_article_id || (art.parent_collection_info && art.parent_collection_info.article_id) || '',
+    ext_base: extBaseStr,
+  };
+  if (art.resource_aigc_mark_info !== undefined && art.resource_aigc_mark_info !== null) {
+    payload.resource_aigc_mark_info = art.resource_aigc_mark_info;
+  }
+  if (art.parent_collection_info) {
+    payload.parent_collection_info = art.parent_collection_info;
+  }
+  const mres = await u.publishService.modify(56, payload);
+  const mc = mres && mres.response && mres.response.code;
+  if (Number(mc) === 0) {
+    return {ok: true, imgurl: newImgUrl, msg: '已原地修改为清晰封面'};
+  }
+  if (String(mc) === '-10403' || String(mc) === '401') {
+    return {ok: false, code: mc, err: '该账号登录已过期，请重新登录后再换封面'};
+  }
+  return {ok: false, code: mc, err: (mres && mres.response && mres.response.msg) || ('修改封面失败(code=' + mc + ')')};
+})(%s, %s, %s, %s)""" % (
+        json.dumps(aid, ensure_ascii=False),
+        json.dumps(fallback_title or "", ensure_ascii=False),
+        "true" if is_horiz else "false",
+        json.dumps(crops, ensure_ascii=False),
+    )
+
+
+def remove_item(day: str, *, aid: str = "", nick: str = "", title: str = "") -> bool:
+    """把已修好的问题封面条目从当日缓存里移除，返回是否确实移除了条目。"""
+    if not day:
+        return False
+    cur = load(day)
+    if not cur:
+        return False
+    keep = []
+    removed = False
+    for it in cur:
+        same_aid = bool(aid and str(it.get("aid") or "").strip() == aid)
+        same_nt = bool(not aid and nick and title and it.get("nick") == nick and it.get("title") == title)
+        if same_aid or same_nt:
+            removed = True
+            continue
+        keep.append(it)
+    if removed:
+        save(day, keep)
+    return removed
+
+
+def _find_or_open_om_tab(nick: str) -> dict | None:
+    """找到 nick 已登录的 om.qq.com 页面（教育号优先独立 Edge，其他号优先已开罐头页签，没开再从罐头点开）。"""
+    from . import cdp, verify
+    if not verify._can_web():
+        return None
+    tab = verify._find_web_tab(nick)
+    if tab is not None:
+        return tab
+    tab = verify._open_web_tab(nick)
+    if tab is not None:
+        return tab
+    ports = cdp.find_ports()
+    if not ports:
+        return None
+    port = ports[0]
+    home_t = next((t for t in cdp.targets(port) if "czgts.cn" in (t.get("url") or "") and t.get("type") == "page"), None)
+    if home_t:
+        home = cdp.Page(home_t, timeout=10)
+        try:
+            r = _home_click_account(home, nick, time.sleep)
+        finally:
+            home.close()
+        if r in ("ok", "tab"):
+            end = time.time() + 18
+            while time.time() < end:
+                matches = _find_om_targets(port, nick, cdp.targets, cdp.Page)
+                if matches:
+                    return matches[0][1]
+                time.sleep(0.7)
+    return None
+
+
+def replace_cover_in_place(st, rec, item: dict, *, day: str = "", deps: dict | None = None) -> tuple[bool, str]:
+    """直接在企鹅号后台原地修改已发视频封面（不删稿、不重发）。返回 (成功与否, 中文说明)。"""
+    from . import aplog, cdp, vertical
+    from .config import bj_now
+
+    deps = deps or {}
+    nick = str(item.get("nick") or "").strip()
+    aid = str(item.get("aid") or "").strip()
+    title = str(item.get("title") or "").strip()
+    day_iso = day or str(item.get("time") or "")[:10] or bj_now().strftime("%Y-%m-%d")
+
+    if not nick or not aid:
+        return False, "缺少账号名或文章编号，无法自动修改封面"
+
+    # 1) 确保本地有清晰的替换封面图（没有则现场从归档/本地原视频抽一帧最清晰画面）
+    cover_file = str(item.get("cover_file") or "").strip()
+    if not cover_file or not os.path.isfile(cover_file) or os.path.getsize(cover_file) < 512:
+        exp_fn = deps.get("export_fn")
+        try:
+            if exp_fn is not None:
+                cover_file = str(exp_fn(item, st, rec) or "")
+            else:
+                cover_file = export_cover(item, st, rec, ffmpeg=vertical.ffmpeg_path(), force=True)
+        except Exception as e:
+            return False, f"从原视频截取清晰封面失败：{e}"
+    if not cover_file or not os.path.isfile(cover_file):
+        return False, "找不到对应的原视频或清晰封面文件，暂时无法自动更换封面"
+
+    # 2) 按企鹅号规格裁好封面图并拼装原地编辑脚本
+    try:
+        crops_fn = deps.get("crops_fn") or _prepare_cover_crops
+        is_horiz, crops = crops_fn(cover_file)
+    except Exception as e:
+        return False, f"准备清晰封面失败：{e}"
+
+    js = _build_in_place_cover_js(aid, title, is_horiz, crops)
+
+    # 3) 在对应账号已登录的 om.qq.com 页面执行原地改封面
+    if "web_eval" in deps:
+        try:
+            res = deps["web_eval"](nick, js, item)
+        except Exception as e:
+            return False, f"修改封面请求异常：{e}"
+    else:
+        tab = _find_or_open_om_tab(nick)
+        if tab is None:
+            return False, f"没找到「{nick}」已登录的企鹅号页面（请先打开创作罐头 1.8.5 或登录教育网页）"
+        pg = cdp.Page(tab, timeout=45)
+        try:
+            res = pg.ev(js, timeout=45)
+        except Exception as e:
+            return False, f"企鹅号修改封面请求失败：{e}"
+        finally:
+            pg.close()
+
+    if not isinstance(res, dict) or not res.get("ok"):
+        err = (res.get("err") if isinstance(res, dict) else f"返回格式异常：{str(res)[:100]}") or "修改封面失败"
+        try:
+            aplog.write("自动换封面", f"[{nick}] 原地修改封面失败《{title[:40]}》(aid={aid})：{err}", level="WARN", account=nick, day_iso=day_iso)
+        except Exception:
+            pass
+        return False, str(err)
+
+    # 4) 成功后从当日黑封面/模糊封面清单里移除，并留痕
+    remove_item(day_iso, aid=aid, nick=nick, title=title)
+    msg = str(res.get("msg") or "已原地修改为清晰封面")
+    try:
+        aplog.write("自动换封面", f"[{nick}] 原地修改封面成功《{title[:40]}》(aid={aid}) -> {msg}", level="OK", account=nick, day_iso=day_iso)
+    except Exception:
+        pass
+    return True, msg

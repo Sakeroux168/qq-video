@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from http.cookies import SimpleCookie
 from typing import Any, Callable
 
@@ -27,6 +28,7 @@ from . import (
     apisrc,
     aplog,
     audiocheck,
+    blackcover,
     dimcache,
     dupok,
     folder_intent as FI,
@@ -34,13 +36,15 @@ from . import (
     longcheck,
     outrocheck,
     plan,
+    redo,
+    remote_manage,
     sharedsync,
     topic,
     vertical,
     wmstore,
     worker_hub,
 )
-from .config import bj_now, data_dir
+from .config import BJ, bj_now, data_dir
 from .records import pkey
 
 _NOWIN = 0x08000000 if os.name == "nt" else 0
@@ -57,6 +61,12 @@ _BOARD_SUBMISSIONS: dict[str, dict[str, Any]] = {}  # 成员已提交待组长�
 _EDU_RELEASED: dict[str, dict[str, Any]] = {}       # 组长已放行的教育号 -> {day_iso, time, count}
 _BOARD_NOTICES: list[dict[str, Any]] = []           # 组长右下角实时通知队列
 _NOTICE_SEQ: int = 0
+PENDING_STALE_SEC = 7200.0                          # 加工中 / 审核中发布超过 2 小时才纳入后台异常
+_ANOMALY_SCAN_COOLDOWN = 45.0                       # 手动刷新后台异常的最小间隔秒数
+_ANOMALY_MAP: dict[str, dict[str, Any]] = {}        # anom_id -> {id, nick, aid, vid, title, kind, ...}
+_ANOMALY_JOB: dict[str, dict[str, Any]] = {}        # anom_id -> {status: working|done|failed, label, err, ts}
+_ANOMALY_IMG_CACHE: dict[str, tuple[float, bytes]] = {}
+_ANOMALY_SCAN: dict[str, Any] = {"running": False, "done": 0, "total": 0, "detail": "", "last_ts": 0.0, "last_day": ""}
 _RUNTIME_HOOKS: dict[str, Callable | None] = {
     "get_running": None,                            # () -> {nick: {stage, detail}}
     "trigger_publish": None,                        # (nick, videos, day_iso) -> (ok, msg)
@@ -1295,6 +1305,11 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
     st_rank = {"submitted": -1, "issues": 0, "checking": 1, "running": 2, "waiting": 3, "ready": 4, "edu": 5, "empty": 6, "done": 7}
     accounts_out.sort(key=lambda x: (st_rank.get(x["state"], 9), x["cat"], x["nick"]))
 
+    anomalies, anom_by_nick, anom_scan = _build_anomalies(st, rec, day_iso, allowed_set)
+    for a_it in accounts_out:
+        a_it["anomaly_count"] = int(anom_by_nick.get(a_it["nick"], 0))
+    any_anom_busy = bool(anom_scan.get("running")) or any(x.get("job_status") == "working" for x in anomalies)
+
     return {
         "ok": True,
         "role": role,
@@ -1303,11 +1318,13 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
         "day_iso": day_iso,
         "md": md,
         "now": bj_now().strftime("%H:%M:%S"),
-        "any_checking": bool(checking_map),
+        "any_checking": bool(checking_map) or any_anom_busy,
         "any_running": bool(running),
         "rings": rings if role == "leader" else [],
         "copy_text": copy_text if role == "leader" else "",
         "notices": unread_notices,
+        "anomalies": anomalies,
+        "anomaly_scan": anom_scan,
         "accounts": accounts_out,
         "counts": {
             "all": len(accounts_out),
@@ -1316,6 +1333,7 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
             "waiting": sum(1 for a in accounts_out if a["state"] in ("waiting", "ready", "checking", "submitted")),
             "running": sum(1 for a in accounts_out if a["state"] == "running"),
             "done": sum(1 for a in accounts_out if a["state"] == "done"),
+            "anomalies": len(anomalies),
         },
     }
 
@@ -1360,6 +1378,57 @@ def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> di
                 if nid == 0 or int(it.get("id") or 0) == nid:
                     it["read"] = True
         return {"ok": True, "msg": "已标为已读"}
+
+    if action == "scan_anomalies":
+        with _LOCK:
+            if _ANOMALY_SCAN.get("running"):
+                return {"ok": True, "already_scanning": True, "msg": "正在查询后台异常，请稍候…"}
+            last_ts = float(_ANOMALY_SCAN.get("last_ts") or 0.0)
+            force_anom = bool(body.get("force"))
+            if not force_anom and last_ts and (time.monotonic() - last_ts) < _ANOMALY_SCAN_COOLDOWN and _ANOMALY_SCAN.get("last_day") == day_iso:
+                wait_s = int(_ANOMALY_SCAN_COOLDOWN - (time.monotonic() - last_ts)) + 1
+                return {"ok": True, "cached": True, "msg": f"刚刚查过后台异常，{wait_s} 秒后可再次刷新"}
+        if role == "member":
+            nicks = [str(x).strip() for x in ((auth or {}).get("accounts") or []) if str(x).strip()]
+        else:
+            nicks = [a["nick"] for a in remote_manage.all_accounts(st, rec)]
+        if not nicks:
+            return {"ok": False, "err": "当前没有可查询的账号"}
+        aplog.write("成员看板" if role != "leader" else "组长看板", f"「{actor}」发起后台异常查询（{len(nicks)} 个号）", level="INFO", day_iso=day_iso)
+        _spawn_anomaly_scan(st, rec, nicks, day_iso, include_covers=bool(body.get("include_covers", True)))
+        return {"ok": True, "msg": f"正在查询 {len(nicks)} 个账号的后台异常（黑/模糊封面与超 2 小时加工/审核中）…"}
+
+    if action == "notify_anomaly":
+        anom_id = str(body.get("id") or "").strip()
+        if not anom_id:
+            return {"ok": False, "err": "缺少异常记录编号"}
+        with _LOCK:
+            anom = dict(_ANOMALY_MAP.get(anom_id) or {})
+        if not anom:
+            # 缓存冷启动时重新构建一次映射
+            allowed_s = set((auth or {}).get("accounts") or []) if role == "member" else None
+            _build_anomalies(st, rec, day_iso, allowed_s)
+            with _LOCK:
+                anom = dict(_ANOMALY_MAP.get(anom_id) or {})
+        if not anom:
+            return {"ok": False, "err": "这条异常已处理或不存在，请刷新查看"}
+        nick = str(anom.get("nick") or "")
+        if role != "leader" and nick not in set((auth or {}).get("accounts") or []):
+            return {"ok": False, "err": f"当前口令无权操作「{nick}」"}
+        with _LOCK:
+            cur_job = _ANOMALY_JOB.get(anom_id) or {}
+            if cur_job.get("status") == "working":
+                return {"ok": True, "already_working": True, "msg": "已通知发布人员处理，正在执行中…"}
+            _ANOMALY_JOB[anom_id] = {
+                "status": "working", "label": "已通知处理", "err": "", "ts": time.time(), "actor": actor,
+            }
+        aplog.write(
+            "成员看板" if role != "leader" else "组长看板",
+            f"「{actor}」点击通知发布处理后台异常：[{nick}] {anom.get('badge')}《{anom.get('title','')[:30]}》",
+            level="INFO", account=nick, day_iso=day_iso,
+        )
+        _spawn_fix_anomaly(st, rec, anom, day_iso, md, actor)
+        return {"ok": True, "msg": f"已通知发布处理《{anom.get('title','')[:22]}》"}
 
     if action == "notify_leader":
         nick = str(body.get("nick") or "").strip()
@@ -2397,6 +2466,494 @@ def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
     threading.Thread(target=_run, daemon=True, name=f"board_pub_{nick}").start()
 
 
+# ---------------- 后台异常：黑封面 / 模糊封面 + 发布超 2 小时的加工中 / 审核中 ----------------
+
+def parse_pub_age_sec(time_str: str, now_dt: datetime | None = None) -> float | None:
+    """把企鹅号发布时间（YYYY-MM-DD HH:MM[:SS]，北京时间）换算成距今秒数；解析不出返回 None。"""
+    s = str(time_str or "").strip()
+    if len(s) < 16:
+        return None
+    now = now_dt or bj_now()
+    for fmt, cut in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16)):
+        try:
+            dt = datetime.strptime(s[:cut], fmt).replace(tzinfo=BJ)
+            return max(0.0, (now - dt).total_seconds())
+        except ValueError:
+            continue
+    return None
+
+
+def format_stale_age(age_sec: float) -> str:
+    mins = max(0, int(age_sec // 60))
+    h, m = divmod(mins, 60)
+    return f"{h} 小时 {m:02d} 分" if h else f"{m} 分钟"
+
+
+def _anomaly_store_path():
+    return data_dir() / "看板后台异常.json"
+
+
+def load_pending_anomalies(day_iso: str) -> list[dict[str, Any]]:
+    """读取当日缓存的超 2 小时加工中 / 审核中异常列表。"""
+    try:
+        d = json.loads(_anomaly_store_path().read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(d, dict) and d.get("day") == day_iso:
+        return [dict(x) for x in (d.get("items") or []) if isinstance(x, dict)]
+    return []
+
+
+def save_pending_anomalies(day_iso: str, items: list[dict[str, Any]]) -> None:
+    p = _anomaly_store_path()
+    tmp = p.with_suffix(".tmp")
+    payload = {"day": day_iso, "ts": time.time(), "items": items}
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def remove_pending_anomaly(day_iso: str, *, aid: str = "", nick: str = "", title: str = "") -> bool:
+    cur = load_pending_anomalies(day_iso)
+    if not cur:
+        return False
+    keep = []
+    removed = False
+    for it in cur:
+        same_aid = bool(aid and str(it.get("aid") or "").strip() == aid)
+        same_nt = bool(not aid and nick and title and it.get("nick") == nick and it.get("title") == title)
+        if same_aid or same_nt:
+            removed = True
+            continue
+        keep.append(it)
+    if removed:
+        save_pending_anomalies(day_iso, keep)
+    return removed
+
+
+def _anom_id(prefix: str, nick: str, aid: str, title: str) -> str:
+    raw = f"{nick}|{aid}|{title}".encode("utf-8", errors="ignore")
+    return f"{prefix}_" + hashlib.sha256(raw).hexdigest()[:14]
+
+
+def _sanitize_web_err(msg: str) -> str:
+    """把后端技术报错翻译成大白话，不暴露罐头 / OpenAPI / CDP / Edge 等内部实现。"""
+    s = str(msg or "").strip()
+    if not s:
+        return "暂时处理失败，请稍后重试或联系发布人员"
+    if "登录" in s or "过期" in s or "10403" in s:
+        return "发布端该账号登录已过期，请联系发布人员重新登录后重试"
+    if "不允许修改" in s or "上限" in s:
+        return "平台当前暂不允许修改这条视频封面，请联系发布人员核查"
+    if "找不到" in s and ("原视频" in s or "封面" in s):
+        return "暂未找到对应的本地原片或清晰封面，请联系发布人员处理"
+    if "罐头" in s or "CDP" in s or "Edge" in s or "网页" in s or "article_id" in s or "vid" in s or "OpenAPI" in s or "接口" in s:
+        return "发布端暂未就绪，请稍后重试或提醒发布人员检查"
+    return s[:64]
+
+
+def _build_anomalies(st, rec, day_iso: str, allowed_set: set[str] | None, now_dt: datetime | None = None) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, Any]]:
+    """汇总当前可见的 4 类后台异常：黑封面 / 模糊封面 + 发布超过 2 小时的加工中 / 审核中。"""
+    now = now_dt or bj_now()
+    out: list[dict[str, Any]] = []
+    by_nick: dict[str, int] = {}
+    new_map: dict[str, dict[str, Any]] = {}
+
+    with _LOCK:
+        jobs = {k: dict(v) for k, v in _ANOMALY_JOB.items()}
+        scan_st = {
+            "running": bool(_ANOMALY_SCAN.get("running")),
+            "done": int(_ANOMALY_SCAN.get("done") or 0),
+            "total": int(_ANOMALY_SCAN.get("total") or 0),
+            "detail": str(_ANOMALY_SCAN.get("detail") or ""),
+            "has_scanned": bool(_ANOMALY_SCAN.get("last_day") == day_iso and _ANOMALY_SCAN.get("last_ts")),
+        }
+
+    # 1) 黑封面 / 模糊封面（实时读 黑封面.json，自动巡检或手动查完秒同步）
+    out_dir = str((st.get("bad_cover_dir") if st is not None else "") or r"E:\图片\企鹅号").strip()
+    for it in (blackcover.load(day_iso) or []):
+        nick = str(it.get("nick") or "").strip()
+        if not nick:
+            continue
+        if allowed_set is not None and nick not in allowed_set:
+            continue
+        title = str(it.get("title") or "").strip()
+        aid = str(it.get("aid") or "").strip()
+        raw_kind = str(it.get("kind") or "黑封面").strip()
+        kind = "black" if raw_kind == "黑封面" else "blur"
+        aid_id = _anom_id("cov", nick, aid, title)
+        cf = str(it.get("cover_file") or "").strip()
+        if (not cf or not os.path.isfile(cf)) and out_dir:
+            cand_cf = blackcover.safe_cover_path(out_dir, title, aid)
+            if os.path.isfile(cand_cf):
+                cf = cand_cf
+        img_url = str(it.get("img") or "").strip()
+        jinfo = jobs.get(aid_id) or {}
+        t_str = str(it.get("time") or "").strip()
+        t_short = t_str[5:16] if len(t_str) >= 16 else t_str
+        entry = {
+            "id": aid_id,
+            "nick": nick,
+            "aid": aid,
+            "title": title,
+            "kind": kind,
+            "badge": "黑封面" if kind == "black" else "模糊封面",
+            "tone": "bad" if kind == "black" else "warn",
+            "time": t_short,
+            "age_text": "",
+            "desc": "平台当前封面偏黑，点右侧「通知发布」自动更换清晰封面" if kind == "black" else "平台当前封面较模糊，点右侧「通知发布」自动更换清晰封面",
+            "has_bad_img": bool(img_url),
+            "has_new_img": bool(cf and os.path.isfile(cf)),
+            "job_status": str(jinfo.get("status") or ""),
+            "job_label": str(jinfo.get("label") or ""),
+            "job_err": str(jinfo.get("err") or ""),
+        }
+        out.append(entry)
+        by_nick[nick] = by_nick.get(nick, 0) + 1
+        new_map[aid_id] = {
+            "id": aid_id, "nick": nick, "aid": aid, "title": title, "kind": kind,
+            "badge": entry["badge"], "day_iso": day_iso,
+            "cover_file": cf, "img": img_url, "raw": dict(it, cover_file=cf),
+        }
+
+    # 2) 加工中 / 审核中（严格只显示发布已超过 2 小时的）
+    for it in (load_pending_anomalies(day_iso) or []):
+        nick = str(it.get("nick") or "").strip()
+        if not nick:
+            continue
+        if allowed_set is not None and nick not in allowed_set:
+            continue
+        t_str = str(it.get("time") or "").strip()
+        age_sec = parse_pub_age_sec(t_str, now)
+        if age_sec is None or age_sec < PENDING_STALE_SEC:
+            continue
+        title = str(it.get("title") or "").strip()
+        aid = str(it.get("aid") or "").strip()
+        grp = str(it.get("status_group") or "")
+        if grp not in ("processing", "auditing"):
+            grp, _lbl = remote_manage.normalize_status(str(it.get("flag") or ""))
+        if grp not in ("processing", "auditing"):
+            continue
+        kind = grp
+        aid_id = _anom_id("pnd", nick, aid, title)
+        jinfo = jobs.get(aid_id) or {}
+        t_short = t_str[5:16] if len(t_str) >= 16 else t_str
+        age_txt = format_stale_age(age_sec)
+        lbl_cn = "加工中" if kind == "processing" else "审核中"
+        entry = {
+            "id": aid_id,
+            "nick": nick,
+            "aid": aid,
+            "title": title,
+            "kind": kind,
+            "badge": f"{lbl_cn} · 超2小时",
+            "tone": "warn",
+            "time": t_short,
+            "age_text": f"已卡 {age_txt}",
+            "desc": f"发布于 {t_short}，已超过 2 小时仍处于「{lbl_cn}」，点右侧「通知发布」自动重新处理",
+            "has_bad_img": False,
+            "has_new_img": False,
+            "job_status": str(jinfo.get("status") or ""),
+            "job_label": str(jinfo.get("label") or ""),
+            "job_err": str(jinfo.get("err") or ""),
+        }
+        out.append(entry)
+        by_nick[nick] = by_nick.get(nick, 0) + 1
+        new_map[aid_id] = {
+            "id": aid_id, "nick": nick, "aid": aid, "vid": str(it.get("vid") or ""),
+            "title": title, "kind": kind, "badge": entry["badge"], "day_iso": day_iso,
+            "flag": str(it.get("flag") or lbl_cn),
+            "source": int(it.get("source") or 0), "sub_source": int(it.get("sub_source") or 0),
+            "time": t_str, "raw": dict(it),
+        }
+
+    with _LOCK:
+        _ANOMALY_MAP.update(new_map)
+
+    kind_rank = {"black": 0, "blur": 1, "processing": 2, "auditing": 3}
+    out.sort(key=lambda x: (kind_rank.get(x["kind"], 9), x["nick"], x["time"]))
+    return out, by_nick, scan_st
+
+
+def can_access_anomaly(auth: dict[str, Any] | None, anom_id: str) -> bool:
+    """校验当前身份是否有权查看指定后台异常的封面图（成员严格隔离）。"""
+    if not auth or auth.get("role") == "leader":
+        return True
+    with _LOCK:
+        ent = _ANOMALY_MAP.get(str(anom_id or "").strip())
+    if not ent:
+        return False
+    return ent.get("nick") in set(auth.get("accounts") or [])
+
+
+def get_anomaly_img_bytes(anom_id: str, which: str = "bad") -> tuple[bytes | None, str]:
+    """返回异常封面的预览图字节（which='new' 返回备好的清晰封面，which='bad' 返回平台当前异常封面）。"""
+    with _LOCK:
+        ent = dict(_ANOMALY_MAP.get(str(anom_id or "").strip()) or {})
+    if not ent:
+        return None, "image/jpeg"
+    cf = str(ent.get("cover_file") or "")
+    img_url = str(ent.get("img") or "")
+    if which == "new" and cf and os.path.isfile(cf):
+        try:
+            ext = os.path.splitext(cf)[1].lower()
+            ctype = "image/png" if ext == ".png" else "image/jpeg"
+            return open(cf, "rb").read(), ctype
+        except OSError:
+            pass
+    if which == "bad" and img_url:
+        ck = f"bad:{anom_id}"
+        with _LOCK:
+            hit = _ANOMALY_IMG_CACHE.get(ck)
+            if hit and (time.monotonic() - hit[0]) < 300.0:
+                return hit[1], "image/jpeg"
+        try:
+            raw = blackcover._fetch(img_url)
+            if raw:
+                with _LOCK:
+                    if len(_ANOMALY_IMG_CACHE) > 64:
+                        _ANOMALY_IMG_CACHE.clear()
+                    _ANOMALY_IMG_CACHE[ck] = (time.monotonic(), raw)
+                return raw, "image/jpeg"
+        except Exception:
+            pass
+    if cf and os.path.isfile(cf):
+        try:
+            return open(cf, "rb").read(), "image/jpeg"
+        except OSError:
+            pass
+    return None, "image/jpeg"
+
+
+def scan_anomalies_sync(
+    st,
+    rec,
+    nicks: list[str],
+    day_iso: str,
+    *,
+    include_covers: bool = True,
+    now_dt: datetime | None = None,
+    deps: dict | None = None,
+) -> dict[str, Any]:
+    """同步扫描指定账号当日后台异常：超 2 小时加工中/审核中 + 黑/模糊封面，并合并写盘。"""
+    deps = deps or {}
+    now = now_dt or bj_now()
+    nick_set = set(nicks)
+
+    # 1) 查超 2 小时加工中 / 审核中（只读）
+    fetch_fn = deps.get("fetch_batch") or remote_manage.fetch_batch
+    batch = fetch_fn(
+        st, rec, nicks, day_iso, day_iso,
+        pending_only=True, open_web=False, deps=deps.get("remote_deps"),
+    ) or {}
+    stale_new: list[dict[str, Any]] = []
+    for it in (batch.get("items") or []):
+        grp = str(it.get("status_group") or "")
+        if grp not in ("processing", "auditing"):
+            continue
+        t_str = str(it.get("time") or "").strip()
+        age_sec = parse_pub_age_sec(t_str, now)
+        if age_sec is None or age_sec < PENDING_STALE_SEC:
+            continue
+        stale_new.append({
+            "nick": str(it.get("nick") or ""),
+            "aid": str(it.get("aid") or ""),
+            "vid": str(it.get("vid") or ""),
+            "title": str(it.get("title") or ""),
+            "flag": str(it.get("flag") or ""),
+            "status_group": grp,
+            "time": t_str,
+            "source": int(it.get("source") or 0),
+            "sub_source": int(it.get("sub_source") or 0),
+        })
+    # 合并：保留未被本次扫描覆盖的其他账号缓存，更新本次扫描的账号
+    old_pending = [x for x in load_pending_anomalies(day_iso) if x.get("nick") not in nick_set]
+    merged_pending = old_pending + stale_new
+    save_pending_anomalies(day_iso, merged_pending)
+
+    # 2) 可选刷新黑封面 / 模糊封面（只扫本次范围内当日已有发文记录的号，避免空号白跑）
+    cov_new_n = 0
+    if include_covers:
+        cov_accs = [a for a in (deps.get("cover_accounts") or blackcover.accounts()) if a.get("nick") in nick_set]
+        if cov_accs:
+            scan_one_fn = deps.get("scan_cover_one") or blackcover.scan_one
+            found_cov: list[dict[str, Any]] = []
+            scanned_cov_nicks: set[str] = set()
+            for a in cov_accs:
+                an = str(a.get("nick") or "")
+                try:
+                    hits, _bad = scan_one_fn(a, day_iso, day_iso)
+                    scanned_cov_nicks.add(an)
+                    found_cov.extend(hits or [])
+                except Exception:
+                    continue
+            if found_cov and not deps.get("skip_export_covers"):
+                try:
+                    blackcover.export_covers(found_cov, st, rec, ffmpeg=vertical.ffmpeg_path())
+                except Exception:
+                    pass
+            if scanned_cov_nicks:
+                old_cov = [x for x in blackcover.load(day_iso) if x.get("nick") not in scanned_cov_nicks]
+                blackcover.save(day_iso, old_cov + found_cov)
+                cov_new_n = len(found_cov)
+
+    return {"pending_stale": len(stale_new), "bad_covers": cov_new_n}
+
+
+def _spawn_anomaly_scan(st, rec, nicks: list[str], day_iso: str, *, include_covers: bool = True, deps: dict | None = None):
+    total = len(nicks)
+    with _LOCK:
+        _ANOMALY_SCAN.update({
+            "running": True, "done": 0, "total": total,
+            "detail": f"正在查询 {total} 个账号的后台异常…",
+        })
+
+    def _run():
+        try:
+            res = scan_anomalies_sync(st, rec, nicks, day_iso, include_covers=include_covers, deps=deps)
+            with _LOCK:
+                _ANOMALY_SCAN["last_ts"] = time.monotonic()
+                _ANOMALY_SCAN["last_day"] = day_iso
+                _ANOMALY_SCAN["detail"] = f"已查完：超 2 小时加工/审核中 {res['pending_stale']} 条"
+            aplog.write(
+                "看板异常查询",
+                f"查完 {total} 个号：超 2 小时卡住 {res['pending_stale']} 条，黑/模糊封面 {res['bad_covers']} 条",
+                level="OK", day_iso=day_iso,
+            )
+        except Exception as e:
+            aplog.write("看板异常查询", f"查询后台异常出错：{e}", level="WARN", day_iso=day_iso)
+        finally:
+            with _LOCK:
+                _ANOMALY_SCAN["running"] = False
+            _notify_mutated()
+
+    t = threading.Thread(target=_run, daemon=True, name="board_anom_scan")
+    t.start()
+    return t
+
+
+def fix_anomaly_sync(
+    st,
+    rec,
+    anom: dict[str, Any],
+    day_iso: str,
+    md: str,
+    actor: str = "组长",
+    *,
+    deps: dict | None = None,
+) -> tuple[bool, str]:
+    """同步执行单条后台异常修复（供后台线程和单元测试共用）：
+    - 黑封面 / 模糊封面：直接原地编辑修改封面（绝不删稿重发）；
+    - 加工中 / 审核中（>2小时）：先删后台（失败立即中止），成功后再挪回本地并自动重发。"""
+    deps = deps or {}
+    nick = str(anom.get("nick") or "").strip()
+    aid = str(anom.get("aid") or "").strip()
+    title = str(anom.get("title") or "").strip()
+    kind = str(anom.get("kind") or "").strip()
+
+    if kind in ("black", "blur"):
+        rep_fn = deps.get("replace_cover_fn") or blackcover.replace_cover_in_place
+        raw_item = dict(anom.get("raw") or {"nick": nick, "aid": aid, "title": title, "cover_file": anom.get("cover_file") or ""})
+        ok, msg = rep_fn(st, rec, raw_item, day=day_iso, deps=deps.get("cover_deps"))
+        return bool(ok), str(msg or "")
+
+    if kind in ("processing", "auditing"):
+        # 1) 安全红线：必须先删除企鹅号后台这条卡住的视频，删除失败绝不动本地文件与记录
+        del_fn = deps.get("delete_pending_fn") or remote_manage.delete_pending_row
+        del_row = {
+            "account": nick,
+            "nick": nick,
+            "title": title,
+            "remote_aid": aid,
+            "remote_vid": str(anom.get("vid") or ""),
+            "remote_source": int(anom.get("source") or 0),
+            "remote_sub_source": int(anom.get("sub_source") or 0),
+            "flag": str(anom.get("flag") or ("加工中" if kind == "processing" else "审核中")),
+        }
+        del_ok, del_msg = del_fn(st, del_row, deps=deps.get("remote_deps"))
+        if not del_ok:
+            return False, str(del_msg or "后台删除失败，未动本地文件")
+
+        # 2) 从看板异常缓存中移除该条
+        remove_pending_anomaly(day_iso, aid=aid, nick=nick, title=title)
+
+        # 3) 找到本地记录并从归档挪回今日文件夹重发
+        lrow = None
+        if rec is not None:
+            lidx = remote_manage._index_local_rows(rec, nick)
+            lrow = remote_manage.match_local_row(lidx, aid, title, str(anom.get("time") or ""))
+        if lrow is None:
+            aplog.write("自动重发", f"[{nick}] 已删后台卡住视频《{title[:32]}》，但本地未找到归档记录", level="WARN", account=nick, day_iso=day_iso)
+            return True, "已清理后台异常视频（本地未找到可挪回的原片）"
+
+        pull_fn = deps.get("pull_back_fn") or redo.pull_back
+        new_path, why = pull_fn(st, rec, lrow, md)
+        if not new_path:
+            # 挪不回原片时至少释放本地已发记录额度
+            if rec is not None and lrow.get("id"):
+                try:
+                    rec.void_sent_by_id(lrow["id"], "(看板自动处理:已删后台卡住视频)")
+                except Exception:
+                    pass
+            return False, f"已删后台，但挪回原片失败：{why}"
+
+        # 4) 挪回成功后自动重发（接口号直接触发 autopilot 重发；教育号通知主机发布端）
+        enabled_api = {a["nick"]: a for a in (apiacc.load() or []) if a.get("enabled", True)}
+        is_api_acc = nick in enabled_api
+        v_obj = apisrc.ApiVideo(
+            path=new_path,
+            title=os.path.splitext(os.path.basename(new_path))[0] or title,
+            account=nick,
+            date=md,
+            folder=os.path.dirname(new_path),
+        )
+        if is_api_acc:
+            repub_fn = deps.get("republish_fn")
+            if repub_fn is not None:
+                ok_p, msg_p = repub_fn(nick, [v_obj], day_iso)
+                return bool(ok_p), str(msg_p or "已自动重发")
+            with _LOCK:
+                trig = _RUNTIME_HOOKS.get("trigger_publish")
+            if trig is not None:
+                ok_p, msg_p = trig(nick, [v_obj], day_iso)
+                return bool(ok_p), str(msg_p or "已删后台挪回并启动自动重发")
+            _spawn_direct_release(st, rec, nick, [v_obj], day_iso)
+            return True, "已删后台挪回并启动自动重发"
+        else:
+            aplog.write("自动重发", f"[{nick}] 教育号已删后台并挪回原片《{title[:32]}》，已通知发布端重发", level="OK", account=nick, day_iso=day_iso)
+            _emit_release_event("edu_ready", nick, {"count": 1, "day_iso": day_iso})
+            return True, "已删后台并挪回今日文件夹，已通知发布端重发"
+
+    return False, f"不支持的异常类型：{kind}"
+
+
+def _spawn_fix_anomaly(st, rec, anom: dict[str, Any], day_iso: str, md: str, actor: str, *, deps: dict | None = None):
+    anom_id = str(anom.get("id") or "")
+
+    def _run():
+        try:
+            ok, msg = fix_anomaly_sync(st, rec, anom, day_iso, md, actor, deps=deps)
+        except Exception as e:
+            ok, msg = False, str(e)
+        with _LOCK:
+            if ok:
+                _ANOMALY_JOB[anom_id] = {
+                    "status": "done", "label": "已处理完成 ✓", "err": "", "ts": time.time(), "actor": actor,
+                }
+            else:
+                _ANOMALY_JOB[anom_id] = {
+                    "status": "failed", "label": "处理失败，可重试", "err": _sanitize_web_err(msg), "ts": time.time(), "actor": actor,
+                }
+        invalidate_cache()
+        _notify_mutated()
+
+    t = threading.Thread(target=_run, daemon=True, name=f"board_anom_fix_{anom_id[:8]}")
+    t.start()
+    return t
+
+
 # ---------------- 截帧与 MP4 预览流 ----------------
 
 def get_shot_bytes(vid_id: str) -> bytes | None:
@@ -2639,6 +3196,25 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 .cov-stage{position:relative;background:#0b1020;border-radius:9px;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:240px;user-select:none;touch-action:none}
 .cov-stage canvas{display:block;max-width:100%;max-height:360px;cursor:grab}
 .cov-stage canvas:active{cursor:grabbing}
+/* 后台异常板块（黑/模糊封面 + 超2小时加工/审核中） */
+.anom-sec{background:var(--card);border:1.5px solid var(--warn);border-radius:14px;padding:14px 16px;margin-bottom:16px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:10px}
+.anom-sec.clear{border-color:var(--line)}
+.anom-hdr{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.anom-title{font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+.anom-sub{font-size:12px;color:var(--mu)}
+.anom-list{display:flex;flex-direction:column;gap:8px;max-height:340px;overflow:auto}
+.anom-row{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.anom-main{flex:1;min-width:220px;display:flex;flex-direction:column;gap:3px}
+.anom-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.anom-nick{font-size:12px;font-weight:700;color:var(--acc);background:var(--acc-bg);padding:2px 8px;border-radius:6px}
+.anom-t{font-size:13px;font-weight:600;word-break:break-all}
+.anom-meta{font-size:12px;color:var(--mu)}
+.anom-err{font-size:11px;color:var(--bad);margin-top:2px}
+.anom-acts{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.anom-cmp{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:10px 0}
+@media(max-width:640px){.anom-cmp{grid-template-columns:1fr}}
+.anom-imgbox{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px;align-items:center}
+.anom-imgbox img{max-width:100%;max-height:320px;border-radius:8px;background:#000}
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#111827;color:#fff;padding:9px 18px;border-radius:999px;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.35);z-index:99;opacity:0;pointer-events:none;transition:opacity .25s}
 .toast.show{opacity:1}
 </style>
@@ -2662,6 +3238,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
       <div class="meta" id="syncMeta">连接中…</div>
     </div>
     <div class="spacer"></div>
+    <button class="btn" id="btnScanAnom">查后台异常</button>
     <button class="btn" id="btnRefresh">刷新</button>
     <button class="btn-primary" id="btnCopySum">复制今日汇总</button>
     <button class="btn" id="btnTheme">浅色 / 深色</button>
@@ -2670,9 +3247,12 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 
   <div class="rings" id="rings"></div>
 
+  <div class="anom-sec" id="anomSec" hidden></div>
+
   <div class="toolbar" id="toolbar">
     <div class="seg" id="segBar">
       <button class="on" data-f="all">全部</button>
+      <button data-f="anomalies" id="segAnom" hidden>后台异常</button>
       <button data-f="submitted" id="segSub" hidden>待复核</button>
       <button data-f="issues">待核对问题</button>
       <button data-f="waiting">待放行</button>
@@ -2761,6 +3341,15 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
     <button class="btn" id="btnCovSave" onclick="saveCover(false)">保存本条</button>
     <button class="btn-primary" id="btnCovSaveNext" onclick="saveCover(true)">保存并看下一条</button>
   </div>
+</dialog>
+
+<dialog id="anomImgDlg" class="dlg-prev">
+  <div style="display:flex;align-items:center;gap:8px">
+    <strong id="anomImgTitle" style="font-size:15px;flex:1;word-break:break-all"></strong>
+    <span class="pill warn" id="anomImgBadge"></span>
+  </div>
+  <div class="anom-cmp" id="anomImgGrid"></div>
+  <div class="dlg-row" id="anomImgActs"></div>
 </dialog>
 
 <div class="toast" id="toast"></div>
@@ -2882,7 +3471,7 @@ function startPoll(){
   clearInterval(POLL_TIMER);
   const ms = (STATE?.any_checking || STATE?.any_running) ? 2500 : 6000;
   POLL_TIMER = setInterval(()=>{
-    if(!$('prevDlg').open && !$('trimDlg').open && !$('covDlg').open) loadState(false);
+    if(!$('prevDlg').open && !$('trimDlg').open && !$('covDlg').open && !$('anomImgDlg').open) loadState(false);
   }, ms);
 }
 
@@ -2960,10 +3549,79 @@ function render(){
     </div>`;
   }).join('');
 
+  // 后台异常板块（组长端看全部号，成员端只看自己负责的号）
+  const anoms = STATE.anomalies || [];
+  const ascan = STATE.anomaly_scan || {};
+  $('btnScanAnom').disabled = !!ascan.running;
+  $('btnScanAnom').textContent = ascan.running ? '正在查后台异常…' : (anoms.length ? `查后台异常 (${anoms.length})` : '查后台异常');
+  const showAnomSec = anoms.length > 0 || !!ascan.running || FLT === 'anomalies';
+  $('anomSec').hidden = !showAnomSec;
+  if(showAnomSec){
+    $('anomSec').className = 'anom-sec' + (anoms.length ? '' : ' clear');
+    const nBlk = anoms.filter(x=>x.kind==='black').length;
+    const nBlr = anoms.filter(x=>x.kind==='blur').length;
+    const nPro = anoms.filter(x=>x.kind==='processing').length;
+    const nAud = anoms.filter(x=>x.kind==='auditing').length;
+    const sumPills = [
+      nBlk ? `<span class="pill bad">黑封面 ${nBlk}</span>` : '',
+      nBlr ? `<span class="pill warn">模糊封面 ${nBlr}</span>` : '',
+      nPro ? `<span class="pill warn">加工中超2小时 ${nPro}</span>` : '',
+      nAud ? `<span class="pill warn">审核中超2小时 ${nAud}</span>` : '',
+    ].filter(Boolean).join('');
+    let bodyHtml = '';
+    if(ascan.running){
+      bodyHtml = `<div class="anom-sub">⏳ ${esc(ascan.detail || '正在查询后台异常，请稍候…')}</div>`;
+    } else if(!anoms.length){
+      bodyHtml = `<div class="anom-sub">✓ 暂未发现黑/模糊封面或发布超 2 小时仍卡在加工/审核中的视频</div>`;
+    } else {
+      bodyHtml = `<div class="anom-list">` + anoms.map(it=>{
+        const isCov = (it.kind==='black' || it.kind==='blur');
+        const prevBtn = (isCov && (it.has_bad_img || it.has_new_img))
+          ? `<button class="btn-sm" onclick="openAnomImg('${it.id}')">🖼 看封面</button>` : '';
+        let actBtn = '';
+        if(it.job_status === 'working'){
+          actBtn = `<span class="pill acc">⏳ 已通知处理…</span>`;
+        } else if(it.job_status === 'done'){
+          actBtn = `<span class="pill ok">✓ 已处理完成</span>`;
+        } else if(it.job_status === 'failed'){
+          actBtn = `<button class="btn-warn" onclick="notifyAnomaly('${it.id}')">重新通知发布</button>`;
+        } else {
+          actBtn = `<button class="btn-primary" style="padding:6px 14px;font-size:12px" onclick="notifyAnomaly('${it.id}')">通知发布</button>`;
+        }
+        const metaParts = [];
+        if(it.time) metaParts.push('发布于 ' + it.time);
+        if(it.age_text) metaParts.push(it.age_text);
+        const errLine = (it.job_status === 'failed' && it.job_err) ? `<div class="anom-err">⚠ ${esc(it.job_err)}</div>` : '';
+        return `<div class="anom-row">
+          <div class="anom-main">
+            <div class="anom-top">
+              <span class="anom-nick">${esc(it.nick)}</span>
+              <span class="pill ${esc(it.tone)}">${esc(it.badge)}</span>
+              <span class="anom-t">${esc(it.title)}</span>
+            </div>
+            <div class="anom-meta">${esc(metaParts.join(' · ') || it.desc)}</div>
+            ${errLine}
+          </div>
+          <div class="anom-acts">${prevBtn}${actBtn}</div>
+        </div>`;
+      }).join('') + `</div>`;
+    }
+    $('anomSec').innerHTML = `
+      <div class="anom-hdr">
+        <div class="anom-title">⚠ 后台异常（${anoms.length} 条） ${sumPills}</div>
+        <div class="spacer"></div>
+        <button class="btn-sm" ${ascan.running?'disabled':''} onclick="scanAnomalies(true)">${ascan.running?'查询中…':'重新查询'}</button>
+      </div>
+      <div class="anom-sub">已发布视频若出现黑封面、模糊封面，或发布超过 2 小时仍处于加工中/审核中，点右侧「通知发布」即可自动安排处理</div>
+      ${bodyHtml}
+    `;
+  }
+
   // 分段计数
   const c = STATE.counts || {};
+  $('segAnom').hidden = !(c.anomalies > 0);
   $('segSub').hidden = !(c.submitted > 0);
-  const mapLbl = {all:`全部 ${c.all||0}`, submitted:`待复核 ${c.submitted||0}`, issues:`待核对 ${c.issues||0}`, waiting:`待放行 ${c.waiting||0}`, running:`已通知发布 ${c.running||0}`, done:`已发满 ${c.done||0}`};
+  const mapLbl = {all:`全部 ${c.all||0}`, anomalies:`后台异常 ${c.anomalies||0}`, submitted:`待复核 ${c.submitted||0}`, issues:`待核对 ${c.issues||0}`, waiting:`待放行 ${c.waiting||0}`, running:`已通知发布 ${c.running||0}`, done:`已发满 ${c.done||0}`};
   $('segBar').querySelectorAll('button').forEach(b=>{
     const k=b.dataset.f; b.textContent=mapLbl[k]||k; b.classList.toggle('on', FLT===k);
   });
@@ -2973,6 +3631,7 @@ function render(){
   const list = (STATE.accounts||[]).filter(a=>{
     if(!isMember && undoneOnly && a.state==='done') return false;
     if(!isMember){
+      if(FLT==='anomalies' && !(a.anomaly_count > 0)) return false;
       if(FLT==='submitted' && a.state!=='submitted') return false;
       if(FLT==='issues' && a.state!=='issues') return false;
       if(FLT==='waiting' && a.state!=='waiting' && a.state!=='ready' && a.state!=='checking' && a.state!=='submitted') return false;
@@ -3133,11 +3792,13 @@ function render(){
       }
       vidsHtml = toggleBtn + listBox;
     }
+    const anomBadge = (a.anomaly_count > 0)
+      ? `<span class="pill bad" style="margin-left:6px">后台异常 ${a.anomaly_count}</span>` : '';
     return `<div class="acc-card ${esc(a.state)}" data-nick="${esc(a.nick)}">
       <div class="acc-head">
         <div class="avatar">${esc((a.nick||'?')[0])}</div>
         <div style="flex:1;min-width:0">
-          <div><span class="acc-name">${esc(a.nick)}</span><span class="acc-cat">${esc(a.cat)}</span></div>
+          <div><span class="acc-name">${esc(a.nick)}</span><span class="acc-cat">${esc(a.cat)}</span>${anomBadge}</div>
           <div class="acc-detail">${esc(a.detail)}</div>
         </div>
         <span class="pill ${esc(a.tone)}">${esc(a.badge)}</span>
@@ -3673,8 +4334,60 @@ async function resetCoverBox(){
   await loadCoverAt(COV_IDX);
 }
 
+function findAnomaly(id){
+  return (STATE?.anomalies||[]).find(x=>x.id===id) || null;
+}
+
+async function scanAnomalies(force=false){
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'scan_anomalies',force:!!force,include_covers:true,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'查询后台异常失败'); return;}
+  toast(j.msg||'正在查询后台异常…');
+  await loadState(false);
+}
+
+async function notifyAnomaly(id){
+  const it = findAnomaly(id); if(!it) return;
+  const isCov = (it.kind==='black' || it.kind==='blur');
+  const ok = await ask({
+    title: isCov ? `通知处理异常封面 · ${it.nick}` : `通知处理卡住视频 · ${it.nick}`,
+    head: isCov ? `《${it.title}》` : `《${it.title}》（${it.badge}）`,
+    text: isCov
+      ? '确认通知发布人员为这条视频更换清晰封面吗？'
+      : '这条视频发布已超过 2 小时仍未完成，确认通知发布人员处理吗？',
+    yes: '通知发布', no: '先不'
+  });
+  if(!ok) return;
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'notify_anomaly',id,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'通知失败'); return;}
+  toast(j.msg||'已通知发布处理');
+  if($('anomImgDlg').open) $('anomImgDlg').close();
+  await loadState(false);
+}
+
+function openAnomImg(id){
+  const it = findAnomaly(id); if(!it) return;
+  $('anomImgTitle').textContent = `[${it.nick}] ${it.title}`;
+  $('anomImgBadge').textContent = it.badge;
+  $('anomImgBadge').className = 'pill ' + (it.tone || 'warn');
+  const tokQ = TOKEN ? '&tok=' + encodeURIComponent(TOKEN) : '';
+  const cards = [];
+  if(it.has_bad_img){
+    cards.push(`<div class="anom-imgbox"><strong style="font-size:12px;color:var(--bad)">当前异常封面</strong><img src="/board/api/anomaly_img?id=${it.id}&which=bad${tokQ}&_t=${Date.now()}" alt="当前封面"></div>`);
+  }
+  if(it.has_new_img){
+    cards.push(`<div class="anom-imgbox"><strong style="font-size:12px;color:var(--ok)">准备替换的清晰封面</strong><img src="/board/api/anomaly_img?id=${it.id}&which=new${tokQ}&_t=${Date.now()}" alt="清晰封面"></div>`);
+  }
+  $('anomImgGrid').innerHTML = cards.join('') || '<div style="color:var(--mu);padding:20px">暂无封面预览图</div>';
+  const actBtn = (it.job_status === 'working')
+    ? `<span class="pill acc">⏳ 已通知处理…</span>`
+    : `<button class="btn-primary" onclick="notifyAnomaly('${it.id}')">通知发布</button>`;
+  $('anomImgActs').innerHTML = `${actBtn}<button class="btn" onclick="$('anomImgDlg').close()">关闭</button>`;
+  $('anomImgDlg').showModal();
+}
+
 $('btnLogin').onclick = doLogin;
 $('pinInput').addEventListener('keydown', e=>{if(e.key==='Enter') doLogin();});
+$('btnScanAnom').onclick = ()=>scanAnomalies(false);
 $('btnRefresh').onclick = ()=>{toast('正在刷新检查…'); loadState(true);};
 $('btnCopySum').onclick = ()=>{if(STATE?.copy_text) copyText(STATE.copy_text, '已复制今日汇总');};
 $('btnTheme').onclick = ()=>{

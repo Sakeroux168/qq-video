@@ -567,6 +567,18 @@ class HostServer:
                             else:
                                 self._send_json(404, {"ok": False, "err": "暂无无字封面"})
                             return
+                        if u0.path == "/board/api/anomaly_img":
+                            anom_id = str((qs0.get("id") or [""])[0] or "")
+                            which = str((qs0.get("which") or ["bad"])[0] or "bad")
+                            if not _lb.can_access_anomaly(auth, anom_id):
+                                self._send_json(403, {"ok": False, "err": "无权查看该异常封面"})
+                                return
+                            cb, ctype = _lb.get_anomaly_img_bytes(anom_id, which=which)
+                            if cb:
+                                self._send(200, cb, ctype)
+                            else:
+                                self._send_json(404, {"ok": False, "err": "暂无封面预览"})
+                            return
                         if u0.path == "/board/api/media":
                             vid_id = str((qs0.get("id") or [""])[0] or "")
                             if not _lb.can_access_media(auth, vid_id):
