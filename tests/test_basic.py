@@ -13013,7 +13013,7 @@ def test_verify_pending_pullback_deletes_remote(tmp: Path):
 def test_leader_board_web(tmp: Path):
     print("[组长局域网实时看板(2026-12-29):4~6位口令/5类硬伤/Range视频流/截帧/放行改名移走/正在发不予检查/总开关]")
     import json, socket, urllib.request, urllib.error
-    from qe import apiacc, audiocheck, dimcache, lansync, leader_board as LB, longcheck, wmstore
+    from qe import apiacc, apisrc, audiocheck, dimcache, lansync, leader_board as LB, longcheck, wmstore
     from qe.config import Settings, bj_now
     from qe.records import Records
 
@@ -13134,6 +13134,45 @@ def test_leader_board_web(tmp: Path):
         acc_r = next(a for a in st_run["accounts"] if a["nick"] == "CSGO战神君")
         check(acc_r["state"] == "running" and not acc_r["can_release"] and acc_r["issues"] == [],
               f"正在发布中不予检查 -> {acc_r}")
+
+        # 8b. 集群并行检查（主机+8子端）：未查过的视频显示 unchecked_count > 0 且可展开明细；跑完集群检查后自动检出无声并清零 unchecked
+        rem_calls = []
+
+        class FakeHub:
+            def remote_check_capacity(self):
+                return 16
+
+            def pick_worker(self, account, kind, st_arg):
+                return "w1"
+
+            def run_audio_check(self, st_arg, path, **kw):
+                rem_calls.append(("audio", os.path.basename(path)))
+                return {"hits": [{"kind": "silent"}]} if "正常可发片" in path else {"hits": []}
+
+            def run_extract_frames(self, st_arg, path, **kw):
+                rem_calls.append(("outro", os.path.basename(path)))
+                return (30.0, [])
+
+        st["board_enabled"] = True
+        st["outro_check"] = False
+        LB.invalidate_cache()
+        running_map.clear()
+        st_pre = json.loads(urllib.request.urlopen(req_st, timeout=5).read().decode("utf-8"))
+        acc_pre = next(a for a in st_pre["accounts"] if a["nick"] == "CSGO战神君")
+        check(acc_pre["unchecked_count"] > 0 and acc_pre["can_check"] and len(acc_pre["videos"]) >= 3,
+              f"未查声音前明确提示未查并可展开视频列表 -> unchk={acc_pre['unchecked_count']}, vids={len(acc_pre['videos'])}")
+
+        t_chk = LB._spawn_cluster_check(
+            st, "CSGO战神君",
+            [apisrc.ApiVideo(path=str(v_ok), title=v_ok.stem, account="CSGO战神君", date=md, folder=str(acc_dir))],
+            day_iso, deps={"worker_hub": FakeHub()},
+        )
+        t_chk.join(timeout=8)
+        check(any(k == "audio" for k, _ in rem_calls), f"检查自动分流给在线子端 -> {rem_calls}")
+        st_post = json.loads(urllib.request.urlopen(req_st, timeout=5).read().decode("utf-8"))
+        acc_post = next(a for a in st_post["accounts"] if a["nick"] == "CSGO战神君")
+        check(any(it["kind"] == "audio" for it in acc_post["issues"]),
+              f"子端检出的无声问题实时显示在看板上 -> {[it['kind'] for it in acc_post['issues']]}")
 
         # 9. 总开关关闭立即返回 403
         st["board_enabled"] = False

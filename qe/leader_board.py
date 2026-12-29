@@ -16,10 +16,12 @@ import re
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.cookies import SimpleCookie
 from typing import Any, Callable
 
 from . import (
+    aiconf,
     apiacc,
     apisrc,
     aplog,
@@ -29,21 +31,25 @@ from . import (
     folder_intent as FI,
     folders,
     longcheck,
+    outrocheck,
     plan,
     sharedsync,
     topic,
     vertical,
     wmstore,
+    worker_hub,
 )
 from .config import bj_now, data_dir
 from .records import pkey
 
 _NOWIN = 0x08000000 if os.name == "nt" else 0
 _LOCK = threading.RLock()
+_LOCAL_FF_SEM = threading.Semaphore(2)              # 本机 FFmpeg 最多 2 路，其余全部自动分流给在线子端并行跑
 _MEDIA_MAP: dict[str, dict[str, Any]] = {}          # vid_id -> {path, account, title, dur, shot, kind, day_iso}
 _SCAN_CACHE: dict[str, Any] = {"ts": 0.0, "day": "", "data": None}
 _SCAN_COOLDOWN = 12.0                               # 组长手动刷新冷却秒数，防狂点打满磁盘/CPU
-_BOARD_RUNNING: dict[str, dict[str, Any]] = {}      # 本模块正在后台跑的账号 -> {stage, detail, started_at}
+_BOARD_RUNNING: dict[str, dict[str, Any]] = {}      # 本模块正在后台发布的账号 -> {stage, detail, started_at}
+_BOARD_CHECKING: dict[str, dict[str, Any]] = {}     # 本模块正在后台质检的账号 -> {done, total, detail, started_at}
 _RUNTIME_HOOKS: dict[str, Callable | None] = {
     "get_running": None,                            # () -> {nick: {stage, detail}}
     "trigger_publish": None,                        # (nick, videos, day_iso) -> (ok, msg)
@@ -310,7 +316,10 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
     batch_seen: dict[str, str] = {}
     issues: list[dict[str, Any]] = []
     ready_vs: list[apisrc.ApiVideo] = []
+    all_videos_out: list[dict[str, Any]] = []
     new_media: dict[str, dict[str, Any]] = {}
+    unchecked_cnt = 0
+    has_vision_key = bool(aiconf.vision(st).key)
 
     for v in videos:
         vid = _vid_id(v.path)
@@ -335,6 +344,7 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
 
         dur_f = float(dur or 0.0)
         v_issues: list[dict[str, Any]] = []
+        v_checked = True
 
         # 1. 损坏
         if bad_read:
@@ -344,6 +354,8 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
                 "can_approve": False, "can_rename": False, "can_trash": True, "shot": "",
             })
         else:
+            if wh is None or dur is None:
+                v_checked = False
             # 2. 重名（已发撞名 / 同批重名）
             nk_t = folders.norm_name(v.title)
             if nk_t and not dupok.ok(nick, v.title):
@@ -375,24 +387,34 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
             # 4. 无声 / 静音
             if st.get("audio_check", True):
                 au = audiocheck.STORE.get(v.path)
-                if au and not au.get("ok") and (au.get("hits") or []):
+                if au is None:
+                    v_checked = False
+                elif audiocheck.flagged(au):
                     v_issues.append({
                         "kind": "audio", "badge": "无声", "tone": "warn",
-                        "desc": "检测到视频没有声音或整条静音，请预览确认",
+                        "desc": audiocheck.text(au) or "检测到视频没有声音或整条静音，请预览确认",
                         "can_approve": True, "can_rename": False, "can_trash": True, "shot": "",
                     })
 
             # 5. 片尾求关注
             if st.get("outro_check", True):
                 ou = wmstore.OUTRO.get(v.path)
-                if ou and not ou.get("ok") and (ou.get("hits") or []):
+                if ou is None:
+                    if has_vision_key:
+                        v_checked = False
+                elif wmstore.blocks(ou):
                     hits = ou.get("hits") or []
-                    shot_p = str(hits[0].get("shot") or "") if isinstance(hits[0], dict) else ""
+                    shot_p = str(ou.get("shot") or "")
+                    if not shot_p and hits and isinstance(hits[0], dict):
+                        shot_p = str(hits[0].get("shot") or "")
                     v_issues.append({
                         "kind": "outro", "badge": "片尾求关注", "tone": "warn",
                         "desc": "结尾几秒疑似带求关注 / 别人账号 / 二维码，请看截帧或最后 8 秒预览",
                         "can_approve": True, "can_rename": False, "can_trash": True, "shot": shot_p,
                     })
+
+        if not v_checked:
+            unchecked_cnt += 1
 
         primary = v_issues[0] if v_issues else None
         new_media[vid] = {
@@ -400,8 +422,20 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
             "shot": (primary["shot"] if primary else ""), "kind": (primary["kind"] if primary else ""),
             "day_iso": day_iso,
         }
+        badge_str = " / ".join(dict.fromkeys(x["badge"] for x in v_issues)) if v_issues else ""
+        all_videos_out.append({
+            "id": vid,
+            "account": nick,
+            "title": v.title,
+            "dur": round(dur_f, 1),
+            "checked": v_checked,
+            "badge": badge_str,
+            "tone": ("bad" if any(x["kind"] == "corrupt" for x in v_issues) else ("warn" if v_issues else ("ok" if v_checked else ""))),
+            "can_preview": not bad_read,
+            "has_shot": not bad_read,
+            "seek_end": any(x["kind"] == "outro" for x in v_issues),
+        })
         if v_issues:
-            # 同一视频若命中多项，按严重度展示主项并拼出所有说明
             all_desc = "；".join(x["desc"] for x in v_issues)
             all_kinds = [x["kind"] for x in v_issues]
             issues.append({
@@ -410,7 +444,7 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
                 "title": v.title,
                 "kind": primary["kind"],
                 "kinds": all_kinds,
-                "badge": " / ".join(dict.fromkeys(x["badge"] for x in v_issues)),
+                "badge": badge_str,
                 "tone": "bad" if "corrupt" in all_kinds else "warn",
                 "desc": all_desc,
                 "dur": round(dur_f, 1),
@@ -427,7 +461,9 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
     return {
         "videos": videos,
         "ready_videos": ready_vs,
+        "all_videos": all_videos_out,
         "issues": issues,
+        "unchecked_count": unchecked_cnt,
         "has_wait_dir": has_wait_dir,
         "wait_labels": wait_labels,
         "media": new_media,
@@ -476,6 +512,8 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
     ex_map = s.get("extra") or {}
     rule_map = s.get("rule") or {}
     free_set = set(s.get("free") or [])
+    with _LOCK:
+        checking_map = {k: dict(v) for k, v in _BOARD_CHECKING.items()}
     accounts_out: list[dict[str, Any]] = []
 
     for cat, nick, quota, sent in s.get("accounts") or []:
@@ -483,11 +521,16 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
         rq = int(rule_map.get(nick, max(0, quota - int(ex_map.get(nick, 0)))))
         is_free = nick in free_set
         run_info = running.get(nick)
+        chk_info = checking_map.get(nick)
         sc = cached_scan.get(nick) or {}
         issues = list(sc.get("issues") or []) if is_api_acc else []
+        all_vids = list(sc.get("all_videos") or []) if is_api_acc else []
         ready_cnt = len(sc.get("ready_videos") or []) if is_api_acc else 0
         total_local = len(sc.get("videos") or []) if is_api_acc else 0
+        unchecked_cnt = int(sc.get("unchecked_count") or 0) if is_api_acc else 0
         has_wait = bool(sc.get("has_wait_dir"))
+        can_check = False
+        chk_prog = None
 
         if run_info:
             state = "running"
@@ -496,6 +539,16 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
             detail = str(run_info.get("detail") or "正在发布，不予检查")
             can_release = False
             issues = []                               # 正在发的不予检查
+            all_vids = []
+        elif chk_info:
+            state = "checking"
+            c_done = int(chk_info.get("done") or 0)
+            c_tot = max(1, int(chk_info.get("total") or 1))
+            badge = f"检查中 {c_done}/{c_tot}"
+            tone = "acc"
+            detail = str(chk_info.get("detail") or f"正在逐条核查损坏、超长、无声与片尾（{c_done}/{c_tot}）…")
+            can_release = False
+            chk_prog = {"done": c_done, "total": c_tot}
         elif quota > 0 and sent >= quota and not is_free:
             state = "done"
             badge = "已发满 ✓"
@@ -512,19 +565,38 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
             state = "issues"
             badge = f"待核对 {len(issues)} 条"
             tone = "warn"
-            detail = (f"另有 {ready_cnt} 条无问题可直接发" if ready_cnt else "请先处理下面问题视频")
+            parts = []
+            if ready_cnt:
+                parts.append(f"另有 {ready_cnt} 条可直接发")
+            if unchecked_cnt:
+                parts.append(f"还有 {unchecked_cnt} 条未查完声音/片尾")
+            detail = "；".join(parts) or "请先处理下面问题视频"
             can_release = ready_cnt > 0
+            can_check = unchecked_cnt > 0
         elif has_wait and ready_cnt > 0:
             state = "waiting"
-            badge = "待审核放行"
-            tone = "acc"
-            detail = f"「{' / '.join(sc.get('wait_labels') or ['待审核'])}」共 {ready_cnt} 条无硬伤，点右侧可立即开发"
+            w_lbl = " / ".join(sc.get("wait_labels") or ["待审核"])
+            if unchecked_cnt > 0:
+                badge = f"待检查 {total_local} 条"
+                tone = "warn"
+                detail = f"「{w_lbl}」共 {total_local} 条（有 {unchecked_cnt} 条还没查声音/片尾），点「开始检查」过一遍"
+                can_check = True
+            else:
+                badge = "已查完 · 待放行"
+                tone = "ok"
+                detail = f"「{w_lbl}」{ready_cnt} 条已查完无硬伤，点右侧「已检查，可发」立即开跑"
             can_release = True
         elif ready_cnt > 0:
             state = "ready"
-            badge = f"待发 {ready_cnt} 条"
-            tone = "acc"
-            detail = f"今日素材已到位（{ready_cnt} 条无硬伤），点右侧可立即开发"
+            if unchecked_cnt > 0:
+                badge = f"待检查 {total_local} 条"
+                tone = "acc"
+                detail = f"今日素材已到位共 {total_local} 条（有 {unchecked_cnt} 条还没查声音/片尾），可先点检查或直接放行"
+                can_check = True
+            else:
+                badge = f"已查完 · {ready_cnt} 条"
+                tone = "ok"
+                detail = f"✓ {ready_cnt} 条已查完无硬伤，点右侧可立即开发"
             can_release = True
         else:
             state = "empty"
@@ -547,13 +619,17 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
             "detail": detail,
             "ready_count": ready_cnt,
             "local_count": total_local,
+            "unchecked_count": unchecked_cnt,
             "issue_count": len(issues),
             "issues": issues,
+            "videos": all_vids,
+            "can_check": can_check,
             "can_release": can_release,
+            "check_progress": chk_prog,
         })
 
-    # 排序：有硬伤的 → 发布中 → 待审核/待发 → 素材未到位 → 已发满沉底
-    st_rank = {"issues": 0, "running": 1, "waiting": 2, "ready": 3, "edu": 4, "empty": 5, "done": 6}
+    # 排序：有硬伤的 → 检查中 → 发布中 → 待审核/待发 → 素材未到位 → 已发满沉底
+    st_rank = {"issues": 0, "checking": 1, "running": 2, "waiting": 3, "ready": 4, "edu": 5, "empty": 6, "done": 7}
     accounts_out.sort(key=lambda x: (st_rank.get(x["state"], 9), x["cat"], x["nick"]))
 
     return {
@@ -561,13 +637,14 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
         "day_iso": day_iso,
         "md": md,
         "now": bj_now().strftime("%H:%M:%S"),
+        "any_checking": bool(checking_map),
         "rings": rings,
         "copy_text": copy_text,
         "accounts": accounts_out,
         "counts": {
             "all": len(accounts_out),
             "issues": sum(1 for a in accounts_out if a["state"] == "issues"),
-            "waiting": sum(1 for a in accounts_out if a["state"] in ("waiting", "ready")),
+            "waiting": sum(1 for a in accounts_out if a["state"] in ("waiting", "ready", "checking")),
             "running": sum(1 for a in accounts_out if a["state"] == "running"),
             "done": sum(1 for a in accounts_out if a["state"] == "done"),
         },
@@ -657,6 +734,28 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
         _notify_mutated()
         return {"ok": True, "msg": f"已移入「重复删除」文件夹（可随时找回）"}
 
+    if action == "check_account":
+        nick = str(body.get("nick") or "").strip()
+        if not nick:
+            return {"ok": False, "err": "缺少账号名"}
+        if nick in _all_running():
+            return {"ok": False, "err": f"「{nick}」正在发布中，无需检查"}
+        with _LOCK:
+            if nick in _BOARD_CHECKING:
+                return {"ok": True, "already_checking": True, "msg": f"「{nick}」正在检查中…"}
+        enabled_api = {a["nick"]: a for a in (apiacc.load() or []) if a.get("enabled", True)}
+        if nick not in enabled_api:
+            return {"ok": False, "err": f"「{nick}」暂不支持看板在线检查"}
+        roots = list(st.get("api_roots") or apisrc.DEFAULT_ROOTS)
+        fmap = apisrc.account_folder_list(roots, {nick})
+        sc = _scan_account_videos(st, rec, nick, md, day_iso, roots, fmap.get(nick) or [], vertical.ffmpeg_path(), allow_probe=False)
+        vids = sc["videos"]
+        if not vids:
+            return {"ok": False, "err": f"「{nick}」今天文件夹里还没有未发视频"}
+        aplog.write("组长看板", f"组长发起质检：「{nick}」（共 {len(vids)} 条，主机+在线子端并行核查 5 项硬伤）", level="INFO", account=nick, day_iso=day_iso)
+        _spawn_cluster_check(st, nick, vids, day_iso)
+        return {"ok": True, "msg": f"已开始检查「{nick}」（共 {len(vids)} 条）"}
+
     if action == "release_account":
         nick = str(body.get("nick") or "").strip()
         if not nick:
@@ -699,6 +798,120 @@ def _notify_mutated():
             cb()
         except Exception:
             pass
+
+
+def _spawn_cluster_check(st, nick: str, vids: list[apisrc.ApiVideo], day_iso: str, deps: dict | None = None):
+    """主机 + 全部在线子端并行跑完单号 5 项硬伤检查（损坏 / 重名 / 超长 / 无声 / 片尾求关注），
+    结果直接写进各共享缓存（dimcache / audiocheck.STORE / wmstore.OUTRO），本机发视频时秒命中不重复跑。"""
+    deps = deps or {}
+    total = len(vids)
+    with _LOCK:
+        _BOARD_CHECKING[nick] = {"done": 0, "total": total, "detail": f"正在检查 0/{total} 条…", "started_at": time.time()}
+
+    def _run():
+        ff = str(deps.get("ffmpeg_path") or vertical.ffmpeg_path() or "")
+        whub = deps.get("worker_hub") or worker_hub.active_hub()
+        rem_cap = whub.remote_check_capacity() if whub is not None else 0
+        # 本机最多 2 路 + 所有在线子端并发（最多 16 路），40 条视频几秒扫完且绝不卡主机
+        max_w = min(max(3, rem_cap + 2), 16, max(1, total))
+        vis_ai = aiconf.vision(st)
+        want_audio = bool(st.get("audio_check", True))
+        want_outro = bool(st.get("outro_check", True)) and (bool(vis_ai.key) or deps.get("outro_check_fn") is not None)
+        au_fn = deps.get("audio_check_fn", audiocheck.check)
+        ou_fn = deps.get("outro_check_fn", outrocheck.check)
+        done_n = [0]
+        dlock = threading.Lock()
+
+        def _one(v: apisrc.ApiVideo):
+            try:
+                if not os.path.isfile(v.path) or os.path.getsize(v.path) < 1024:
+                    return
+                # 1) 基础探针（分辨率 / 时长 / 有无音轨）
+                wh = dimcache.get(v.path)
+                dur = dimcache.get_dur(v.path)
+                has_audio = None
+                if (wh is None or dur is None) and ff:
+                    with _LOCAL_FF_SEM:
+                        info = vertical.probe(v.path, ff)
+                    if info.get("w"):
+                        wh = (int(info["w"]), int(info["h"]))
+                        dur = float(info.get("dur") or 0.0)
+                        has_audio = info.get("has_audio")
+                        dimcache.put(v.path, *wh, dur=dur)
+                        if has_audio is False and audiocheck.STORE.get(v.path) is None:
+                            audiocheck.STORE.put(v.path, {"hits": [{"kind": "none"}]})
+                    else:
+                        return
+                dur_f = float(dur or 0.0)
+
+                # 2) 无声检查（优先派给在线子端并行跑，无空闲子端则本机限流 2 路跑）
+                if want_audio and audiocheck.STORE.get(v.path) is None:
+                    rem_au = None
+                    if au_fn is audiocheck.check and whub is not None and has_audio is not False:
+                        wid = whub.pick_worker(nick, "audio_check", st)
+                        if wid:
+                            try:
+                                rem_au = whub.run_audio_check(
+                                    st, v.path, dur=dur_f, has_audio=has_audio,
+                                    account=nick, title=v.title, worker_id=wid,
+                                )
+                            except Exception:
+                                rem_au = None
+                    if rem_au is not None:
+                        audiocheck.STORE.put(v.path, rem_au)
+                    elif au_fn is audiocheck.check and ff:
+                        with _LOCAL_FF_SEM:
+                            audiocheck.STORE.put(v.path, au_fn(v.path, ff, has_audio=has_audio, dur=dur_f))
+                    elif au_fn is not audiocheck.check:
+                        audiocheck.STORE.put(v.path, au_fn(v.path, ff, has_audio=has_audio, dur=dur_f))
+
+                # 3) 片尾求关注检查（优先派给在线子端抽尾帧，主机只做轻判断；无空闲子端则本机限流 2 路跑）
+                if want_outro and wmstore.OUTRO.get(v.path) is None:
+                    pre_o = None
+                    if ou_fn is outrocheck.check and whub is not None:
+                        wid = whub.pick_worker(nick, "extract_frames", st)
+                        if wid:
+                            try:
+                                _d_o, pre_o = whub.run_extract_frames(
+                                    st, v.path, mode="outro", dur=dur_f,
+                                    account=nick, title=v.title, worker_id=wid,
+                                )
+                            except Exception:
+                                pre_o = None
+                    if ou_fn is outrocheck.check and pre_o is not None:
+                        wmstore.OUTRO.put(v.path, outrocheck.check(v.path, ff, dur_f or 1.0, vis_ai, pre_frames=pre_o))
+                    elif ou_fn is outrocheck.check and ff:
+                        with _LOCAL_FF_SEM:
+                            wmstore.OUTRO.put(v.path, ou_fn(v.path, ff, dur_f or 1.0, vis_ai))
+                    elif ou_fn is not outrocheck.check:
+                        wmstore.OUTRO.put(v.path, ou_fn(v.path, ff, dur_f or 1.0, vis_ai))
+            except Exception:
+                pass
+            finally:
+                with dlock:
+                    done_n[0] += 1
+                    dn = done_n[0]
+                with _LOCK:
+                    if nick in _BOARD_CHECKING:
+                        _BOARD_CHECKING[nick]["done"] = dn
+                        _BOARD_CHECKING[nick]["detail"] = f"正在逐条核查损坏、超长、无声与片尾（{dn}/{total}）…"
+
+        try:
+            with ThreadPoolExecutor(max_workers=max_w) as ex:
+                list(ex.map(_one, vids))
+            dimcache.save()
+            aplog.write("组长看板", f"「{nick}」质检完成（共 {total} 条）", level="OK", account=nick, day_iso=day_iso)
+        except Exception as e:
+            aplog.write("组长看板", f"「{nick}」质检异常：{e}", level="ERROR", account=nick, day_iso=day_iso)
+        finally:
+            with _LOCK:
+                _BOARD_CHECKING.pop(nick, None)
+            invalidate_cache()
+            _notify_mutated()
+
+    t = threading.Thread(target=_run, daemon=True, name=f"board_chk_{nick}")
+    t.start()
+    return t
 
 
 def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
@@ -889,7 +1102,10 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .acc-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;display:flex;flex-direction:column;gap:10px;box-shadow:var(--shadow)}
 .acc-card.done{opacity:.72}
 .acc-card.issues{border-color:var(--warn)}
-.acc-card.running{border-color:var(--acc)}
+.acc-card.running,.acc-card.checking{border-color:var(--acc)}
+.vlist{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;max-height:280px;overflow:auto}
+.vrow{display:flex;align-items:center;gap:8px;font-size:12px;padding:5px 7px;border-radius:7px;background:var(--card);border:1px solid var(--line)}
+.vrow-t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .acc-head{display:flex;align-items:center;gap:10px}
 .avatar{width:34px;height:34px;border-radius:50%;background:var(--acc-bg);color:var(--acc);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;flex-shrink:0}
 .acc-name{font-size:15px;font-weight:700}
@@ -996,6 +1212,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 <script>
 const $ = id => document.getElementById(id);
 let STATE = null, FLT = 'all', TOKEN = localStorage.getItem('lb_tok') || '', POLL_TIMER = null;
+const OPEN_VLIST = new Set();
 const savedTheme = localStorage.getItem('lb_theme') || 'dark';
 document.documentElement.dataset.theme = savedTheme;
 
@@ -1082,15 +1299,18 @@ async function doLogin(){
 
 function startPoll(){
   clearInterval(POLL_TIMER);
-  POLL_TIMER = setInterval(()=>{ if(!$('prevDlg').open) loadState(false); }, 6000);
+  const ms = STATE?.any_checking ? 2500 : 6000;
+  POLL_TIMER = setInterval(()=>{ if(!$('prevDlg').open) loadState(false); }, ms);
 }
 
 async function loadState(force=false){
   try{
+    const wasChk = !!(STATE?.any_checking);
     const j = await api('/board/api/state' + (force ? '?force=1' : ''));
     if(!j.ok){toast(j.err||'加载失败'); return;}
     STATE = j;
     render();
+    if(wasChk !== !!(STATE.any_checking)) startPoll();
   }catch(e){
     if(e.message !== 'need_login') $('syncMeta').textContent = '⚠ 暂时连不上主机，自动重试中…';
   }
@@ -1147,10 +1367,17 @@ function render(){
   }
 
   $('accGrid').innerHTML = list.map(a=>{
-    const pct = a.quota ? Math.min(100, Math.round(a.sent*100/a.quota)) : (a.sent?100:0);
+    const chkProg = a.check_progress;
+    const pct = chkProg
+      ? Math.min(100, Math.round((chkProg.done||0)*100/Math.max(1,chkProg.total||1)))
+      : (a.quota ? Math.min(100, Math.round(a.sent*100/a.quota)) : (a.sent?100:0));
+    const progTxt = chkProg ? `${chkProg.done} / ${chkProg.total}` : `${a.sent} / ${a.rule || '不限'}`;
     const fillCls = a.state==='done'?'ok':(a.state==='issues'?'warn':'');
+    const chkBtn = a.can_check
+      ? `<button class="btn-primary" style="padding:6px 12px;font-size:12px" onclick="checkAccount('${esc(a.nick)}',${a.local_count})">开始检查 (${a.unchecked_count}条)</button>`
+      : '';
     const relBtn = a.can_release
-      ? `<button class="btn-ok" onclick="releaseAccount('${esc(a.nick)}',${a.ready_count})">✓ 已检查，可发</button>`
+      ? `<button class="btn-ok" onclick="releaseAccount('${esc(a.nick)}',${a.ready_count},${a.unchecked_count||0})">✓ 已检查，可发</button>`
       : '';
     let issueHtml = '';
     if(a.issues && a.issues.length){
@@ -1181,6 +1408,21 @@ function render(){
         ${rows}
       </div>`;
     }
+    let vidsHtml = '';
+    if(a.videos && a.videos.length){
+      const isOpen = OPEN_VLIST.has(a.nick);
+      const toggleBtn = `<button class="btn-link" style="align-self:flex-start;padding:0" onclick="toggleVList('${esc(a.nick)}')">${isOpen ? '收起视频明细 ▴' : `展开抽查全部 ${a.videos.length} 条视频 ▾`}</button>`;
+      let listBox = '';
+      if(isOpen){
+        listBox = `<div class="vlist">` + a.videos.map((v, idx)=>{
+          const tag = v.badge ? `<span class="pill ${esc(v.tone)}">${esc(v.badge)}</span>`
+            : (v.checked ? `<span class="pill ok">无硬伤</span>` : `<span class="pill">未查</span>`);
+          const pb = v.can_preview ? `<button class="btn-sm" onclick="openAnyPreview('${v.id}')">▶ 预览</button>` : '';
+          return `<div class="vrow"><span style="color:var(--dim);min-width:22px">${idx+1}.</span>${tag}<span class="vrow-t" title="${esc(v.title)}">${esc(v.title)}</span>${pb}</div>`;
+        }).join('') + `</div>`;
+      }
+      vidsHtml = toggleBtn + listBox;
+    }
     return `<div class="acc-card ${esc(a.state)}">
       <div class="acc-head">
         <div class="avatar">${esc((a.nick||'?')[0])}</div>
@@ -1189,15 +1431,21 @@ function render(){
           <div class="acc-detail">${esc(a.detail)}</div>
         </div>
         <span class="pill ${esc(a.tone)}">${esc(a.badge)}</span>
-        ${relBtn}
       </div>
+      ${(chkBtn || relBtn) ? `<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">${chkBtn}${relBtn}</div>` : ''}
       <div class="prog-row">
         <div class="prog-track"><div class="prog-fill ${fillCls}" style="width:${pct}%"></div></div>
-        <div class="prog-num">${a.sent} / ${a.rule || '不限'}</div>
+        <div class="prog-num">${progTxt}</div>
       </div>
       ${issueHtml}
+      ${vidsHtml}
     </div>`;
   }).join('');
+}
+
+function toggleVList(nick){
+  if(OPEN_VLIST.has(nick)) OPEN_VLIST.delete(nick); else OPEN_VLIST.add(nick);
+  render();
 }
 
 function findItem(id){
@@ -1205,6 +1453,37 @@ function findItem(id){
     for(const it of (a.issues||[])) if(it.id===id) return it;
   }
   return null;
+}
+function findVideo(id){
+  for(const a of (STATE?.accounts||[])){
+    for(const v of (a.videos||[])) if(v.id===id) return v;
+  }
+  return null;
+}
+
+async function checkAccount(nick, cnt){
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'check_account',nick,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'启动检查失败'); return;}
+  toast(j.msg||`已开始检查「${nick}」`);
+  await loadState(false);
+}
+
+function openAnyPreview(id){
+  const it = findItem(id);
+  if(it){ openPreview(id, 'vid'); return; }
+  const v = findVideo(id); if(!v) return;
+  PREV_ITEM = {
+    id: v.id, account: v.account, title: v.title, badge: v.checked ? '无硬伤' : '待检查',
+    desc: v.dur ? `时长 ${Math.floor(v.dur/60)} 分 ${String(Math.floor(v.dur%60)).padStart(2,'0')} 秒` : '视频抽查预览',
+    dur: v.dur||0, can_preview: v.can_preview, has_shot: v.has_shot, seek_end: false
+  };
+  $('prevTitle').textContent = `[${v.account}] ${v.title}`;
+  $('prevBadge').textContent = PREV_ITEM.badge;
+  $('prevDesc').textContent = PREV_ITEM.desc;
+  $('btnSeekEnd').hidden = !(v.can_preview && v.dur > 8);
+  showPrevTab('vid');
+  $('prevActs').innerHTML = `<button class="btn" onclick="closePreview()">关闭</button>`;
+  $('prevDlg').showModal();
 }
 
 function copyIssues(nick){
@@ -1250,11 +1529,12 @@ async function trashItem(id){
   await loadState(false);
 }
 
-async function releaseAccount(nick, cnt){
+async function releaseAccount(nick, cnt, unchecked){
+  const tipUn = unchecked > 0 ? `\n注意：还有 ${unchecked} 条未跑声音/片尾检查，点继续发布后软件会在发布前顺手把关。` : '';
   const ok = await ask({
     title:`放行发布 · ${nick}`,
     head:`确认「${nick}」已检查完毕，现在马上发布这 ${cnt} 条无问题视频？`,
-    text:'确认后主机立刻开跑，几秒内可在此页面看到实时进度。仍有未处理硬伤的视频不会发出。',
+    text:`确认后主机立刻开跑，几秒内可在此页面看到实时进度。仍有未处理硬伤的视频不会发出。${tipUn}`,
     yes:`开始发布 (${cnt} 条)`, no:'先不发'
   });
   if(!ok) return;
