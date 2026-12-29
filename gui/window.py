@@ -4372,13 +4372,71 @@ class MainWindow(QMainWindow):
         k_game.setChecked(bool(self.st.get("api_archive_by_game", True)))
         f2.addRow("发成了挪到", w_api)
         f2.addRow("", k_game)
-        from qe import apicover
+        from qe import apicover, omcover
         c_cov = QComboBox()
         for m in apicover.CHOICES:
             c_cov.addItem({"原样": "原样(文件夹里什么样就传什么样)", "不传": "不传(平台自己截一帧)"}.get(m, f"裁成 {m}"), m)
         c_cov.setCurrentIndex(max(0, c_cov.findData(self.st.get("api_cover", "原样"))))
         f2.addRow("封面(视频旁边的同名图)", c_cov)
-        f2.addRow("", note("传封面要开着创作罐头(用它登录着的企鹅号传图);没有同名图的、传不上的,平台自己截一帧"))
+        # 独立传封面网页（2026-12-29：登任意一个企鹅号，16+ 个接口号通用，彻底摆脱创作罐头）
+        w_covweb = QWidget()
+        h_covweb = QHBoxLayout(w_covweb)
+        h_covweb.setContentsMargins(0, 0, 0, 0)
+        h_covweb.setSpacing(8)
+        lab_covweb = QLabel()
+        lab_covweb.setWordWrap(True)
+        b_covweb = QPushButton()
+        b_covweb_test = QPushButton("测一下")
+        b_covweb_test.setToolTip("检查当前独立网页（或创作罐头）能不能正常传封面，不会发任何视频")
+
+        def _refresh_covweb():
+            inf = omcover.standalone_info()
+            tcur = _tok()
+            if inf.get("configured"):
+                who = inf.get("nick") or "已登录账号"
+                lab_covweb.setText(f"✓ 已登录：{who}（独立网页 · 全部号通用）")
+                lab_covweb.setStyleSheet(f"color:{tcur['ok']}; font-size:12px;")
+                b_covweb.setText("重新登录 / 换号…")
+            else:
+                lab_covweb.setText("未登录（扫任意一个企鹅号，16+ 个号全通用）")
+                lab_covweb.setStyleSheet(f"color:{tcur['mu']}; font-size:12px;")
+                b_covweb.setText("登录传封面网页…")
+
+        def _do_covweb_login():
+            inf = omcover.standalone_info()
+            fresh = bool(inf.get("configured"))
+            if self.api_tab.login_cover_web(d, fresh=fresh):
+                _refresh_covweb()
+
+        def _do_covweb_test():
+            from PySide6.QtWidgets import QApplication
+            b_covweb_test.setEnabled(False)
+            b_covweb_test.setText("检测中…")
+            QApplication.processEvents()
+            try:
+                r = omcover.check_detail()
+            except Exception as ex:
+                r = {"ok": False, "source": "", "nick": "", "reason": str(ex)}
+            finally:
+                b_covweb_test.setEnabled(True)
+                b_covweb_test.setText("测一下")
+            _refresh_covweb()
+            if r.get("ok"):
+                src_txt = "独立网页（后台静默，不用开罐头）" if r.get("source") == "standalone" else "创作罐头兜底"
+                who = f"（{r['nick']}）" if r.get("nick") else ""
+                QMessageBox.information(d, "传封面通道检测", f"✓ 传封面正常！\n\n当前通道：{src_txt}{who}\n所有 16+ 个接口号都能正常带封面发布。")
+            else:
+                hint = r.get("hint") or ""
+                QMessageBox.warning(d, "传封面通道检测", f"当前传不了封面：\n{r.get('reason') or '未登录'}{hint}\n\n点旁边的「登录传封面网页…」扫一次码就能用。")
+
+        b_covweb.clicked.connect(_do_covweb_login)
+        b_covweb_test.clicked.connect(_do_covweb_test)
+        _refresh_covweb()
+        h_covweb.addWidget(lab_covweb, 1)
+        h_covweb.addWidget(b_covweb)
+        h_covweb.addWidget(b_covweb_test)
+        f2.addRow("独立网页传封面", w_covweb)
+        f2.addRow("", note("扫任意一个企鹅号登录后，所有 16+ 个接口号在后台自动静默传封面，不用开创作罐头（罐头开着时也能自动兜底）"))
         k_bad_cov = QCheckBox("查到黑 / 模糊封面后,自动去原视频截一张清晰封面放到下面文件夹(关掉就自己找)")
         k_bad_cov.setChecked(bool(self.st.get("bad_cover_auto", True)))
         w_bad_dir, e_bad_dir = path_row(self.st.get("bad_cover_dir") or DEFAULTS["bad_cover_dir"])
@@ -4869,7 +4927,8 @@ class MainWindow(QMainWindow):
             self._shared_sync_timer.stop()
         if hasattr(self, "ai_hub"):
             self.ai_hub.shutdown()
-        from qe import sharedsync
+        from qe import omcover, sharedsync
+        omcover.shutdown_standalone()
         sharedsync.release_all_held()
         lansync.stop()
         super().closeEvent(e)

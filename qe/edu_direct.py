@@ -104,7 +104,7 @@ def find_edu_target(account: str) -> dict:
     """在创作罐头里找到这个教育号已登录的 om.qq.com 页面（只认非登录页且昵称对得上的）。"""
     ports = cdp.find_ports()
     if not ports:
-        raise DirectError("没检测到创作罐头（请先打开创作罐头并登录教育号）", fatal=True)
+        raise DirectError(cdp.no_port_reason("没检测到创作罐头（请先打开创作罐头并登录教育号）"), fatal=True)
     found_any_om = False
     for port in ports:
         try:

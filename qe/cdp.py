@@ -44,6 +44,83 @@ def targets(port: int) -> list[dict]:
         return [t for t in json.loads(r.read().decode("utf-8")) if t.get("type") in ("page", "webview")]
 
 
+def czgt_probe() -> dict:
+    """快速探测本机运行中的创作罐头进程路径与版本（纯 Win32 API，耗时 <5ms）。
+    返回 {"running": bool, "exe": str, "version": str, "v185_exe": str}。"""
+    res = {"running": False, "exe": "", "version": "", "v185_exe": ""}
+    if os.name != "nt":
+        return res
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap == wintypes.HANDLE(-1).value:
+            return res
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                if pe.szExeFile.lower() == "创作罐头.exe":
+                    res["running"] = True
+                    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pe.th32ProcessID)
+                    if h:
+                        try:
+                            buf = ctypes.create_unicode_buffer(1024)
+                            sz = wintypes.DWORD(len(buf))
+                            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                                exe = buf.value
+                                res["exe"] = exe
+                                m = re.search(r"[\\/](\d+\.\d+\.\d+)[\\/]", exe)
+                                if m:
+                                    res["version"] = m.group(1)
+                                base_dir = os.path.dirname(os.path.dirname(exe))
+                                v185 = os.path.join(base_dir, "1.8.5", "创作罐头.exe")
+                                if os.path.isfile(v185):
+                                    res["v185_exe"] = v185
+                                break
+                        finally:
+                            k32.CloseHandle(h)
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        pass
+    return res
+
+
+def no_port_reason(default: str = "没找到开着的创作罐头,先把创作罐头打开") -> str:
+    """find_ports() 为空时给出大白话原因：区分「没开罐头」和「升级到 1.8.7 关掉了调试口」。"""
+    info = czgt_probe()
+    if info.get("running"):
+        ver = info.get("version") or "新版"
+        v185 = info.get("v185_exe") or ""
+        if v185:
+            return (f"检测到创作罐头已升级到 {ver}（新版关闭了调试口，软件连不上）。\n"
+                    f"请先彻底退出创作罐头，改用旧版 1.8.5 启动：{v185}")
+        return f"检测到创作罐头（{ver}）正在运行，但该版本已关闭调试口，软件无法连接。"
+    return default
+
+
 class Page:
     """对一个页面发调试命令。用完 close()。"""
 

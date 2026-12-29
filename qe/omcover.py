@@ -1,37 +1,342 @@
-"""接口发布带封面(2026-10-16,旧软件 1.21 加了同样的功能,我们照着做的):
+"""接口发布带封面(2026-10-16,旧软件 1.21 加了同样的功能,我们照着做的;2026-12-29 支持独立网页传封面,彻底摆脱创作罐头):
 ① 封面图用企鹅号网页后台自己的传图接口(image.om.qq.com/cpom_pimage/ArchacaleUploadViaFile,要登录的 Cookie)
    传上去,拿到图片地址(data.url.url,inews.gtimg.com/om_bt/...);
 ② 发布时把地址当 cover_pic 交给 clientpubvideo(文档没写,但平台收:坏地址报
    「ClientPubVideoReq.CoverPic: value must be absolute」,好地址过了这一关)。
 
 为什么不用官方的 /video/clientvideopic:16 个号都报 41012 empty_upload_uin(见 omapi.cover)。
-登录的页面:在已经登录企鹅号的页面里(创作罐头里开着的 om.qq.com 页面)用 fetch 传(带 Cookie);
-传图接口的参数从 om.qq.com 前端代码里抄的(main.om_mixin_utility.*.js:appid / isUpOrg / endpoint / isRetImgAttr / opCode=151 / file)。
+登录通道优先级:
+1. 独立网页(Edge 专用目录 数据目录\\浏览器登录\\_封面专用,平时后台静默 --headless=new 复用,15 分钟空闲自动收起);
+   随便登一个企鹅号,所有 16+ 个接口号全部通用(传完拿到的是公共腾讯图床地址 inews.gtimg.com/om_bt/...)。
+2. 创作罐头兜底(罐头开着且有登录着的 om.qq.com 页面时也能直接借用)。
 """
+import atexit
 import base64
 import json
 import os
+import socket
+import subprocess
 import threading
+import time
+import urllib.request
 
-from .cdp import CdpError, Page, find_ports, targets
+from . import omlogin
+from .cdp import CdpError, Page, czgt_probe, find_ports, targets
 
 UPLOAD = "https://image.om.qq.com/cpom_pimage/ArchacaleUploadViaFile"
 FIELDS = {"appid": "LA6zXi1lWzAioIzdiAD6iM10aHarlHF6", "isUpOrg": 1, "endpoint": 1, "isRetImgAttr": 1, "opCode": 151}
 MAX_BYTES = 10 * 1024 * 1024
+COVER_PROFILE = "_封面专用"
+_NOWIN = 0x08000000 if os.name == "nt" else 0
+_IDLE_TIMEOUT = 900.0                                     # 后台静默浏览器 15 分钟不用自动关掉省内存
+
 _lock = threading.Lock()
+_hl_lock = threading.Lock()
+_hl = {"proc": None, "port": 0, "last_used": 0.0, "timer": None}
+_good = {"id": None}                                      # 上次传成功的页面
+LAST_LOGIN: dict[str, str] = {"detail": ""}
+
+NO_CZGT = "还没登录独立传封面网页（也没开可用的创作罐头）"
+NO_LOGIN = "还没登录独立传封面网页，创作罐头里的企鹅号也没登录"
+NO_STANDALONE_EXPIRED = "独立传封面网页登录过期了（点「登录独立网页」重新扫一次码就行）"
 
 
 class CoverError(Exception):
     pass
 
 
-NO_CZGT = "没开创作罐头(或罐头里没开企鹅号)"
-NO_LOGIN = "创作罐头里的企鹅号都没登录"
+# ---------------- 独立网页登录状态 & 元信息 ----------------
+
+def standalone_profile_dir() -> str:
+    return omlogin.profile_dir(COVER_PROFILE)
 
 
-def _targets() -> list[dict]:
-    """罐头里开着的 om.qq.com 页面。罐头里好几个号:有的登着(/main),有的停在登录页(/userAuth)——
-    登录页的排到最后(2026-11-03 实查:原来只拿第一个,碰上没登录的那个就传不上,10.28 有 122 条因此没带封面)。"""
+def _meta_path() -> str:
+    return os.path.join(standalone_profile_dir(), "_cover_meta.json")
+
+
+def has_standalone_profile() -> bool:
+    """是否曾经通过「独立网页」登录过（有元信息文件或 Edge Cookie 库）。"""
+    d = standalone_profile_dir()
+    if os.path.isfile(os.path.join(d, "_cover_meta.json")):
+        return True
+    for rel in (os.path.join("Default", "Network", "Cookies"), os.path.join("Default", "Cookies")):
+        p = os.path.join(d, rel)
+        if os.path.isfile(p) and os.path.getsize(p) > 0:
+            return True
+    return False
+
+
+def standalone_info() -> dict:
+    """读取独立传封面网页的登录元信息（纯本地读文件，不启浏览器）。"""
+    info = {"configured": False, "nick": "", "logged_at": 0.0}
+    mp = _meta_path()
+    if os.path.isfile(mp):
+        try:
+            d = json.loads(open(mp, encoding="utf-8").read() or "{}")
+            if isinstance(d, dict):
+                info["configured"] = True
+                info["nick"] = str(d.get("nick") or "").strip()
+                info["logged_at"] = float(d.get("logged_at") or 0.0)
+                return info
+        except Exception:
+            pass
+    if has_standalone_profile():
+        info["configured"] = True
+    return info
+
+
+def save_standalone_meta(nick: str = ""):
+    mp = _meta_path()
+    try:
+        os.makedirs(os.path.dirname(mp), exist_ok=True)
+        with open(mp, "w", encoding="utf-8") as f:
+            json.dump({"nick": str(nick or "").strip(), "logged_at": time.time(), "mode": "standalone"}, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def clear_standalone_login() -> bool:
+    """清掉独立传封面网页的登录状态。"""
+    shutdown_standalone()
+    mp = _meta_path()
+    try:
+        if os.path.isfile(mp):
+            os.remove(mp)
+    except OSError:
+        pass
+    return omlogin.clear_profile(COVER_PROFILE)
+
+
+# ---------------- 后台静默 Edge 浏览器管理 ----------------
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _port_pages(port: int) -> list[dict]:
+    if not port:
+        return []
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2.5) as r:
+            return [t for t in json.loads(r.read().decode("utf-8"))
+                    if t.get("type") == "page" and "om.qq.com" in (t.get("url") or "")]
+    except Exception:
+        return []
+
+
+def _arm_idle_timer_locked():
+    t = _hl.get("timer")
+    if t is not None:
+        try:
+            t.cancel()
+        except Exception:
+            pass
+        _hl["timer"] = None
+    if _hl.get("proc") is None:
+        return
+
+    def _reap():
+        with _hl_lock:
+            if _hl.get("proc") is None:
+                return
+            if time.monotonic() - float(_hl.get("last_used") or 0.0) >= _IDLE_TIMEOUT - 1.0:
+                _shutdown_standalone_locked()
+            else:
+                _arm_idle_timer_locked()
+
+    tm = threading.Timer(_IDLE_TIMEOUT, _reap)
+    tm.daemon = True
+    tm.start()
+    _hl["timer"] = tm
+
+
+def _shutdown_standalone_locked():
+    t = _hl.get("timer")
+    if t is not None:
+        try:
+            t.cancel()
+        except Exception:
+            pass
+        _hl["timer"] = None
+    proc = _hl.get("proc")
+    _hl["proc"] = None
+    _hl["port"] = 0
+    _hl["last_used"] = 0.0
+    if proc is not None:
+        omlogin.close_browser(proc)
+
+
+def shutdown_standalone():
+    """关掉后台静默传封面浏览器（退出软件、重新扫码登录前调用）。"""
+    with _hl_lock:
+        _shutdown_standalone_locked()
+    _good["id"] = None
+
+
+atexit.register(shutdown_standalone)
+
+
+def _ensure_standalone_port(restart: bool = False) -> int:
+    """确保后台静默 Edge 正在运行并返回其调试端口；未找到浏览器或启动失败返回 0。"""
+    with _hl_lock:
+        if restart:
+            _shutdown_standalone_locked()
+        port = int(_hl.get("port") or 0)
+        proc = _hl.get("proc")
+        if port and proc is not None and proc.poll() is None and _port_pages(port):
+            _hl["last_used"] = time.monotonic()
+            _arm_idle_timer_locked()
+            return port
+        _shutdown_standalone_locked()
+        exe = omlogin.browser_path()
+        if not exe:
+            return 0
+        port = _free_port()
+        cmd = [
+            exe,
+            "--headless=new",
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={standalone_profile_dir()}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--mute-audio",
+            "https://om.qq.com/",
+        ]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NOWIN)
+        except OSError:
+            return 0
+        _hl["proc"] = proc
+        _hl["port"] = port
+        _hl["last_used"] = time.monotonic()
+
+        # 等待页面加载到 om.qq.com 并走完首页跳转（最多 8 秒）
+        deadline = time.monotonic() + 8.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            pages = _port_pages(port)
+            if pages:
+                url = (pages[0].get("url") or "").rstrip("/")
+                ready = True
+                # 如果已经跳出裸域名（进了 /main 或 /userAuth），说明跳转完毕可以立刻用
+                if url != "https://om.qq.com" and url != "http://om.qq.com":
+                    break
+                # 裸域名时试探 document.readyState，避免跳转中途执行 fetch 报 context destroyed
+                try:
+                    pg = Page(pages[0], timeout=3)
+                    try:
+                        st = pg.ev("document.readyState", timeout=3)
+                        if st == "complete":
+                            time.sleep(0.35)
+                            break
+                    finally:
+                        pg.close()
+                except Exception:
+                    pass
+            time.sleep(0.25)
+
+        if not ready or proc.poll() is not None:
+            _shutdown_standalone_locked()
+            return 0
+        _hl["last_used"] = time.monotonic()
+        _arm_idle_timer_locked()
+        return port
+
+
+def _standalone_targets(restart: bool = False) -> list[dict]:
+    if not has_standalone_profile():
+        return []
+    port = _ensure_standalone_port(restart=restart)
+    if not port:
+        return []
+    pages = _port_pages(port)
+    return sorted(pages, key=lambda t: "/userauth" in (t.get("url") or "").lower())
+
+
+# ---------------- 交互式扫码登录独立网页 ----------------
+
+def launch_standalone_login(fresh: bool = False):
+    """打开可见的专属 Edge 浏览器供用户扫码登录任意一个企鹅号（用于全部接口号传封面）。"""
+    shutdown_standalone()
+    LAST_LOGIN["detail"] = "正在打开专属浏览器…"
+    return omlogin.launch(COVER_PROFILE, fresh=fresh)
+
+
+NICK_JS = (
+    "(() => {"
+    "  const el = document.querySelector('[class*=usernameText], [class*=userName], .user-name, .om-user-name');"
+    "  return el ? (el.innerText || '').trim() : '';"
+    "})()"
+)
+
+
+def _read_nick(p: Page) -> str:
+    try:
+        who = (p.ev(NICK_JS, timeout=6) or "").strip()
+        if who:
+            return who.splitlines()[0].strip()[:40]
+    except Exception:
+        pass
+    return ""
+
+
+def poll_standalone_login(port: int) -> tuple[str, str]:
+    """检测交互式登录窗口里的企鹅号是否已登录。返回 (状态, 账号名或进度说明)。
+    状态：'已登录' / '没登录' / '没页面'。"""
+    pages = _port_pages(port)
+    if not pages:
+        LAST_LOGIN["detail"] = "浏览器里还没打开企鹅号页面"
+        return "没页面", LAST_LOGIN["detail"]
+    pages.sort(key=lambda t: "/userauth" in (t.get("url") or "").lower())
+    for t in pages:
+        p = None
+        try:
+            p = Page(t, timeout=8)
+            if _logged_in(p):
+                nick = _read_nick(p)
+                LAST_LOGIN["detail"] = f"已登录（{nick or '企鹅号'}）"
+                return "已登录", nick
+        except Exception:
+            continue
+        finally:
+            if p:
+                p.close()
+    url = pages[0].get("url") or ""
+    LAST_LOGIN["detail"] = "请用任意一个企鹅号扫码登录（遇到滑块也在浏览器里完成）"
+    if "/userauth" not in url.lower() and url.rstrip("/") != "https://om.qq.com":
+        LAST_LOGIN["detail"] = "页面加载中，请稍候…"
+    return "没登录", LAST_LOGIN["detail"]
+
+
+def wait_standalone_login(port: int, proc=None, stopped=None, timeout: float = 600.0) -> tuple[str, str]:
+    """循环等待用户扫码登录独立传封面网页。返回 (状态, nick)。
+    状态：'已登录' / '停下了' / '关闭了' / '超时'。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        if stopped and stopped():
+            return "停下了", ""
+        if proc is not None and proc.poll() is not None:
+            return "关闭了", ""
+        st, info = poll_standalone_login(port)
+        if st == "已登录":
+            time.sleep(1.2)                               # 给 Edge 一点时间把 Cookie 刷盘
+            return "已登录", info
+        time.sleep(2.0)
+    return "超时", ""
+
+
+# ---------------- 创作罐头兜底目标 ----------------
+
+def _czgt_targets() -> list[dict]:
+    """罐头里开着的 om.qq.com 页面。登录页(/userAuth)排到最后。"""
     out = []
     for port in find_ports():
         try:
@@ -40,6 +345,11 @@ def _targets() -> list[dict]:
             continue
         out += [t for t in ts if "om.qq.com" in (t.get("url") or "") and t.get("type") in ("page", "webview")]
     return sorted(out, key=lambda t: "/userauth" in (t.get("url") or "").lower())
+
+
+def _targets() -> list[dict]:
+    """兼容旧调用：先独立网页（若已配置），再创作罐头兜底。"""
+    return _standalone_targets() + _czgt_targets()
 
 
 LIST_JS = ("(async () => { try { const r = await fetch('/marticle/article/list?category=&ftype=&search=&startDate=&endDate="
@@ -56,26 +366,99 @@ def _logged_in(p: Page) -> bool:
     return isinstance(j, dict) and str((j.get("response") or {}).get("code", j.get("code", ""))) == "0"
 
 
-def check() -> str:
-    """发之前看一眼封面传不传得上:罐头里有登录着的企鹅号页面 → 返回 "";没有 → 返回原因(NO_CZGT / NO_LOGIN)。只读。"""
-    ts = _targets()
-    if not ts:
-        return NO_CZGT
-    for t in ts:
+def _failure_reason(had_standalone: bool, had_czgt: bool) -> str:
+    if had_standalone:
+        return NO_STANDALONE_EXPIRED
+    if had_czgt:
+        return NO_LOGIN
+    return NO_CZGT
+
+
+def _failure_hint() -> str:
+    info = czgt_probe()
+    if info.get("running"):
+        ver = info.get("version") or "新版"
+        return f"（检测到创作罐头 {ver} 已关闭调试口，直接用「登录独立网页」扫一次码即可通用）"
+    return ""
+
+
+def check_detail() -> dict:
+    """详细检查传封面通道（只读）。返回 {"ok": bool, "source": "standalone"|"czgt"|"", "nick": str, "reason": str, "hint": str}。"""
+    had_standalone = has_standalone_profile()
+    # 1. 优先查独立网页
+    if had_standalone:
+        for attempt in range(2):
+            ts = _standalone_targets(restart=(attempt == 1))
+            for t in ts:
+                try:
+                    p = Page(t, timeout=10)
+                except (CdpError, OSError):
+                    continue
+                try:
+                    if _logged_in(p):
+                        nick = _read_nick(p) or standalone_info().get("nick") or ""
+                        if nick:
+                            save_standalone_meta(nick)
+                        return {"ok": True, "source": "standalone", "nick": nick, "reason": "", "hint": ""}
+                finally:
+                    p.close()
+            if ts:
+                break                                     # 页面连通了但确实未登录，无需重启再试
+    # 2. 兜底查创作罐头
+    cz_ts = _czgt_targets()
+    for t in cz_ts:
         try:
             p = Page(t, timeout=10)
         except (CdpError, OSError):
             continue
         try:
             if _logged_in(p):
-                return ""
+                nick = _read_nick(p)
+                return {"ok": True, "source": "czgt", "nick": nick, "reason": "", "hint": ""}
         finally:
             p.close()
-    return NO_LOGIN
+    return {"ok": False, "source": "", "nick": "", "reason": _failure_reason(had_standalone, bool(cz_ts)), "hint": _failure_hint()}
+
+
+def check() -> str:
+    """发之前看一眼封面传不传得上:独立网页或罐头里有登录着的企鹅号 → 返回 "";没有 → 返回原因。只读。"""
+    d = check_detail()
+    return "" if d["ok"] else d["reason"]
+
+
+def _upload_via_targets(ts: list[dict], js: str) -> tuple[str, CoverError | None, bool]:
+    """在给定页面列表里依次尝试传图。返回 (url, last_err, had_cdp_err)。"""
+    ts = list(ts)
+    ts.sort(key=lambda t: t.get("id") != _good["id"])     # 上次传成的那个页面先试
+    err: CoverError | None = None
+    had_cdp = False
+    for t in ts:
+        try:
+            p = Page(t, timeout=20)
+        except (CdpError, OSError) as e:
+            err = CoverError(f"传封面时连不上页面:{e}")
+            had_cdp = True
+            continue
+        try:
+            txt = p.ev(js, timeout=120) or ""
+        except CdpError as e:
+            err = CoverError(f"传封面时页面出错:{e}")
+            had_cdp = True
+            continue
+        finally:
+            p.close()
+        try:
+            url = _parse(txt)
+        except CoverError as e:
+            err = e
+            continue                                      # 这个页面没登录 / 过期了:换下一个页面
+        _good["id"] = t.get("id")
+        return url, None, False
+    return "", err, had_cdp
 
 
 def upload(img: str) -> str:
-    """传一张封面图,返回图片地址。出错抛 CoverError。一个页面传不上(没登录)就换下一个页面再传。"""
+    """传一张封面图,返回图片地址。优先用独立网页，失败时自动兜底创作罐头；出错抛 CoverError。"""
     with open(img, "rb") as f:
         data = f.read()
     if len(data) > MAX_BYTES:
@@ -88,36 +471,33 @@ def upload(img: str) -> str:
       fd.append('file', new Blob([u8], {type: mime}), 'cover' + (mime === 'image/png' ? '.png' : '.jpg'));
       try { const r = await fetch(url, {method: 'POST', body: fd, credentials: 'include'}); return r.status + ' ' + await r.text(); }
       catch (e) { return 'ERR ' + e; } })(%s, %s, %s, %s)""" % (json.dumps(base64.b64encode(data).decode()), json.dumps(mime),
-                                                          json.dumps(FIELDS), json.dumps(UPLOAD))
+                                                                json.dumps(FIELDS), json.dumps(UPLOAD))
     with _lock:
-        ts = _targets()
-        if not ts:
-            raise CoverError(f"传封面失败:{NO_CZGT}")
-        ts.sort(key=lambda t: t.get("id") != _good["id"])  # 上次传成的那个页面先试
-        err = CoverError(f"传封面失败:{NO_LOGIN}")
-        for t in ts:
-            try:
-                p = Page(t, timeout=20)
-            except (CdpError, OSError):
-                continue
-            try:
-                txt = p.ev(js, timeout=120) or ""
-            except CdpError as e:
-                err = CoverError(f"传封面时页面出错:{e}")
-                continue
-            finally:
-                p.close()
-            try:
-                url = _parse(txt)
-            except CoverError as e:
-                err = e
-                continue                                 # 这个页面没登录 / 过期了:换下一个页面
-            _good["id"] = t.get("id")
-            return url
-        raise err
-
-
-_good = {"id": None}                                     # 上次传成功的页面
+        last_err: CoverError | None = None
+        had_standalone = has_standalone_profile()
+        # 1. 优先独立网页（静默 Edge；遇 CDP 断连自动重启一次重试）
+        if had_standalone:
+            ts = _standalone_targets(restart=False)
+            if ts:
+                url, err, had_cdp = _upload_via_targets(ts, js)
+                if url:
+                    return url
+                last_err = err
+                if had_cdp:
+                    ts2 = _standalone_targets(restart=True)
+                    if ts2:
+                        url2, err2, _ = _upload_via_targets(ts2, js)
+                        if url2:
+                            return url2
+                        last_err = err2 or last_err
+        # 2. 兜底创作罐头
+        cz_ts = _czgt_targets()
+        if cz_ts:
+            url, err, _ = _upload_via_targets(cz_ts, js)
+            if url:
+                return url
+            last_err = err or last_err
+        raise last_err or CoverError(f"传封面失败:{_failure_reason(had_standalone, bool(cz_ts))}")
 
 
 def _parse(txt: str) -> str:

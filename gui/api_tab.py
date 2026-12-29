@@ -464,12 +464,15 @@ class ApiTab(QWidget):
         for c in (self.card_v, self.card_t, self.card_w):
             cards.addWidget(c, 1)
         hv.addLayout(cards)
-        # 封面传不上(用户 2026-11-03:亮红提醒我去登录,或者让我选这次不要封面直接发;不弹窗);平时藏着
+        # 封面传不上(用户 2026-11-03;2026-12-29 支持独立网页传封面,彻底摆脱创作罐头):亮红提醒,不弹窗;平时藏着
+        self.b_cov_login = QPushButton("登录独立网页…")
+        self.b_cov_login.setToolTip("打开专属浏览器，用任意一个企鹅号扫码登录一次，全部 16+ 个接口号通用，不用开创作罐头")
+        self.b_cov_login.clicked.connect(self._login_cover_and_retry)
         self.b_cov_retry = QPushButton("登好了,接着发")
         self.b_cov_retry.clicked.connect(lambda: self.run_publish(self._cov_rows()))
         self.b_cov_skip = QPushButton("这次不要封面,直接发")
         self.b_cov_skip.clicked.connect(self._publish_no_cover)
-        self.card_cov = ProbCard("warn", "", [self.b_cov_retry, self.b_cov_skip])
+        self.card_cov = ProbCard("warn", "", [self.b_cov_login, self.b_cov_retry, self.b_cov_skip])
         self.card_cov.hide()
         self._cov_only = None                            # 亮红那次点「现在发布」时发的是哪些(右键只发某个号的)
         self._nocover_once = False                       # 「这次不要封面」:只管下一次发布
@@ -4265,15 +4268,85 @@ class ApiTab(QWidget):
             QApplication.restoreOverrideCursor()
 
     def _cover_red(self, why: str, only, held: bool = False):
-        """封面传不上:卡片亮红,两个选择 —— 去罐头登好了接着发 / 这次不要封面直接发。不弹窗(用户 2026-11-03)。
+        """封面传不上:卡片亮红,提供「登录独立网页」「登好了接着发」「这次不要封面直接发」。不弹窗(用户 2026-11-03)。
         held = 这次因为它先没发(人点的「现在发布」)。"""
         # 只发某几条的:记文件,不记行号(登录的工夫里列表可能刷新过,行号会变)
         self._cov_only = None if only is None else {self.videos[i].path for i in only if 0 <= i < len(self.videos)}
-        self.card_cov.set(f"封面传不上:{why}。去创作罐头里把企鹅号登好,或者这次不要封面", "bad")
+        self.card_cov.set(f"封面传不上:{why}。点「登录独立网页…」扫一次码（全部号通用，不用开罐头），或者这次不要封面", "bad")
         self.card_cov.show()
         if held:
-            self.say(f"⚠ 封面传不上:{why}。这次先没发 —— 去创作罐头里登好企鹅号点「登好了,接着发」,"
+            self.say(f"⚠ 封面传不上:{why}。这次先没发 —— 点「登录独立网页…」扫一次码即可通用（或登好后点「登好了,接着发」），"
                      "或者点「这次不要封面,直接发」")
+
+    def _login_cover_and_retry(self):
+        if self.login_cover_web(self):
+            self.card_cov.hide()
+            if self._cov_only is not None or self.videos:
+                self.run_publish(self._cov_rows())
+
+    def login_cover_web(self, parent=None, fresh: bool = False) -> bool:
+        """登录独立传封面网页:打开专属 Edge 浏览器，扫任意一个企鹅号，16+ 个接口号全部通用，无需创作罐头。"""
+        from PySide6.QtCore import QThread
+        from PySide6.QtWidgets import QApplication, QProgressDialog
+        from qe import omcover, omlogin
+
+        parent = parent or self
+        try:
+            proc, port = omcover.launch_standalone_login(fresh=fresh)
+        except Exception as e:
+            QMessageBox.warning(parent, "登录独立传封面网页", f"浏览器打不开:{e}")
+            return False
+
+        res = {}
+
+        class _WaitCoverThread(QThread):
+            def run(self_):
+                res["r"] = omcover.wait_standalone_login(
+                    port, proc=proc, stopped=lambda: res.get("stop", False), timeout=600.0
+                )
+
+        t = _WaitCoverThread(self)
+        base_text = (
+            "已在刚打开的专属浏览器里打开企鹅号网页。\n"
+            "请用任意一个企鹅号扫码登录（所有 16+ 个接口号全部通用，之后完全不用开创作罐头）。\n"
+            "登录进后台后，软件会自动记住登录态并关掉这个浏览器窗口。"
+            + ("\n（已清空旧登录状态，请扫码登录新号）" if fresh else "")
+        )
+        omcover.LAST_LOGIN["detail"] = "正在等浏览器打开…"
+        dlg = QProgressDialog(base_text, "取消", 0, 0, parent)
+        dlg.setWindowTitle("登录独立传封面网页")
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+        dlg.setMinimumWidth(520)
+        dlg.canceled.connect(lambda: res.__setitem__("stop", True))
+        dlg.show()
+        t.start()
+        shown = ""
+        while not t.wait(200):
+            QApplication.processEvents()
+            cur = omcover.LAST_LOGIN.get("detail", "")
+            if cur != shown:
+                shown = cur
+                dlg.setLabelText(base_text + (f"\n\n现在:{cur}" if cur else ""))
+        dlg.close()
+        omlogin.close_browser(proc)
+        status, nick = res.get("r", ("停下了", ""))
+        if status != "已登录":
+            why = {"停下了": "已取消", "关闭了": "你关掉了浏览器窗口", "超时": "等待登录超时"}.get(status, status)
+            self.say(f"登录独立传封面网页:{why}")
+            return False
+        omcover.save_standalone_meta(nick)
+        self.card_cov.hide()
+        who = nick or "企鹅号"
+        self.say(f"✓ 独立传封面网页已登录（{who}），所有 16+ 个接口号通用，不用开创作罐头")
+        QMessageBox.information(
+            parent,
+            "登录成功",
+            f"独立传封面网页登录好了（{who}）！\n\n"
+            "以后发视频传封面会在后台静默自动完成，完全不用开创作罐头。\n"
+            "所有 16+ 个接口号全部通用。",
+        )
+        return True
 
     def _cov_rows(self):
         if self._cov_only is None:

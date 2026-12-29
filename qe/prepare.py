@@ -89,7 +89,8 @@ class Runner:
         self.shot_dir = shot_dir
         ports = find_ports()
         if not ports:
-            raise PrepError("没找到开着的创作罐头,先把创作罐头打开")
+            from .cdp import no_port_reason
+            raise PrepError(no_port_reason("没找到开着的创作罐头,先把创作罐头打开"))
         self.port = ports[0]
         self.page: Page | None = None
         self.account = ""

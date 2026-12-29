@@ -2525,6 +2525,17 @@ def _run_impl(
                 except Exception as e:
                     aplog.write("③改标题", f"改名失败：《{v.title}》—— {e}", level="WARN", account=v.account, day_iso=day_iso)
 
+        # 发布前预热传封面通道（独立网页或创作罐头），只在真实发布且需要传封面时执行，不拦截测试 mock
+        if str(st.get("api_cover") or "原样") != "不传" and "cover_upload_fn" not in deps:
+            try:
+                _cov_why = omcover.check()
+                if _cov_why:
+                    aplog.write("④发布", f"⚠ 封面通道暂不可用（{_cov_why}）；可去左下角「设置 → 登录传封面网页」扫码一次即可全部号通用。本次将继续发布（封面由平台自动截帧）", level="WARN", day_iso=day_iso)
+                    if on_progress:
+                        on_progress(f"⚠ 封面暂传不上（{_cov_why}），本次继续发布，建议稍后去设置里登录独立传封面网页")
+            except Exception:
+                pass
+
         stream_nicks = list(dict.fromkeys(v.account for v in trimmed_vs))
         pub = _StreamPublisher(
             st, rec, day_iso, accs_by_nick, stream_nicks, len(trimmed_vs), pub_dirs,

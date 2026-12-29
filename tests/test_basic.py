@@ -2968,7 +2968,7 @@ def test_cover_login(tmp: Path):
     real = (omapi.Client, T.ask, QMessageBox.information, QMessageBox.warning, autocover.pick, tab._cover_check)
     omapi.Client, T.ask = Fake, (lambda *a, **k: asked.append(a[2]) or True)
     QMessageBox.information = QMessageBox.warning = staticmethod(lambda *a, **k: 0)
-    autocover.pick = lambda p: str(img)
+    autocover.pick = lambda p, *a, **k: str(img)
     tab._cover_check = lambda: why["v"]
     try:
         tab.run_publish()
@@ -12733,6 +12733,75 @@ def test_unsure_auto_probe_and_republish(tmp: Path):
     rec.close()
 
 
+def test_standalone_cover_and_v187(tmp: Path):
+    print("[独立网页传封面(2026-12-29):专用目录优先/CDP断连自动重启/罐头兜底 + 创作罐头 1.8.7 提示]")
+    import json
+    from unittest import mock
+    from qe import cdp, omcover
+
+    # 1. cdp.no_port_reason 对 1.8.7 给出清晰提示
+    with mock.patch.object(cdp, "czgt_probe", return_value={
+        "running": True, "exe": r"E:\罐头\1.8.7\创作罐头.exe", "version": "1.8.7",
+        "v185_exe": r"E:\罐头\1.8.5\创作罐头.exe",
+    }):
+        msg = cdp.no_port_reason()
+        check("1.8.7" in msg and "1.8.5" in msg, f"1.8.7 提示应指明退回 1.8.5 -> {msg}")
+
+    with mock.patch.object(cdp, "czgt_probe", return_value={"running": False, "exe": "", "version": "", "v185_exe": ""}):
+        check(cdp.no_port_reason("默认") == "默认", "未运行罐头时返回默认提示")
+
+    # 2. omcover 独立网页传封面：优先独立网页、CDP 断连自动重启一次、掉登录自动兜底罐头
+    prof = tmp / "_cov_standalone"
+    prof.mkdir(parents=True, exist_ok=True)
+    img = tmp / "standalone_cov.jpg"
+    _img(img, 720, 1280)
+    with mock.patch.object(omcover, "standalone_profile_dir", return_value=str(prof)):
+        omcover.save_standalone_meta("小企鹅号")
+        inf = omcover.standalone_info()
+        check(inf["configured"] and inf["nick"] == "小企鹅号", f"保存并读回元信息 -> {inf}")
+
+        st_t = {"id": "st1", "url": "https://om.qq.com/main", "type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:9/st"}
+        cz_t = {"id": "cz1", "url": "https://om.qq.com/main", "type": "webview", "webSocketDebuggerUrl": "ws://127.0.0.1:9/cz"}
+        restarts = []
+        state = {"flaky_once": True, "st_expired": False}
+
+        class FakeP:
+            def __init__(self, t, timeout=20):
+                self.t = t
+
+            def ev(self, js, timeout=20):
+                if self.t["id"] == "st1":
+                    if state["flaky_once"] and "ArchacaleUploadViaFile" in js:
+                        state["flaky_once"] = False
+                        raise omcover.CdpError("socket dropped")
+                    if state["st_expired"]:
+                        return "200 <!DOCTYPE html>"
+                if "article/list" in js:
+                    return json.dumps({"response": {"code": 0}})
+                if "usernameText" in js:
+                    return "小企鹅号"
+                tag = "st_ok" if self.t["id"] == "st1" else "cz_ok"
+                return "200 " + json.dumps({"code": 0, "data": {"url": {"url": f"https://inews.gtimg.com/om_bt/{tag}/0"}}})
+
+            def close(self):
+                pass
+
+        def fake_st(restart=False):
+            restarts.append(restart)
+            return [st_t]
+
+        with mock.patch.object(omcover, "_standalone_targets", side_effect=fake_st), \
+             mock.patch.object(omcover, "_czgt_targets", return_value=[cz_t]), \
+             mock.patch.object(omcover, "Page", FakeP):
+            d = omcover.check_detail()
+            check(d["ok"] and d["source"] == "standalone", f"优先走独立网页 -> {d}")
+            u1 = omcover.upload(str(img))
+            check(u1.endswith("/st_ok/0") and restarts[-2:] == [False, True], f"CDP 断连自动重启重试成功 -> {u1}, {restarts}")
+            state["st_expired"] = True
+            u2 = omcover.upload(str(img))
+            check(u2.endswith("/cz_ok/0"), f"独立网页过期时自动兜底创作罐头 -> {u2}")
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -12871,6 +12940,7 @@ if __name__ == "__main__":
     test_short_title_dup_rename_and_manual(tmp)
     test_clean_vert_and_casual_leftovers(tmp)
     test_unsure_auto_probe_and_republish(tmp)
+    test_standalone_cover_and_v187(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

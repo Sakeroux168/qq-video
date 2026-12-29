@@ -486,7 +486,7 @@ def open_in_czgt(nick: str, title: str, day: str = "", find_ports_fn=None, targe
 
     ports = find_ports_fn()
     if not ports:
-        raise RuntimeError("没找到开着的创作罐头,先把创作罐头打开")
+        raise RuntimeError(cdp.no_port_reason("没找到开着的创作罐头,先把创作罐头打开"))
     port = ports[0]
     bring_fn()
 
