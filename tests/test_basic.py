@@ -12802,6 +12802,74 @@ def test_standalone_cover_and_v187(tmp: Path):
             check(u2.endswith("/cz_ok/0"), f"独立网页过期时自动兜底创作罐头 -> {u2}")
 
 
+def test_eduweb_standalone(tmp: Path):
+    print("[教育号独立 Edge 网页(2026-12-29):隔离目录/防串号/极速直发免罐头/查状态免罐头/兼任接口号传封面]")
+    import json
+    from unittest import mock
+    from qe import cdp, edu_direct, eduweb, omcover, verify
+
+    fake_data = tmp / "eduweb_data"
+    fake_data.mkdir(parents=True, exist_ok=True)
+    img = tmp / "edu_cov_share.jpg"
+    _img(img, 720, 1280)
+
+    with mock.patch("qe.omlogin.data_dir", return_value=fake_data), \
+         mock.patch("qe.config.data_dir", return_value=fake_data):
+        check(not eduweb.has_profile("家长研习空间"), "未登录前 has_profile 为 False")
+        eduweb.save_meta("家长研习空间", "家长研习空间")
+        check(eduweb.has_profile("家长研习空间"), "保存后 has_profile 为 True")
+        check("家长研习空间" in eduweb.configured_accounts(), f"configured_accounts 扫描到教育号 -> {eduweb.configured_accounts()}")
+
+        # 1. poll_login 防串号拦截
+        st_page = {"id": "p1", "url": "https://om.qq.com/main", "type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:9/e"}
+        who_box = {"name": "家长小天地"}
+
+        class FakeLoginPage:
+            def __init__(self, t, timeout=20):
+                self.t = t
+
+            def ev(self, js, timeout=20):
+                if "article/list" in js:
+                    return json.dumps({"response": {"code": 0}})
+                if "usernameText" in js:
+                    return who_box["name"]
+                return "200 " + json.dumps({"code": 0, "data": {"url": {"url": "https://inews.gtimg.com/om_bt/edu_shared/0"}}})
+
+            def close(self):
+                pass
+
+        with mock.patch.object(eduweb, "_port_pages", return_value=[st_page]), \
+             mock.patch.object(eduweb, "Page", FakeLoginPage):
+            st_mix, got_mix = eduweb.poll_login("家长研习空间", 9999)
+            check(st_mix == "串号" and got_mix == "家长小天地", f"扫错成另一个教育号被精准拦截 -> {(st_mix, got_mix)}")
+            who_box["name"] = "家长研习空间"
+            st_ok, got_ok = eduweb.poll_login("家长研习空间", 9999)
+            check(st_ok == "已登录" and got_ok == "家长研习空间", f"扫对号放行 -> {(st_ok, got_ok)}")
+
+        # 2. edu_direct.find_edu_target 没开创作罐头时优先走独立网页
+        fake_st_target = dict(st_page, _standalone=True, _account="家长研习空间", _port=9999)
+        with mock.patch.object(cdp, "find_ports", return_value=[]), \
+             mock.patch.object(eduweb, "find_target", return_value=fake_st_target):
+            got_t = edu_direct.find_edu_target("家长研习空间")
+            check(got_t.get("_standalone") is True and got_t.get("_account") == "家长研习空间", f"edu_direct 无需罐头拿到独立网页 -> {got_t}")
+
+        # 3. verify._find_web_tab 没开创作罐头也能查到独立网页
+        with mock.patch.object(cdp, "find_ports", return_value=[]), \
+             mock.patch.object(eduweb, "find_target", return_value=fake_st_target):
+            vt = verify._find_web_tab("家长研习空间")
+            check(vt is not None and vt.get("_standalone") is True, f"verify 查状态无需罐头 -> {vt}")
+
+        # 4. omcover 没单独登 _封面专用 也没开罐头时，自动复用教育号独立网页给 16+ 接口号传封面
+        with mock.patch.object(omcover, "has_standalone_profile", return_value=False), \
+             mock.patch.object(omcover, "_czgt_targets", return_value=[]), \
+             mock.patch.object(eduweb, "any_standalone_targets", return_value=[fake_st_target]), \
+             mock.patch.object(omcover, "Page", FakeLoginPage):
+            cd = omcover.check_detail()
+            check(cd["ok"] and cd["source"] == "eduweb", f"omcover 自动共享教育号独立网页 -> {cd}")
+            u = omcover.upload(str(img))
+            check(u.endswith("/edu_shared/0"), f"接口号通过教育号独立网页成功传封面 -> {u}")
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -12941,6 +13009,7 @@ if __name__ == "__main__":
     test_clean_vert_and_casual_leftovers(tmp)
     test_unsure_auto_probe_and_republish(tmp)
     test_standalone_cover_and_v187(tmp)
+    test_eduweb_standalone(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

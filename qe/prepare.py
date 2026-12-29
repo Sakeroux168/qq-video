@@ -88,10 +88,13 @@ class Runner:
         self.stopped = stopped
         self.shot_dir = shot_dir
         ports = find_ports()
-        if not ports:
+        from . import eduweb
+        self._has_eduweb = eduweb.has_any_profile()
+        if not ports and not self._has_eduweb:
             from .cdp import no_port_reason
-            raise PrepError(no_port_reason("没找到开着的创作罐头,先把创作罐头打开"))
-        self.port = ports[0]
+            raise PrepError(no_port_reason("没找到开着的创作罐头,先把创作罐头打开（或点「登录教育网页…」扫码用独立网页）"))
+        self.port = ports[0] if ports else 0
+        self._standalone = False
         self.page: Page | None = None
         self.account = ""
         self._covers_set: set[str] = set()               # 本轮由软件亲手设好封面的视频标题(防被企鹅号第1条自动封面误判跳过)
@@ -107,12 +110,13 @@ class Runner:
     # ---------------- 罐头最小化了任务不动(用户 2026-10-19) ----------------
     def awake(self, force: bool = False):
         """A:罐头被最小化 → 悄悄恢复成普通窗口(不抢焦点、放最后面);B:叫这个页面别「省电」(当成一直在前台)。
-        最多 3 秒做一次;等东西的时候一直调。"""
+        最多 3 秒做一次;等东西的时候一直调。独立网页模式下无需碰创作罐头窗口。"""
         now = time.time()
         if not force and now - self._awake_at < 3:
             return
         self._awake_at = now
-        self._unmin()
+        if not getattr(self, "_standalone", False):
+            self._unmin()
         if self.page:
             for method, params in (("Emulation.setFocusEmulationEnabled", {"enabled": True}),
                                    ("Page.setWebLifecycleState", {"state": "active"})):
@@ -190,8 +194,36 @@ class Runner:
         return out
 
     def open_account(self, name: str) -> None:
-        """在罐头里点开这个号(已经开着就切过去),拿到它那个看得见的企鹅号页面。"""
+        """打开这个号的企鹅号页面：优先用独立 Edge 网页（无需创作罐头），否则回退到创作罐头。"""
         self._chk()
+        from . import eduweb
+        if eduweb.has_profile(name):
+            t = eduweb.open_visible(name, url="https://om.qq.com/main")
+            if t is not None:
+                pg = None
+                try:
+                    pg = Page(t, timeout=15)
+                    if eduweb._logged_in(pg):
+                        if self.page:
+                            self.page.close()
+                        self.page = pg
+                        pg = None
+                        self.account = name
+                        self._standalone = True
+                        self.log(f"已打开「{name}」独立 Edge 网页（无需创作罐头）")
+                        self.awake(force=True)
+                        return
+                except CdpError:
+                    pass
+                finally:
+                    if pg:
+                        pg.close()
+            if not self.port:
+                raise PrepError(f"「{name}」的独立网页登录过期了，请点教育页上方「登录教育网页…」重新扫一次码")
+        if not self.port:
+            from .cdp import no_port_reason
+            raise PrepError(no_port_reason(f"「{name}」尚未登录独立网页，也没找到开着的创作罐头"))
+        self._standalone = False
         self.awake(force=True)
         home = self._home()
         try:

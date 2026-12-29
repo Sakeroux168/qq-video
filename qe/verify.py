@@ -270,9 +270,17 @@ def _web_flag(a: dict, cl) -> str:
 
 
 def _find_web_tab(nick: str) -> dict | None:
-    """在创作罐头当前打开的网页里找 nick 对应的企鹅号页面。"""
+    """找 nick 对应的企鹅号页面：优先独立 Edge 网页（教育号），再兜底创作罐头。"""
     if not nick:
         return None
+    try:
+        from . import eduweb
+        if eduweb.has_profile(nick):
+            st_t = eduweb.find_target(nick, headless=True, verify_login=True)
+            if st_t is not None:
+                return st_t
+    except Exception:
+        pass
     try:
         from . import cdp
         ports = cdp.find_ports()
@@ -341,7 +349,7 @@ def _open_web_tab(nick: str) -> dict | None:
 def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_pages: int = 200,
                 include_pending: bool = True, open_if_needed: bool = False,
                 include_extra: bool = False) -> list[dict] | None:
-    """若创作罐头里正登着 nick 的企鹅号页面,直接只读 /marticle/article/list 拿实时列表(没有接口 1~2 小时延迟);找不到返回 None。
+    """若独立网页或创作罐头里正登着 nick 的企鹅号页面,直接只读 /marticle/article/list 拿实时列表(没有接口 1~2 小时延迟);找不到返回 None。
     2026-12-03: 严格按「已发布」(category=published) 查指定日期实发；
     include_pending=True 时再补读少量 category=processing(加工中) 与 category=auditing(审核中) 与 schedule(定时发布)；
     2026-12-09: open_if_needed=True 时若罐头里还没点开这个号会自动顺手点开；
@@ -349,11 +357,12 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
     if not nick:
         return None
     try:
-        from . import cdp
+        from . import cdp, eduweb
+        has_edu = eduweb.has_profile(nick)
         ports = cdp.find_ports()
     except Exception:
         return None
-    if not ports:
+    if not ports and not has_edu:
         return None
     import json
     pick_t = _open_web_tab(nick) if open_if_needed else _find_web_tab(nick)

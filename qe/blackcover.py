@@ -485,34 +485,39 @@ def open_in_czgt(nick: str, title: str, day: str = "", find_ports_fn=None, targe
     sleep_fn = sleep_fn or time.sleep
 
     ports = find_ports_fn()
-    if not ports:
-        raise RuntimeError(cdp.no_port_reason("没找到开着的创作罐头,先把创作罐头打开"))
-    port = ports[0]
-    bring_fn()
-
-    # 先看罐头顶部页签有没有开着这个号:有就直接点激活;没有才从首页卡片点开(不碰 w=0 的预加载隐藏页)
-    home_t = next((t for t in targets_fn(port) if "czgts.cn" in (t.get("url") or "") and t.get("type") == "page"), None)
-    if home_t:
-        home = page_cls(home_t, timeout=10)
-        try:
-            r = _home_click_account(home, nick, sleep_fn)
-        finally:
-            home.close()
-        if r not in ("ok", "tab"):
-            raise RuntimeError(f"罐头里找不到「{nick}」这个号")
-        sleep_fn(0.4 if r == "tab" else 0.8)
-
     target = None
-    end = time.time() + 25
-    while time.time() < end:
-        matches = _find_om_targets(port, nick, targets_fn, page_cls)
-        vis_hits = [m for m in matches if m[2]]
-        if vis_hits:
-            target = vis_hits[0][1]
-            break
-        sleep_fn(0.8)
-    if not target:
-        raise RuntimeError(f"罐头里点了「{nick}」,但没看到它的企鹅号页面(是不是掉登录了?)")
+    if not ports:
+        from . import eduweb
+        if eduweb.has_profile(nick):
+            target = eduweb.open_visible(nick, url="https://om.qq.com/main/management/articleManage")
+        if not target:
+            raise RuntimeError(cdp.no_port_reason("没找到开着的创作罐头,先把创作罐头打开"))
+    if target is None:
+        port = ports[0]
+        bring_fn()
+
+        # 先看罐头顶部页签有没有开着这个号:有就直接点激活;没有才从首页卡片点开(不碰 w=0 的预加载隐藏页)
+        home_t = next((t for t in targets_fn(port) if "czgts.cn" in (t.get("url") or "") and t.get("type") == "page"), None)
+        if home_t:
+            home = page_cls(home_t, timeout=10)
+            try:
+                r = _home_click_account(home, nick, sleep_fn)
+            finally:
+                home.close()
+            if r not in ("ok", "tab"):
+                raise RuntimeError(f"罐头里找不到「{nick}」这个号")
+            sleep_fn(0.4 if r == "tab" else 0.8)
+
+        end = time.time() + 25
+        while time.time() < end:
+            matches = _find_om_targets(port, nick, targets_fn, page_cls)
+            vis_hits = [m for m in matches if m[2]]
+            if vis_hits:
+                target = vis_hits[0][1]
+                break
+            sleep_fn(0.8)
+        if not target:
+            raise RuntimeError(f"罐头里点了「{nick}」,但没看到它的企鹅号页面(是不是掉登录了?)")
 
     pg = page_cls(target, timeout=15)
     try:

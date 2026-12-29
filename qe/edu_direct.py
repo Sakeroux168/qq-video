@@ -100,11 +100,23 @@ def crop_four_covers(v, is_horiz: bool = False) -> dict[str, tuple[bytes, dict]]
     return out
 
 
-def find_edu_target(account: str) -> dict:
-    """在创作罐头里找到这个教育号已登录的 om.qq.com 页面（只认非登录页且昵称对得上的）。"""
+def find_edu_target(account: str, restart: bool = False) -> dict:
+    """找到这个教育号已登录的 om.qq.com 页面：
+    1. 优先使用软件自带的独立 Edge 网页（后台静默，彻底摆脱创作罐头）；
+    2. 兜底使用创作罐头里已登录的 om.qq.com 页面（只认非登录页且昵称对得上的）。"""
+    from . import eduweb
+    had_standalone = eduweb.has_profile(account)
+    if had_standalone:
+        st_t = eduweb.find_target(account, headless=True, restart=restart, verify_login=True)
+        if st_t is not None:
+            return st_t
+
     ports = cdp.find_ports()
     if not ports:
-        raise DirectError(cdp.no_port_reason("没检测到创作罐头（请先打开创作罐头并登录教育号）"), fatal=True)
+        if had_standalone:
+            raise DirectError(f"「{account}」的独立网页登录过期了，请点教育页上方「登录教育网页…」重新扫一次码", fatal=True)
+        base = cdp.no_port_reason(f"「{account}」尚未登录独立网页，也未检测到创作罐头")
+        raise DirectError(f"{base}\n\n建议直接点教育页上方「登录教育网页…」给「{account}」扫一次码，以后彻底不用开创作罐头。", fatal=True)
     found_any_om = False
     for port in ports:
         try:
@@ -129,9 +141,11 @@ def find_edu_target(account: str) -> dict:
                     pg.close()
             if who and (who == account or account in who or who in account):
                 return t
+    if had_standalone:
+        raise DirectError(f"「{account}」的独立网页登录过期了，且创作罐头里也未登录该号，请点「登录教育网页…」重新扫码", fatal=True)
     if not found_any_om:
-        raise DirectError(f"创作罐头里没打开「{account}」的企鹅号页面，请先在罐头里打开并登录", fatal=True)
-    raise DirectError(f"创作罐头里找不到已登录的「{account}」（可能掉登录了，请先在罐头里登录这个号）", fatal=True)
+        raise DirectError(f"「{account}」尚未登录独立网页，创作罐头里也没打开它的企鹅号页面（点「登录教育网页…」扫一次码即可）", fatal=True)
+    raise DirectError(f"找不到已登录的「{account}」（可能掉登录了，请点「登录教育网页…」或在罐头里重新登录）", fatal=True)
 
 
 def upload_four_covers(page: cdp.Page, crops: dict[str, tuple[bytes, dict]], is_horiz: bool = False) -> dict[str, str]:
@@ -592,8 +606,11 @@ def run_batch(
         unmin_fn = _unmin
 
     told_min = [False]
+    is_standalone = [False]
 
     def _wake_czgt():
+        if is_standalone[0]:
+            return
         try:
             if unmin_fn() and not told_min[0]:
                 told_min[0] = True
@@ -601,24 +618,31 @@ def run_batch(
         except Exception:
             pass
 
-    _wake_czgt()
     target = find_target_fn(account)
+    is_standalone[0] = bool(isinstance(target, dict) and target.get("_standalone"))
+    _wake_czgt()
     page_box = [open_page_fn(target)]
 
     def _reconnect_page():
-        """在 cdp_lock 内部调用：关闭失效的调试口连接，悄悄唤醒罐头并重新找到页面建立新连接。"""
+        """在 cdp_lock 内部调用：关闭失效的调试口连接，悄悄唤醒罐头（或重启独立无头 Edge）并重新建立连接。"""
         _wake_czgt()
         try:
             page_box[0].close()
         except Exception:
             pass
-        new_t = find_target_fn(account)
+        if is_standalone[0] and find_target_fn is find_edu_target:
+            new_t = find_edu_target(account, restart=True)
+        else:
+            new_t = find_target_fn(account)
+        is_standalone[0] = bool(isinstance(new_t, dict) and new_t.get("_standalone"))
         page_box[0] = open_page_fn(new_t)
-        log(f"  ↻ 创作罐头调试口已自动重连（「{account}」）")
+        via = "独立网页" if is_standalone[0] else "创作罐头"
+        log(f"  ↻ {via}调试口已自动重连（「{account}」）")
         return page_box[0]
 
     mode_cn = {"draft": "存草稿", "publish": "立即发布", "schedule": f"定时发布({sched_at})"}[mode]
-    log(f"「{account}」极速模式开始{mode_cn}（共 {len(videos)} 条，大文件优先 + 网页 Vup 原装通道）…")
+    via_cn = "独立网页后台静默" if is_standalone[0] else "创作罐头网页"
+    log(f"「{account}」极速模式开始{mode_cn}（共 {len(videos)} 条，{via_cn} + 大文件优先 + 网页 Vup 原装通道）…")
 
     # 按文件大小从大到小排队，防止最后一条大视频独自拖尾干等；结果按原顺序返回
     def _sz(v):

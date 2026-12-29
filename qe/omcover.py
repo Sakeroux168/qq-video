@@ -382,10 +382,21 @@ def _failure_hint() -> str:
     return ""
 
 
+def _edu_fallback_targets(restart: bool = False) -> list[dict]:
+    """如果用户已经登录了教育号独立网页，也可以顺带复用它给 16+ 个接口号传封面（省去多扫一次码）。"""
+    try:
+        from . import eduweb
+        if eduweb.has_any_profile():
+            return eduweb.any_standalone_targets(restart=restart)
+    except Exception:
+        pass
+    return []
+
+
 def check_detail() -> dict:
-    """详细检查传封面通道（只读）。返回 {"ok": bool, "source": "standalone"|"czgt"|"", "nick": str, "reason": str, "hint": str}。"""
+    """详细检查传封面通道（只读）。返回 {"ok": bool, "source": "standalone"|"eduweb"|"czgt"|"", "nick": str, "reason": str, "hint": str}。"""
     had_standalone = has_standalone_profile()
-    # 1. 优先查独立网页
+    # 1. 优先查独立传封面网页
     if had_standalone:
         for attempt in range(2):
             ts = _standalone_targets(restart=(attempt == 1))
@@ -404,7 +415,19 @@ def check_detail() -> dict:
                     p.close()
             if ts:
                 break                                     # 页面连通了但确实未登录，无需重启再试
-    # 2. 兜底查创作罐头
+    # 2. 顺带复用已登录的教育号独立网页
+    for t in _edu_fallback_targets(restart=False):
+        try:
+            p = Page(t, timeout=10)
+        except (CdpError, OSError):
+            continue
+        try:
+            if _logged_in(p):
+                nick = _read_nick(p) or str(t.get("_account") or "")
+                return {"ok": True, "source": "eduweb", "nick": nick, "reason": "", "hint": ""}
+        finally:
+            p.close()
+    # 3. 兜底查创作罐头
     cz_ts = _czgt_targets()
     for t in cz_ts:
         try:
@@ -490,7 +513,21 @@ def upload(img: str) -> str:
                         if url2:
                             return url2
                         last_err = err2 or last_err
-        # 2. 兜底创作罐头
+        # 2. 顺带复用已登录的教育号独立网页（CDP 断连自动重启一次重试）
+        edu_ts = _edu_fallback_targets(restart=False)
+        if edu_ts:
+            url, err, had_cdp = _upload_via_targets(edu_ts, js)
+            if url:
+                return url
+            last_err = err or last_err
+            if had_cdp:
+                edu_ts2 = _edu_fallback_targets(restart=True)
+                if edu_ts2:
+                    url2, err2, _ = _upload_via_targets(edu_ts2, js)
+                    if url2:
+                        return url2
+                    last_err = err2 or last_err
+        # 3. 兜底创作罐头
         cz_ts = _czgt_targets()
         if cz_ts:
             url, err, _ = _upload_via_targets(cz_ts, js)

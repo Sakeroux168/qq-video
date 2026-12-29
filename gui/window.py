@@ -843,7 +843,11 @@ class MainWindow(QMainWindow):
         tools.addWidget(help_dot("自动点发布"))
         v.addLayout(tools)
         v.addWidget(sp, 1)
-        for b in (self.b_open, self.b_move, self.b_find):  # 次要的放上面一行右边;「标成已发」「预览封面」在列表右键里
+        self.b_eduweb = QPushButton("登录教育网页…")
+        self.b_eduweb.setObjectName("pill")
+        self.b_eduweb.setToolTip("给每个教育号扫码登录独立 Edge 网页（扫一次长期有效），极速直发/定时发/摆稿/查状态彻底不用开创作罐头")
+        self.b_eduweb.clicked.connect(lambda: self.manage_edu_web(self))
+        for b in (self.b_eduweb, self.b_open, self.b_move, self.b_find):  # 次要的放上面一行右边;「标成已发」「预览封面」在列表右键里
             self._top.addWidget(b)
         self.b_manual.hide()
         self.b_preview.hide()
@@ -4319,6 +4323,33 @@ class MainWindow(QMainWindow):
         k_edu_fast = _QCB_EDU("极速直发（0.1 秒本地裁 4 图 + 直调网页接口，0 弹窗/防推荐封面覆盖；出问题取消勾选退回网页点按钮）")
         k_edu_fast.setChecked(bool(self.st.get("edu_fast_direct", True)))
         f.addRow("发布模式", k_edu_fast)
+        from qe import eduweb as _EDUWEB
+        w_eduweb = QWidget()
+        h_eduweb = QHBoxLayout(w_eduweb)
+        h_eduweb.setContentsMargins(0, 0, 0, 0)
+        h_eduweb.setSpacing(8)
+        lab_eduweb = QLabel()
+        b_eduweb_mgr = QPushButton("管理教育网页登录…")
+
+        def _refresh_eduweb_sum():
+            names = self._edu_account_names()
+            n_ok = sum(1 for nm in names if _EDUWEB.has_profile(nm))
+            tcur = _tok()
+            if names and n_ok == len(names):
+                lab_eduweb.setText(f"✓ 全部 {n_ok}/{len(names)} 个教育号已登录独立网页（不用开罐头）")
+                lab_eduweb.setStyleSheet(f"color:{tcur['ok']}; font-size:12px;")
+            elif n_ok > 0:
+                lab_eduweb.setText(f"已登录 {n_ok}/{len(names)} 个教育号（其余仍可扫码加入独立网页）")
+                lab_eduweb.setStyleSheet(f"color:{tcur['warn']}; font-size:12px;")
+            else:
+                lab_eduweb.setText(f"未登录（共 {len(names)} 个教育号，各扫一次码彻底脱离创作罐头）")
+                lab_eduweb.setStyleSheet(f"color:{tcur['mu']}; font-size:12px;")
+
+        b_eduweb_mgr.clicked.connect(lambda: (self.manage_edu_web(d), _refresh_eduweb_sum()))
+        _refresh_eduweb_sum()
+        h_eduweb.addWidget(lab_eduweb, 1)
+        h_eduweb.addWidget(b_eduweb_mgr)
+        f.addRow("独立网页登录", w_eduweb)
         outer.addWidget(g1)
 
         from PySide6.QtWidgets import QCheckBox
@@ -4422,7 +4453,12 @@ class MainWindow(QMainWindow):
                 b_covweb_test.setText("测一下")
             _refresh_covweb()
             if r.get("ok"):
-                src_txt = "独立网页（后台静默，不用开罐头）" if r.get("source") == "standalone" else "创作罐头兜底"
+                src_map = {
+                    "standalone": "独立传封面网页（后台静默，不用开罐头）",
+                    "eduweb": "教育号独立网页共享（后台静默，不用开罐头）",
+                    "czgt": "创作罐头兜底",
+                }
+                src_txt = src_map.get(r.get("source") or "", "独立网页")
                 who = f"（{r['nick']}）" if r.get("nick") else ""
                 QMessageBox.information(d, "传封面通道检测", f"✓ 传封面正常！\n\n当前通道：{src_txt}{who}\n所有 16+ 个接口号都能正常带封面发布。")
             else:
@@ -4927,8 +4963,211 @@ class MainWindow(QMainWindow):
             self._shared_sync_timer.stop()
         if hasattr(self, "ai_hub"):
             self.ai_hub.shutdown()
-        from qe import omcover, sharedsync
+        from qe import eduweb, omcover, sharedsync
+        eduweb.shutdown_all()
         omcover.shutdown_standalone()
         sharedsync.release_all_held()
         lansync.stop()
         super().closeEvent(e)
+
+    # ---------------- 教育号独立 Edge 网页登录管理（2026-12-29） ----------------
+    def _edu_account_names(self) -> list[str]:
+        from qe import plan as P
+        names = [str(a.get("name") or "").strip() for a in (self.st.get("accounts") or []) if not a.get("dir") and a.get("name")]
+        for g in P.plan(self.st):
+            if g.get("cat") in P.CZGT_CATS:
+                for n in (g.get("accounts") or {}):
+                    if n and n not in names:
+                        names.append(n)
+        return names
+
+    def login_edu_web(self, account: str, parent=None, fresh: bool = False) -> bool:
+        """为单个教育号扫码登录专属独立 Edge 网页（含防串号保护）。"""
+        from PySide6.QtCore import QThread
+        from PySide6.QtWidgets import QApplication, QProgressDialog
+        from qe import eduweb, omlogin
+
+        parent = parent or self
+        try:
+            proc, port = eduweb.launch_login(account, fresh=fresh)
+        except Exception as e:
+            QMessageBox.warning(parent, f"登录「{account}」", f"浏览器打不开:{e}")
+            return False
+
+        res = {}
+
+        class _WaitEduLogin(QThread):
+            def run(self_):
+                res["r"] = eduweb.wait_login(
+                    account, port, proc=proc, stopped=lambda: res.get("stop", False), timeout=600.0
+                )
+
+        t = _WaitEduLogin(self)
+        base_text = (
+            f"已打开「{account}」的专属浏览器。\n"
+            f"请用「{account}」对应的微信/QQ 扫码登录企鹅号后台（登录成功后会自动记住并关闭浏览器）。"
+            + ("\n（已清空该号旧登录态，请重新扫码）" if fresh else "")
+        )
+        eduweb.LAST_LOGIN["detail"] = "正在等浏览器打开…"
+        dlg = QProgressDialog(base_text, "取消", 0, 0, parent)
+        dlg.setWindowTitle(f"登录教育网页 · {account}")
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+        dlg.setMinimumWidth(520)
+        dlg.canceled.connect(lambda: res.__setitem__("stop", True))
+        dlg.show()
+        t.start()
+        shown = ""
+        while not t.wait(200):
+            QApplication.processEvents()
+            cur = eduweb.LAST_LOGIN.get("detail", "")
+            if cur != shown:
+                shown = cur
+                dlg.setLabelText(base_text + (f"\n\n现在:{cur}" if cur else ""))
+        dlg.close()
+        omlogin.close_browser(proc)
+
+        status, nick = res.get("r", ("停下了", ""))
+        if status == "串号":
+            eduweb.clear_login(account)
+            QMessageBox.warning(
+                parent,
+                "扫错号了（已拦截）",
+                f"你要登录的是「{account}」，但刚才扫码登进去了「{nick}」！\n\n"
+                "为防止两个教育号发串，软件已自动清掉刚才的登录态。\n"
+                f"请重新点「扫码登录…」，用「{account}」的号再扫一次。",
+            )
+            return False
+        if status != "已登录":
+            why = {"停下了": "已取消", "关闭了": "你关掉了浏览器窗口", "超时": "等待登录超时"}.get(status, status)
+            self.say(f"登录教育网页「{account}」:{why}")
+            return False
+        eduweb.save_meta(account, nick or account)
+        self.say(f"✓ 教育号「{account}」独立网页登录成功（彻底不用开创作罐头，同时可兼任 16+ 接口号传封面）")
+        QMessageBox.information(
+            parent,
+            "登录成功",
+            f"「{account}」独立网页登录好了！\n\n"
+            "以后极速直发、定时发布、手动摆稿、查状态全部自动走独立网页，彻底不用开创作罐头。\n"
+            "同时它也能顺带给 16+ 个接口号传封面。",
+        )
+        return True
+
+    def manage_edu_web(self, parent=None):
+        """教育号独立 Edge 网页管理弹窗：一键扫码登录、打开网页后台、检测登录态。"""
+        from PySide6.QtWidgets import QApplication, QFrame
+        from qe import eduweb
+
+        parent = parent or self
+        names = self._edu_account_names()
+        if not names:
+            QMessageBox.information(parent, "登录教育网页", "还没有配置教育号，请先在「设置 → 账号管理」里添加教育号。")
+            return
+
+        t = _tok()
+        dlg = QDialog(parent)
+        dlg.setWindowTitle("教育号独立网页登录（告别创作罐头）")
+        dlg.setMinimumWidth(580)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(10)
+
+        head = QLabel(
+            "每个教育号各自扫码登录一次，长期记住登录态。以后极速直发、定时发、摆稿、查状态全部用软件自带独立 Edge 完成，"
+            "彻底不用开创作罐头（顺带还能给 16+ 个接口号传封面）。"
+        )
+        head.setWordWrap(True)
+        head.setStyleSheet(f"color:{t['mu']}; font-size:12px;")
+        lay.addWidget(head)
+
+        row_refreshers = []
+
+        for acc in names:
+            card = QFrame()
+            card.setStyleSheet(
+                f"QFrame {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:10px; }}"
+            )
+            hl = QHBoxLayout(card)
+            hl.setContentsMargins(12, 10, 12, 10)
+            hl.setSpacing(10)
+
+            left = QVBoxLayout()
+            left.setSpacing(2)
+            lb_name = QLabel(acc)
+            lb_name.setStyleSheet(f"color:{t['fg']}; font-size:13px; font-weight:600; border:none; background:transparent;")
+            lb_st = QLabel()
+            lb_st.setStyleSheet(f"color:{t['mu']}; font-size:12px; border:none; background:transparent;")
+            left.addWidget(lb_name)
+            left.addWidget(lb_st)
+            hl.addLayout(left, 1)
+
+            b_login = QPushButton()
+            b_login.setObjectName("primary")
+            b_open = QPushButton("打开网页")
+            b_open.setToolTip(f"弹出「{acc}」的专属 Edge 窗口直接看企鹅号后台（看作品、草稿或手动删稿）")
+            b_test = QPushButton("测一下")
+            b_test.setToolTip("后台静默检测登录态有没有过期，不发任何视频")
+
+            def _make_handlers(a_name=acc, s_lb=lb_st, btn_l=b_login, btn_o=b_open, btn_t=b_test):
+                def _refresh():
+                    inf = eduweb.account_info(a_name)
+                    if inf.get("configured"):
+                        s_lb.setText("✓ 已登录（独立网页 · 后台静默可用）")
+                        s_lb.setStyleSheet(f"color:{t['ok']}; font-size:12px; border:none; background:transparent;")
+                        btn_l.setText("重新扫码…")
+                        btn_o.setEnabled(True)
+                    else:
+                        s_lb.setText("未登录（点右侧「扫码登录…」扫一次码即可）")
+                        s_lb.setStyleSheet(f"color:{t['mu']}; font-size:12px; border:none; background:transparent;")
+                        btn_l.setText("扫码登录…")
+                        btn_o.setEnabled(False)
+
+                def _do_login():
+                    fresh = eduweb.has_profile(a_name)
+                    if self.login_edu_web(a_name, parent=dlg, fresh=fresh):
+                        _refresh()
+
+                def _do_open():
+                    btn_o.setEnabled(False)
+                    QApplication.processEvents()
+                    try:
+                        res = eduweb.open_visible(a_name, url="https://om.qq.com/main")
+                        if not res:
+                            QMessageBox.warning(dlg, "打开网页", f"打不开「{a_name}」的浏览器，请确认电脑已安装 Edge。")
+                    finally:
+                        btn_o.setEnabled(eduweb.has_profile(a_name))
+
+                def _do_test():
+                    btn_t.setEnabled(False)
+                    btn_t.setText("检测中…")
+                    QApplication.processEvents()
+                    try:
+                        r = eduweb.check_account(a_name)
+                    except Exception as ex:
+                        r = {"ok": False, "nick": "", "reason": str(ex)}
+                    finally:
+                        btn_t.setEnabled(True)
+                        btn_t.setText("测一下")
+                    _refresh()
+                    if r.get("ok"):
+                        QMessageBox.information(dlg, "登录状态正常", f"✓ 「{a_name}」独立网页在线，可直接极速直发、定时发、摆稿、查状态！")
+                    else:
+                        QMessageBox.warning(dlg, "需要重新登录", f"「{a_name}」当前不可用：\n{r.get('reason') or '未登录'}")
+
+                btn_l.clicked.connect(_do_login)
+                btn_o.clicked.connect(_do_open)
+                btn_t.clicked.connect(_do_test)
+                _refresh()
+                return _refresh
+
+            row_refreshers.append(_make_handlers())
+            hl.addWidget(b_login)
+            hl.addWidget(b_open)
+            hl.addWidget(b_test)
+            lay.addWidget(card)
+
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.exec()
