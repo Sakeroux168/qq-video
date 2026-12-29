@@ -137,6 +137,15 @@ def _sync_acc_changed():
 
 
 def _save_file(p, accs: list[dict]):
+    # 写之前若旧文件账号数多于新列表（或尚无备份），自动留一份 .bak，防止误覆盖丢钥匙
+    try:
+        if p.is_file():
+            old = json.loads(p.read_text("utf-8-sig"))
+            bak = p.with_name(p.name + ".bak")
+            if isinstance(old, list) and len(old) > 0 and (len(old) > len(accs) or not bak.is_file()):
+                bak.write_text(p.read_text("utf-8-sig"), "utf-8")
+    except Exception:
+        pass
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(accs, ensure_ascii=False, indent=1), "utf-8")
     os.replace(tmp, p)
