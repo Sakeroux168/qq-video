@@ -5094,7 +5094,7 @@ class MainWindow(QMainWindow):
             left = QVBoxLayout()
             left.setSpacing(2)
             lb_name = QLabel(acc)
-            lb_name.setStyleSheet(f"color:{t['fg']}; font-size:13px; font-weight:600; border:none; background:transparent;")
+            lb_name.setStyleSheet(f"color:{t['tx']}; font-size:13px; font-weight:600; border:none; background:transparent;")
             lb_st = QLabel()
             lb_st.setStyleSheet(f"color:{t['mu']}; font-size:12px; border:none; background:transparent;")
             left.addWidget(lb_name)
