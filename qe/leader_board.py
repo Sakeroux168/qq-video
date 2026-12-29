@@ -556,11 +556,9 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
 
         if run_info:
             state = "running"
-            st_lbl = str(run_info.get("stage") or "发布中")
-            badge = st_lbl if "锁定" in st_lbl else f"{st_lbl} · 已锁定"
+            badge = "正在发布中"
             tone = "acc"
-            raw_det = str(run_info.get("detail") or "").strip()
-            detail = f"主机正在处理此号（{raw_det}），已自动锁定暂不可修改" if raw_det and "锁定" not in raw_det else (raw_det or "主机正在发布此号，已自动锁定暂不可修改")
+            detail = "发布人员正在发布这个号的视频，暂时不能检查和修改"
             can_release = False
             can_check = False
             issues = []                               # 正在发的彻底锁死，不露操作按钮也不予检查
@@ -587,7 +585,7 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
             state = "edu"
             badge = "已发满 ✓" if (quota > 0 and sent >= quota) else f"今日 {sent}/{rq or '-'}"
             tone = "ok" if (quota > 0 and sent >= quota) else ""
-            detail = "教育号（主机端统一发布）"
+            detail = "教育号（发布人员统一发布）"
             can_release = False
         elif issues:
             state = "issues"
@@ -701,7 +699,7 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
             return {"ok": False, "err": "损坏的视频不能放行，请让剪辑重新导出"}
         path, nick, title = ent["path"], ent["account"], ent["title"]
         if nick in _all_running(st):
-            return {"ok": False, "err": f"「{nick}」正在发布中，已锁定暂不可操作"}
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能操作"}
         if _is_checking(nick):
             return {"ok": False, "err": f"「{nick}」正在检查中，请等几秒查完再操作"}
         allow_dup = bool(body.get("force_dup"))
@@ -736,7 +734,7 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
             return {"ok": False, "err": "新标题太短，请重新输入"}
         path, nick, old_title = ent["path"], ent["account"], ent["title"]
         if nick in _all_running(st):
-            return {"ok": False, "err": f"「{nick}」正在发布中，已锁定暂不可改名"}
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能改名"}
         if _is_checking(nick):
             return {"ok": False, "err": f"「{nick}」正在检查中，请等几秒查完再改名"}
         if new_title == old_title:
@@ -757,7 +755,7 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
             return {"ok": False, "err": "找不到这条视频（可能已移走），请刷新看板"}
         path, nick, title = ent["path"], ent["account"], ent["title"]
         if nick in _all_running(st):
-            return {"ok": False, "err": f"「{nick}」正在发布中，已锁定暂不可移走"}
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能移走"}
         if _is_checking(nick):
             return {"ok": False, "err": f"「{nick}」正在检查中，请等几秒查完再移走"}
         from . import autopilot as AP
@@ -774,7 +772,7 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
         if not nick:
             return {"ok": False, "err": "缺少账号名"}
         if nick in _all_running(st):
-            return {"ok": False, "err": f"「{nick}」正在发布中，已锁定暂不可检查"}
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能检查"}
         with _LOCK:
             if nick in _BOARD_CHECKING:
                 return {"ok": True, "already_checking": True, "msg": f"「{nick}」正在检查中…"}
@@ -1332,7 +1330,7 @@ async function doLogin(){
     $('loginMask').hidden = true; $('app').hidden = false;
     await loadState(false);
     startPoll();
-  }catch(e){$('loginErr').textContent='连不上主机，请确认软件已打开';}
+  }catch(e){$('loginErr').textContent='暂时连不上，请确认发布端已打开';}
   finally{$('btnLogin').disabled = false;}
 }
 
@@ -1351,7 +1349,7 @@ async function loadState(force=false){
     render();
     if(wasFast !== !!(STATE.any_checking || STATE.any_running)) startPoll();
   }catch(e){
-    if(e.message !== 'need_login') $('syncMeta').textContent = '⚠ 暂时连不上主机，自动重试中…';
+    if(e.message !== 'need_login') $('syncMeta').textContent = '⚠ 暂时连不上，自动重试中…';
   }
 }
 
@@ -1573,7 +1571,7 @@ async function releaseAccount(nick, cnt, unchecked){
   const ok = await ask({
     title:`放行发布 · ${nick}`,
     head:`确认「${nick}」已检查完毕，现在马上发布这 ${cnt} 条无问题视频？`,
-    text:`确认后主机立刻开跑，几秒内可在此页面看到实时进度。仍有未处理硬伤的视频不会发出。${tipUn}`,
+    text:`确认后这边马上安排发布，几秒内就能在本页看到进度。还没处理完的问题视频不会发出。${tipUn}`,
     yes:`开始发布 (${cnt} 条)`, no:'先不发'
   });
   if(!ok) return;

@@ -13183,10 +13183,11 @@ def test_leader_board_web(tmp: Path):
             LB.invalidate_cache()
             st_lck = json.loads(urllib.request.urlopen(req_st, timeout=5).read().decode("utf-8"))
             acc_lck = next(a for a in st_lck["accounts"] if a["nick"] == "CSGO战神君")
-            check(acc_lck["state"] == "running" and "已锁定" in acc_lck["badge"]
+            check(acc_lck["state"] == "running" and acc_lck["badge"] == "正在发布中"
+                  and "发布人员正在发布" in acc_lck["detail"] and "自动改名" not in acc_lck["detail"]
                   and acc_lck["issues"] == [] and acc_lck["videos"] == []
                   and st_lck.get("any_running") is True,
-                  f"主机全自动运行时组长端立即锁死 -> {acc_lck}")
+                  f"主机全自动运行时组长端立即锁死且用大白话提示 -> {acc_lck}")
             for act_body in (
                 {"action": "rename_item", "id": au_id, "new_title": "试图改名标题"},
                 {"action": "trash_item", "id": au_id},
@@ -13194,7 +13195,7 @@ def test_leader_board_web(tmp: Path):
                 {"action": "check_account", "nick": "CSGO战神君"},
             ):
                 r_blk = LB.handle_action(st, rec, act_body)
-                check(not r_blk["ok"] and "锁定" in r_blk["err"],
+                check(not r_blk["ok"] and "正在发布中" in r_blk["err"],
                       f"发布中拒绝 {act_body['action']} -> {r_blk}")
         finally:
             with AP._ACTIVE_LOCK:
