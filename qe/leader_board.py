@@ -49,7 +49,11 @@ _MEDIA_MAP: dict[str, dict[str, Any]] = {}          # vid_id -> {path, account, 
 _SCAN_CACHE: dict[str, Any] = {"ts": 0.0, "day": "", "data": None}
 _SCAN_COOLDOWN = 12.0                               # 组长手动刷新冷却秒数，防狂点打满磁盘/CPU
 _BOARD_RUNNING: dict[str, dict[str, Any]] = {}      # 本模块正在后台发布的账号 -> {stage, detail, started_at}
-_BOARD_CHECKING: dict[str, dict[str, Any]] = {}     # 本模块正在后台质检的账号 -> {done, total, detail, started_at}
+_BOARD_CHECKING: dict[str, dict[str, Any]] = {}     # 本模块正在后台质检/转竖屏/剪片尾的账号 -> {done, total, detail, label, ...}
+_BOARD_SUBMISSIONS: dict[str, dict[str, Any]] = {}  # 成员已提交待组长复核的账号 -> {member, note, count, time, day_iso}
+_EDU_RELEASED: dict[str, dict[str, Any]] = {}       # 组长已放行的教育号 -> {day_iso, time, count}
+_BOARD_NOTICES: list[dict[str, Any]] = []           # 组长右下角实时通知队列
+_NOTICE_SEQ: int = 0
 _RUNTIME_HOOKS: dict[str, Callable | None] = {
     "get_running": None,                            # () -> {nick: {stage, detail}}
     "trigger_publish": None,                        # (nick, videos, day_iso) -> (ok, msg)
@@ -84,16 +88,105 @@ def make_token(pin: str) -> str:
     return hmac.new(_SECRET_SALT.encode("utf-8"), f"pin:{p}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
 
-def verify_pin(st, pin: str) -> bool:
-    want = ensure_pin(st)
+def make_member_token(name: str, pin: str) -> str:
+    n = str(name or "").strip()
+    p = str(pin or "").strip()
+    if not n or not p:
+        return ""
+    return "m_" + hmac.new(_SECRET_SALT.encode("utf-8"), f"member:{n}:{p}".encode("utf-8"), hashlib.sha256).hexdigest()[:30]
+
+
+def list_members(st) -> list[dict[str, Any]]:
+    """读取配置里启用的多成员访问码列表。"""
+    raw = (st.get("board_members") if st is not None else None) or []
+    out: list[dict[str, Any]] = []
+    for it in raw:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "").strip()
+        pin = str(it.get("pin") or "").strip()
+        if not name or len(pin) < 4:
+            continue
+        accs = [str(x).strip() for x in (it.get("accounts") or []) if str(x).strip()]
+        tools = [str(x).strip() for x in (it.get("tools") or ["vertical", "outro"]) if str(x).strip()]
+        out.append({
+            "name": name,
+            "pin": pin,
+            "accounts": accs,
+            "tools": tools or ["vertical", "outro"],
+            "enabled": bool(it.get("enabled", True)),
+        })
+    return out
+
+
+def authenticate_pin(st, pin: str) -> dict[str, Any] | None:
+    """用口令登录：自动识别组长口令或成员专属口令，返回身份字典（不通过返回 None）。"""
     got = str(pin or "").strip()
-    return bool(want and got and hmac.compare_digest(want, got))
+    if not got:
+        return None
+    leader_pin = ensure_pin(st)
+    if leader_pin and hmac.compare_digest(leader_pin, got):
+        return {
+            "role": "leader",
+            "name": "组长",
+            "accounts": None,
+            "tools": ["all"],
+            "token": make_token(leader_pin),
+        }
+    for m in list_members(st):
+        if not m["enabled"]:
+            continue
+        if hmac.compare_digest(m["pin"], got):
+            return {
+                "role": "member",
+                "name": m["name"],
+                "accounts": list(m["accounts"]),
+                "tools": list(m["tools"]),
+                "token": make_member_token(m["name"], m["pin"]),
+            }
+    return None
+
+
+def resolve_token(st, token: str) -> dict[str, Any] | None:
+    """校验会话 token 并还原角色、姓名与可访问账号白名单。"""
+    got = str(token or "").strip()
+    if not got:
+        return None
+    leader_tok = make_token(ensure_pin(st))
+    if leader_tok and hmac.compare_digest(leader_tok, got):
+        return {"role": "leader", "name": "组长", "accounts": None, "tools": ["all"], "token": leader_tok}
+    for m in list_members(st):
+        if not m["enabled"]:
+            continue
+        mtok = make_member_token(m["name"], m["pin"])
+        if mtok and hmac.compare_digest(mtok, got):
+            return {
+                "role": "member",
+                "name": m["name"],
+                "accounts": list(m["accounts"]),
+                "tools": list(m["tools"]),
+                "token": mtok,
+            }
+    return None
+
+
+def can_access_media(auth: dict[str, Any] | None, vid_id: str) -> bool:
+    """成员只能预览/截帧自己负责账号下的视频，严禁越权访问其他账号。"""
+    if not auth or auth.get("role") == "leader":
+        return True
+    ent = get_media_entry(vid_id)
+    if not ent:
+        return False
+    allowed = set(auth.get("accounts") or [])
+    return ent.get("account") in allowed
+
+
+def verify_pin(st, pin: str) -> bool:
+    return authenticate_pin(st, pin) is not None
 
 
 def verify_token(st, token: str) -> bool:
-    want = make_token(ensure_pin(st))
-    got = str(token or "").strip()
-    return bool(want and got and hmac.compare_digest(want, got))
+    return resolve_token(st, token) is not None
 
 
 def extract_token_from_headers(headers, query: dict | None = None) -> str:
@@ -352,8 +445,12 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
     issues: list[dict[str, Any]] = []
     ready_vs: list[apisrc.ApiVideo] = []
     all_videos_out: list[dict[str, Any]] = []
+    outro_items: list[dict[str, Any]] = []
     new_media: dict[str, dict[str, Any]] = {}
     unchecked_cnt = 0
+    unprobed_cnt = 0
+    landscape_cnt = 0
+    outro_unchecked_cnt = 0
     has_vision_key = bool(aiconf.vision(st).key)
 
     for v in videos:
@@ -451,6 +548,34 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
         if not v_checked:
             unchecked_cnt += 1
 
+        is_land = False
+        res_txt = ""
+        if not bad_read:
+            if wh is None:
+                unprobed_cnt += 1
+            else:
+                res_txt = f"{wh[0]}×{wh[1]}"
+                if vertical.is_landscape({"w": wh[0], "h": wh[1]}) or vertical.is_squarish({"w": wh[0], "h": wh[1]}):
+                    is_land = True
+                    landscape_cnt += 1
+            ou_cur = wmstore.OUTRO.get(v.path)
+            if ou_cur is None:
+                outro_unchecked_cnt += 1
+            elif wmstore.blocks(ou_cur):
+                h_ou = outrocheck.hit_info(ou_cur) or {}
+                shot_ou = str(ou_cur.get("shot") or h_ou.get("shot") or "")
+                outro_items.append({
+                    "id": vid,
+                    "account": nick,
+                    "title": v.title,
+                    "dur": round(dur_f, 1),
+                    "start": round(float(h_ou.get("start") or 0.0), 1),
+                    "label": outrocheck.label(ou_cur) or "结尾疑似求关注",
+                    "has_shot": bool(shot_ou and os.path.isfile(shot_ou)) or True,
+                    "can_preview": True,
+                    "seek_end": True,
+                })
+
         primary = v_issues[0] if v_issues else None
         new_media[vid] = {
             "path": v.path, "account": nick, "title": v.title, "dur": dur_f,
@@ -463,6 +588,9 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
             "account": nick,
             "title": v.title,
             "dur": round(dur_f, 1),
+            "res": res_txt,
+            "needs_vertical": is_land,
+            "outro_hit": any(x["kind"] == "outro" for x in v_issues),
             "checked": v_checked,
             "badge": badge_str,
             "tone": ("bad" if any(x["kind"] == "corrupt" for x in v_issues) else ("warn" if v_issues else ("ok" if v_checked else ""))),
@@ -498,15 +626,227 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
         "ready_videos": ready_vs,
         "all_videos": all_videos_out,
         "issues": issues,
+        "outro_items": outro_items,
         "unchecked_count": unchecked_cnt,
+        "unprobed_count": unprobed_cnt,
+        "landscape_count": landscape_cnt,
+        "outro_unchecked_count": outro_unchecked_cnt,
         "has_wait_dir": has_wait_dir,
         "wait_labels": wait_labels,
         "media": new_media,
     }
 
 
-def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str, Any]:
-    """构建组长看板完整 JSON 状态（含 5 个圆环 + 各账号实时状态与 5 类硬伤清单）。"""
+def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str, allow_probe: bool) -> dict[str, Any]:
+    """扫描教育号（如 家长小天地 / 家长研习空间）今日或最新日期目录下的未发视频，支持转竖屏、查/剪片尾及 5 项硬伤核查。"""
+    mr = str((st.get("material_root") if st is not None else "") or "").strip()
+    videos: list[apisrc.ApiVideo] = []
+    seen_stems: set[str] = set()
+    used_date = md
+    if mr and os.path.isdir(mr):
+        ad_map = folders.account_dirs(mr, md, st)
+        dirs = list(ad_map.get(nick) or [])
+        if not dirs:
+            # 今天还没建日期夹时，尝试找素材盘里最新一个含该号的日期夹
+            for d_cand in reversed(folders.all_dates(st)):
+                ad2 = folders.account_dirs(mr, d_cand, st)
+                if ad2.get(nick):
+                    dirs = list(ad2[nick])
+                    used_date = d_cand
+                    break
+        for ad in dirs:
+            try:
+                fvs = folders.scan_account(ad, nick, used_date)
+            except Exception:
+                fvs = []
+            for fv in fvs:
+                if rec.blocked(fv.path):
+                    continue
+                sk = folders.norm_name(fv.title) or os.path.normcase(os.path.basename(fv.path))
+                if sk in seen_stems:
+                    continue
+                seen_stems.add(sk)
+                videos.append(apisrc.ApiVideo(path=fv.path, title=fv.title, account=nick, date=used_date, folder=os.path.dirname(fv.path)))
+
+    if not videos:
+        return {
+            "videos": [], "ready_videos": [], "all_videos": [], "issues": [], "outro_items": [],
+            "unchecked_count": 0, "unprobed_count": 0, "landscape_count": 0, "outro_unchecked_count": 0,
+            "has_wait_dir": False, "wait_labels": [], "media": {}, "date_label": used_date,
+        }
+
+    # 复用同一套 5 项硬伤 + 横屏/片尾分析逻辑
+    sent_titles: dict[str, str] = {}
+    try:
+        for _acc, _t, _pub_at, _p in (rec.sent_title_meta([nick]) or []):
+            tk = folders.norm_name(_t)
+            if tk and tk not in sent_titles:
+                sent_titles[tk] = str(_pub_at or "")
+    except Exception:
+        pass
+    batch_seen: dict[str, str] = {}
+    issues: list[dict[str, Any]] = []
+    ready_vs: list[apisrc.ApiVideo] = []
+    all_videos_out: list[dict[str, Any]] = []
+    outro_items: list[dict[str, Any]] = []
+    new_media: dict[str, dict[str, Any]] = {}
+    unchecked_cnt = unprobed_cnt = landscape_cnt = outro_unchecked_cnt = 0
+    has_vision_key = bool(aiconf.vision(st).key)
+
+    for v in videos:
+        vid = _vid_id(v.path)
+        wh = dimcache.get(v.path)
+        dur = dimcache.get_dur(v.path)
+        bad_read = False
+        if (wh is None or dur is None) and allow_probe and ff:
+            try:
+                info = vertical.probe(v.path, ff)
+                if info.get("w"):
+                    wh = (int(info["w"]), int(info["h"]))
+                    dur = float(info.get("dur") or 0.0)
+                    dimcache.put(v.path, *wh, dur=dur)
+                    if info.get("has_audio") is False and audiocheck.STORE.get(v.path) is None:
+                        audiocheck.STORE.put(v.path, {"hits": [{"kind": "none"}]})
+                else:
+                    bad_read = True
+            except Exception:
+                bad_read = True
+        elif not os.path.isfile(v.path) or os.path.getsize(v.path) < 1024:
+            bad_read = True
+
+        dur_f = float(dur or 0.0)
+        v_issues: list[dict[str, Any]] = []
+        v_checked = True
+        is_land = False
+        res_txt = ""
+        if bad_read:
+            v_issues.append({
+                "kind": "corrupt", "badge": "视频损坏", "tone": "bad",
+                "desc": "视频打不开或文件损坏，需要重新导出上传",
+                "can_approve": False, "can_rename": False, "can_trash": True, "shot": "",
+            })
+        else:
+            if wh is None or dur is None:
+                v_checked = False
+                unprobed_cnt += 1
+            else:
+                res_txt = f"{wh[0]}×{wh[1]}"
+                if vertical.is_landscape({"w": wh[0], "h": wh[1]}) or vertical.is_squarish({"w": wh[0], "h": wh[1]}):
+                    is_land = True
+                    landscape_cnt += 1
+            nk_t = folders.norm_name(v.title)
+            if nk_t and not dupok.ok(nick, v.title):
+                if nk_t in sent_titles:
+                    v_issues.append({
+                        "kind": "dup", "badge": "重名", "tone": "warn",
+                        "desc": f"与之前发过的视频重名（{sent_titles[nk_t][:10]}），建议改个标题或移走",
+                        "can_approve": True, "can_rename": True, "can_trash": True, "shot": "",
+                    })
+                elif nk_t in batch_seen:
+                    v_issues.append({
+                        "kind": "dup", "badge": "同批重名", "tone": "warn",
+                        "desc": "文件夹里有两条标题一样的视频，建议改名或移走重复那条",
+                        "can_approve": True, "can_rename": True, "can_trash": True, "shot": "",
+                    })
+            if nk_t and nk_t not in batch_seen:
+                batch_seen[nk_t] = v.path
+            if st.get("long_check", True) and dur_f > 600.0 and not longcheck.store().ok(nick, v.title):
+                mins, secs = int(dur_f // 60), int(dur_f % 60)
+                v_issues.append({
+                    "kind": "long", "badge": "超长", "tone": "warn",
+                    "desc": f"时长 {mins} 分 {secs:02d} 秒（超过 10 分钟），确认没问题可放行",
+                    "can_approve": True, "can_rename": False, "can_trash": True, "shot": "",
+                })
+            if st.get("audio_check", True):
+                au = audiocheck.STORE.get(v.path)
+                if au is None:
+                    v_checked = False
+                elif audiocheck.flagged(au):
+                    v_issues.append({
+                        "kind": "audio", "badge": "无声", "tone": "warn",
+                        "desc": audiocheck.text(au) or "检测到视频没有声音或整条静音，请预览确认",
+                        "can_approve": True, "can_rename": False, "can_trash": True, "shot": "",
+                    })
+            if st.get("outro_check", True):
+                ou = wmstore.OUTRO.get(v.path)
+                if ou is None:
+                    outro_unchecked_cnt += 1
+                    if has_vision_key:
+                        v_checked = False
+                elif wmstore.blocks(ou):
+                    h_ou = outrocheck.hit_info(ou) or {}
+                    shot_p = str(ou.get("shot") or h_ou.get("shot") or "")
+                    v_issues.append({
+                        "kind": "outro", "badge": "片尾求关注", "tone": "warn",
+                        "desc": "结尾几秒疑似带求关注 / 别人账号 / 二维码，可直接点剪片尾或看最后 8 秒预览",
+                        "can_approve": True, "can_rename": False, "can_trash": True, "shot": shot_p,
+                    })
+                    outro_items.append({
+                        "id": vid, "account": nick, "title": v.title, "dur": round(dur_f, 1),
+                        "start": round(float(h_ou.get("start") or 0.0), 1),
+                        "label": outrocheck.label(ou) or "结尾疑似求关注",
+                        "has_shot": bool(shot_p and os.path.isfile(shot_p)) or True,
+                        "can_preview": True, "seek_end": True,
+                    })
+        if not v_checked:
+            unchecked_cnt += 1
+        primary = v_issues[0] if v_issues else None
+        new_media[vid] = {
+            "path": v.path, "account": nick, "title": v.title, "dur": dur_f,
+            "shot": (primary["shot"] if primary else ""), "kind": (primary["kind"] if primary else ""),
+            "day_iso": day_iso,
+        }
+        badge_str = " / ".join(dict.fromkeys(x["badge"] for x in v_issues)) if v_issues else ""
+        all_videos_out.append({
+            "id": vid, "account": nick, "title": v.title, "dur": round(dur_f, 1),
+            "res": res_txt, "needs_vertical": is_land,
+            "outro_hit": any(x["kind"] == "outro" for x in v_issues),
+            "checked": v_checked, "badge": badge_str,
+            "tone": ("bad" if any(x["kind"] == "corrupt" for x in v_issues) else ("warn" if v_issues else ("ok" if v_checked else ""))),
+            "can_preview": not bad_read, "has_shot": not bad_read,
+            "seek_end": any(x["kind"] == "outro" for x in v_issues),
+        })
+        if v_issues:
+            all_desc = "；".join(x["desc"] for x in v_issues)
+            all_kinds = [x["kind"] for x in v_issues]
+            issues.append({
+                "id": vid, "account": nick, "title": v.title,
+                "kind": primary["kind"], "kinds": all_kinds, "badge": badge_str,
+                "tone": "bad" if "corrupt" in all_kinds else "warn", "desc": all_desc,
+                "dur": round(dur_f, 1),
+                "has_shot": bool(primary["shot"] and os.path.isfile(primary["shot"])) or (not bad_read),
+                "can_preview": not bad_read, "can_approve": ("corrupt" not in all_kinds),
+                "can_rename": ("dup" in all_kinds), "can_trash": True, "seek_end": ("outro" in all_kinds),
+            })
+        else:
+            ready_vs.append(v)
+
+    return {
+        "videos": videos, "ready_videos": ready_vs, "all_videos": all_videos_out,
+        "issues": issues, "outro_items": outro_items,
+        "unchecked_count": unchecked_cnt, "unprobed_count": unprobed_cnt,
+        "landscape_count": landscape_cnt, "outro_unchecked_count": outro_unchecked_cnt,
+        "has_wait_dir": False, "wait_labels": [], "media": new_media, "date_label": used_date,
+    }
+
+
+def _scan_any_account(st, rec, nick: str, md: str, day_iso: str, ff: str, allow_probe: bool = False) -> tuple[bool, dict[str, Any]]:
+    """统一扫描任意账号（接口号或教育号），返回 (is_api_acc, scan_dict)。"""
+    enabled_api = {a["nick"]: a for a in (apiacc.load() or []) if a.get("enabled", True)}
+    if nick in enabled_api:
+        roots = list(st.get("api_roots") or apisrc.DEFAULT_ROOTS)
+        fmap = apisrc.account_folder_list(roots, {nick})
+        return True, _scan_account_videos(st, rec, nick, md, day_iso, roots, fmap.get(nick) or [], ff, allow_probe=allow_probe)
+    return False, _scan_edu_account_videos(st, rec, nick, md, day_iso, ff, allow_probe=allow_probe)
+
+
+def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[str, Any] | None = None) -> dict[str, Any]:
+    """构建组长/成员看板完整 JSON 状态（按口令自动隔离角色与可见账号）。"""
+    role = (auth or {}).get("role") or "leader"
+    user_name = str((auth or {}).get("name") or ("组长" if role == "leader" else "成员"))
+    allowed_set = set(auth.get("accounts") or []) if (role == "member" and auth is not None) else None
+    user_tools = list((auth or {}).get("tools") or (["all"] if role == "leader" else ["vertical", "outro"]))
+
     day_iso, md = _today_iso_and_md(day_iso)
     rings, s, copy_text = _build_rings(st, rec, day_iso)
     running = _all_running(st)
@@ -521,6 +861,7 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
         cached_scan = dict(_SCAN_CACHE["data"]) if cache_ok else None
 
     enabled_api = {a["nick"]: a for a in (apiacc.load() or []) if a.get("enabled", True)}
+    edu_nicks = set(st.account_names()) if hasattr(st, "account_names") else set()
     roots = list(st.get("api_roots") or apisrc.DEFAULT_ROOTS)
     ff = vertical.ffmpeg_path()
 
@@ -529,11 +870,23 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
         scanned: dict[str, dict[str, Any]] = {}
         merged_media: dict[str, dict[str, Any]] = {}
         for nick in enabled_api:
-            # 正在发布中的账号跳过扫描，减轻磁盘占用
             if nick in running:
-                scanned[nick] = {"videos": [], "ready_videos": [], "issues": [], "has_wait_dir": False, "wait_labels": [], "media": {}}
+                scanned[nick] = {"videos": [], "ready_videos": [], "all_videos": [], "issues": [], "outro_items": [],
+                                 "unchecked_count": 0, "unprobed_count": 0, "landscape_count": 0, "outro_unchecked_count": 0,
+                                 "has_wait_dir": False, "wait_labels": [], "media": {}}
                 continue
             sc = _scan_account_videos(st, rec, nick, md, day_iso, roots, folder_map.get(nick) or [], ff, allow_probe=force_scan)
+            scanned[nick] = sc
+            merged_media.update(sc["media"])
+        for nick in edu_nicks:
+            if nick in enabled_api:
+                continue
+            if nick in running:
+                scanned[nick] = {"videos": [], "ready_videos": [], "all_videos": [], "issues": [], "outro_items": [],
+                                 "unchecked_count": 0, "unprobed_count": 0, "landscape_count": 0, "outro_unchecked_count": 0,
+                                 "has_wait_dir": False, "wait_labels": [], "media": {}}
+                continue
+            sc = _scan_edu_account_videos(st, rec, nick, md, day_iso, ff, allow_probe=force_scan)
             scanned[nick] = sc
             merged_media.update(sc["media"])
         dimcache.save()
@@ -549,62 +902,133 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
     free_set = set(s.get("free") or [])
     with _LOCK:
         checking_map = {k: dict(v) for k, v in _BOARD_CHECKING.items()}
+        sub_map = {k: dict(v) for k, v in _BOARD_SUBMISSIONS.items() if v.get("day_iso") == day_iso}
+        edu_rel_map = {k: dict(v) for k, v in _EDU_RELEASED.items() if v.get("day_iso") == day_iso}
+        unread_notices = [dict(x) for x in _BOARD_NOTICES if not x.get("read")] if role == "leader" else []
     accounts_out: list[dict[str, Any]] = []
 
     for cat, nick, quota, sent in s.get("accounts") or []:
+        if allowed_set is not None and nick not in allowed_set:
+            continue
         is_api_acc = nick in enabled_api
+        is_edu_acc = (not is_api_acc) and (nick in edu_nicks)
         rq = int(rule_map.get(nick, max(0, quota - int(ex_map.get(nick, 0)))))
         is_free = nick in free_set
         run_info = running.get(nick)
         chk_info = checking_map.get(nick)
+        sub_info = sub_map.get(nick)
+        edu_rel = edu_rel_map.get(nick)
         sc = cached_scan.get(nick) or {}
-        issues = list(sc.get("issues") or []) if is_api_acc else []
-        all_vids = list(sc.get("all_videos") or []) if is_api_acc else []
-        ready_cnt = len(sc.get("ready_videos") or []) if is_api_acc else 0
-        total_local = len(sc.get("videos") or []) if is_api_acc else 0
-        unchecked_cnt = int(sc.get("unchecked_count") or 0) if is_api_acc else 0
+        issues = list(sc.get("issues") or []) if (is_api_acc or is_edu_acc) else []
+        outro_items = list(sc.get("outro_items") or []) if (is_api_acc or is_edu_acc) else []
+        all_vids = list(sc.get("all_videos") or []) if (is_api_acc or is_edu_acc) else []
+        ready_cnt = len(sc.get("ready_videos") or []) if (is_api_acc or is_edu_acc) else 0
+        total_local = len(sc.get("videos") or []) if (is_api_acc or is_edu_acc) else 0
+        unchecked_cnt = int(sc.get("unchecked_count") or 0) if (is_api_acc or is_edu_acc) else 0
+        unprobed_cnt = int(sc.get("unprobed_count") or 0)
+        landscape_cnt = int(sc.get("landscape_count") or 0)
+        outro_unchk = int(sc.get("outro_unchecked_count") or 0)
         has_wait = bool(sc.get("has_wait_dir"))
         can_check = False
+        can_release = False
+        can_vertical = False
+        can_outro_check = False
+        can_outro_cut = False
+        can_notify = False
         chk_prog = None
+
+        allow_vert = ("all" in user_tools) or ("vertical" in user_tools)
+        allow_outro = ("all" in user_tools) or ("outro" in user_tools)
 
         if run_info:
             state = "running"
             badge = "正在发布中"
             tone = "acc"
             detail = "发布人员正在发布这个号的视频，暂时不能检查和修改"
-            can_release = False
-            can_check = False
-            issues = []                               # 正在发的彻底锁死，不露操作按钮也不予检查
+            issues = []
+            outro_items = []
             all_vids = []
         elif chk_info:
             state = "checking"
             c_done = int(chk_info.get("done") or 0)
             c_tot = max(1, int(chk_info.get("total") or 1))
-            badge = f"检查中 {c_done}/{c_tot}"
+            c_lbl = str(chk_info.get("label") or "检查中")
+            badge = f"{c_lbl} {c_done}/{c_tot}"
             tone = "acc"
-            detail = str(chk_info.get("detail") or f"正在逐条检查（已完成 {c_done}/{c_tot} 条），查完自动显示结果…")
-            can_release = False
-            can_check = False
-            issues = []                               # 检查未完先锁住修改按钮，查完自动弹出完整问题清单
+            detail = str(chk_info.get("detail") or f"正在处理（已完成 {c_done}/{c_tot} 条），完成后自动刷新…")
+            issues = []
+            outro_items = []
             all_vids = []
             chk_prog = {
                 "done": c_done,
                 "total": c_tot,
+                "label": c_lbl,
                 "current": str(chk_info.get("current") or ""),
                 "steps": [dict(x) for x in (chk_info.get("steps") or [])],
             }
+        elif role == "member":
+            # 成员端极简视图：只聚焦转竖屏 + 剪片尾 + 通知组长（不暴露组长 5 项硬伤噪音和直接发布按钮）
+            issues = []
+            if total_local == 0:
+                state = "empty"
+                badge = "暂无待处理视频"
+                tone = ""
+                detail = "当前素材文件夹里还没有新视频"
+            else:
+                can_vertical = allow_vert and (landscape_cnt > 0 or unprobed_cnt > 0)
+                can_outro_check = allow_outro and total_local > 0
+                can_outro_cut = allow_outro and len(outro_items) > 0
+                can_notify = True
+                parts = [f"共 {total_local} 条视频"]
+                if landscape_cnt:
+                    parts.append(f"横屏待转竖屏 {landscape_cnt} 条")
+                elif unprobed_cnt:
+                    parts.append(f"{unprobed_cnt} 条待检测画幅")
+                else:
+                    parts.append("画幅均已竖屏 ✓")
+                if outro_items:
+                    parts.append(f"片尾求关注 {len(outro_items)} 条待剪")
+                elif outro_unchk:
+                    parts.append(f"片尾未查 {outro_unchk} 条")
+                else:
+                    parts.append("片尾已查完 ✓")
+                if sub_info:
+                    state = "submitted"
+                    badge = "已通知组长"
+                    tone = "ok"
+                    detail = f"已于 {sub_info.get('time','')} 通知组长检查（" + " · ".join(parts) + "）"
+                elif outro_items or landscape_cnt:
+                    state = "issues"
+                    badge = "待处理"
+                    tone = "warn"
+                    detail = " · ".join(parts)
+                else:
+                    state = "ready"
+                    badge = f"待提交 {total_local} 条"
+                    tone = "acc"
+                    detail = " · ".join(parts) + "，确认没问题点下方「通知组长」"
         elif quota > 0 and sent >= quota and not is_free:
             state = "done"
             badge = "已发满 ✓"
             tone = "ok"
             detail = f"今日已完成 {sent}/{rq} 条"
-            can_release = False
-        elif not is_api_acc:
+        elif is_edu_acc and total_local == 0:
             state = "edu"
             badge = "已发满 ✓" if (quota > 0 and sent >= quota) else f"今日 {sent}/{rq or '-'}"
             tone = "ok" if (quota > 0 and sent >= quota) else ""
-            detail = "教育号（发布人员统一发布）"
-            can_release = False
+            detail = "教育号（当前无待处理新素材）"
+        elif sub_info and total_local > 0:
+            # 成员已自检提交给组长：置顶标亮，让组长直接复核
+            state = "submitted"
+            badge = f"待复核 · {sub_info.get('member','成员')}已提交"
+            tone = "acc"
+            note_s = f"（备注：{sub_info['note']}）" if sub_info.get("note") else ""
+            extra_s = f"；发现 {len(issues)} 条需核对" if issues else (f"；有 {unchecked_cnt} 条未跑全项检查" if unchecked_cnt else "；无硬伤")
+            detail = f"{sub_info.get('member','成员')} 于 {sub_info.get('time','')} 提交了 {total_local} 条{note_s}{extra_s}"
+            can_check = unchecked_cnt > 0 or total_local > 0
+            can_release = ready_cnt > 0
+            can_vertical = landscape_cnt > 0
+            can_outro_cut = len(outro_items) > 0
         elif issues:
             state = "issues"
             badge = f"待核对 {len(issues)} 条"
@@ -617,6 +1041,8 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
             detail = "；".join(parts) or "请先处理下面问题视频"
             can_release = ready_cnt > 0
             can_check = unchecked_cnt > 0
+            can_vertical = is_edu_acc and landscape_cnt > 0
+            can_outro_cut = len(outro_items) > 0
         elif has_wait and ready_cnt > 0:
             state = "waiting"
             w_lbl = " / ".join(sc.get("wait_labels") or ["待审核"])
@@ -632,27 +1058,35 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
             can_release = True
         elif ready_cnt > 0:
             state = "ready"
-            if unchecked_cnt > 0:
+            if is_edu_acc and edu_rel:
+                badge = "组长已放行 ✓"
+                tone = "ok"
+                detail = f"已于 {edu_rel.get('time','')} 通知发布人员可发（{ready_cnt} 条）"
+                can_check = unchecked_cnt > 0
+                can_release = False
+            elif unchecked_cnt > 0:
                 badge = f"待检查 {total_local} 条"
                 tone = "acc"
                 detail = f"今日素材共 {total_local} 条，点「开始检查」核查：损坏、重名、超长、无声、片尾求关注"
                 can_check = True
+                can_release = True
             else:
                 badge = f"已查完 · {ready_cnt} 条"
                 tone = "ok"
                 detail = f"✓ {ready_cnt} 条已查完无问题，点右侧「已检查，可发」立即安排发布"
-            can_release = True
+                can_release = True
+            can_vertical = is_edu_acc and landscape_cnt > 0
         else:
             state = "empty"
             badge = "素材未到位"
             tone = ""
             detail = "今天文件夹还没放新视频"
-            can_release = False
 
         accounts_out.append({
             "cat": cat,
             "nick": nick,
             "is_api": is_api_acc,
+            "is_edu": is_edu_acc,
             "sent": int(sent),
             "rule": rq,
             "quota": int(quota),
@@ -664,32 +1098,46 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
             "ready_count": ready_cnt,
             "local_count": total_local,
             "unchecked_count": unchecked_cnt,
+            "unprobed_count": unprobed_cnt,
+            "landscape_count": landscape_cnt,
+            "outro_unchecked_count": outro_unchk,
+            "outro_items": outro_items,
             "issue_count": len(issues),
             "issues": issues,
             "videos": all_vids,
+            "submitted": sub_info,
             "can_check": can_check,
             "can_release": can_release,
+            "can_vertical": can_vertical,
+            "can_outro_check": can_outro_check,
+            "can_outro_cut": can_outro_cut,
+            "can_notify": can_notify,
             "check_progress": chk_prog,
         })
 
-    # 排序：有硬伤的 → 检查中 → 发布中 → 待审核/待发 → 素材未到位 → 已发满沉底
-    st_rank = {"issues": 0, "checking": 1, "running": 2, "waiting": 3, "ready": 4, "edu": 5, "empty": 6, "done": 7}
+    # 排序：成员已提交待复核置顶 → 有硬伤 → 检查/处理中 → 发布中 → 待审核/待发 → 教育无素材 → 素材未到位 → 已发满沉底
+    st_rank = {"submitted": -1, "issues": 0, "checking": 1, "running": 2, "waiting": 3, "ready": 4, "edu": 5, "empty": 6, "done": 7}
     accounts_out.sort(key=lambda x: (st_rank.get(x["state"], 9), x["cat"], x["nick"]))
 
     return {
         "ok": True,
+        "role": role,
+        "user_name": user_name,
+        "tools": user_tools,
         "day_iso": day_iso,
         "md": md,
         "now": bj_now().strftime("%H:%M:%S"),
         "any_checking": bool(checking_map),
         "any_running": bool(running),
-        "rings": rings,
-        "copy_text": copy_text,
+        "rings": rings if role == "leader" else [],
+        "copy_text": copy_text if role == "leader" else "",
+        "notices": unread_notices,
         "accounts": accounts_out,
         "counts": {
             "all": len(accounts_out),
+            "submitted": sum(1 for a in accounts_out if a["state"] == "submitted"),
             "issues": sum(1 for a in accounts_out if a["state"] == "issues"),
-            "waiting": sum(1 for a in accounts_out if a["state"] in ("waiting", "ready", "checking")),
+            "waiting": sum(1 for a in accounts_out if a["state"] in ("waiting", "ready", "checking", "submitted")),
             "running": sum(1 for a in accounts_out if a["state"] == "running"),
             "done": sum(1 for a in accounts_out if a["state"] == "done"),
         },
@@ -704,9 +1152,152 @@ def invalidate_cache():
 
 # ---------------- 组长操作执行（全部写入留痕日志） ----------------
 
-def handle_action(st, rec, body: dict) -> dict[str, Any]:
+def _auth_check_nick(auth: dict[str, Any] | None, nick: str, need_tool: str = "") -> str:
+    """校验当前身份是否有权操作指定账号及工具，返回空串表示允许，否则返回中文拒绝原因。"""
+    if not auth or auth.get("role") == "leader":
+        return ""
+    allowed = set(auth.get("accounts") or [])
+    if nick not in allowed:
+        return f"当前口令无权操作「{nick}」"
+    if need_tool:
+        tools = set(auth.get("tools") or [])
+        if "all" not in tools and need_tool not in tools:
+            return "当前口令未开放此项操作"
+    return ""
+
+
+def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> dict[str, Any]:
+    global _NOTICE_SEQ
     action = str(body.get("action") or "").strip()
     day_iso, md = _today_iso_and_md(str(body.get("day_iso") or ""))
+    role = (auth or {}).get("role") or "leader"
+    actor = str((auth or {}).get("name") or ("组长" if role == "leader" else "成员"))
+
+    # 仅组长可执行的操作（严禁普通成员绕过前端直调）
+    if role != "leader" and action in ("approve_item", "rename_item", "trash_item", "check_account", "release_account", "dismiss_notice"):
+        return {"ok": False, "err": "此操作仅组长口令可用，请先提交给组长复核"}
+
+    if action == "dismiss_notice":
+        nid = int(body.get("id") or 0)
+        with _LOCK:
+            for it in _BOARD_NOTICES:
+                if nid == 0 or int(it.get("id") or 0) == nid:
+                    it["read"] = True
+        return {"ok": True, "msg": "已标为已读"}
+
+    if action == "notify_leader":
+        nick = str(body.get("nick") or "").strip()
+        note = str(body.get("note") or "").strip()[:80]
+        if not nick:
+            return {"ok": False, "err": "缺少账号名"}
+        deny = _auth_check_nick(auth, nick)
+        if deny:
+            return {"ok": False, "err": deny}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，无需重复通知"}
+        if _is_checking(nick):
+            return {"ok": False, "err": f"「{nick}」正在处理中，请等几秒处理完再通知组长"}
+        _is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
+        cnt = len(sc.get("videos") or [])
+        if cnt <= 0:
+            return {"ok": False, "err": f"「{nick}」文件夹里还没有视频"}
+        now_hm = bj_now().strftime("%H:%M")
+        with _LOCK:
+            _NOTICE_SEQ += 1
+            nid = _NOTICE_SEQ
+            _BOARD_SUBMISSIONS[nick] = {
+                "member": actor, "note": note, "count": cnt, "time": now_hm, "day_iso": day_iso, "notice_id": nid,
+            }
+            _BOARD_NOTICES.append({
+                "id": nid, "member": actor, "nick": nick, "note": note, "count": cnt,
+                "time": now_hm, "day_iso": day_iso, "read": False,
+            })
+            if len(_BOARD_NOTICES) > 40:
+                del _BOARD_NOTICES[:-40]
+        aplog.write("成员看板", f"成员「{actor}」已完成预处理并通知组长检查「{nick}」（{cnt} 条）" + (f"：{note}" if note else ""), level="INFO", account=nick, day_iso=day_iso)
+        invalidate_cache()
+        return {"ok": True, "notice_id": nid, "msg": f"已通知组长检查「{nick}」（{cnt} 条）"}
+
+    if action == "convert_vertical":
+        nick = str(body.get("nick") or "").strip()
+        if not nick:
+            return {"ok": False, "err": "缺少账号名"}
+        deny = _auth_check_nick(auth, nick, "vertical")
+        if deny:
+            return {"ok": False, "err": deny}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能转竖屏"}
+        if _is_checking(nick):
+            return {"ok": True, "already_checking": True, "msg": f"「{nick}」正在处理中…"}
+        _is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
+        vids = sc.get("videos") or []
+        if not vids:
+            return {"ok": False, "err": f"「{nick}」文件夹里还没有未发视频"}
+        aplog.write("成员看板" if role != "leader" else "组长看板", f"「{actor}」发起一键转竖屏：「{nick}」（扫 {len(vids)} 条）", level="INFO", account=nick, day_iso=day_iso)
+        _spawn_vertical_job(st, nick, vids, day_iso)
+        return {"ok": True, "msg": f"已开始为「{nick}」转竖屏（共 {len(vids)} 条）"}
+
+    if action == "check_outro":
+        nick = str(body.get("nick") or "").strip()
+        if not nick:
+            return {"ok": False, "err": "缺少账号名"}
+        deny = _auth_check_nick(auth, nick, "outro")
+        if deny:
+            return {"ok": False, "err": deny}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能检查片尾"}
+        if _is_checking(nick):
+            return {"ok": True, "already_checking": True, "msg": f"「{nick}」正在处理中…"}
+        _is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
+        vids = sc.get("videos") or []
+        if not vids:
+            return {"ok": False, "err": f"「{nick}」文件夹里还没有未发视频"}
+        aplog.write("成员看板" if role != "leader" else "组长看板", f"「{actor}」发起片尾求关注检查：「{nick}」（{len(vids)} 条）", level="INFO", account=nick, day_iso=day_iso)
+        _spawn_outro_check_job(st, nick, vids, day_iso)
+        return {"ok": True, "msg": f"已开始检查「{nick}」片尾（共 {len(vids)} 条）"}
+
+    if action == "cut_outro":
+        vid_id = str(body.get("id") or "").strip()
+        nick = str(body.get("nick") or "").strip()
+        targets: list[dict[str, Any]] = []
+        if vid_id:
+            ent = get_media_entry(vid_id)
+            if not ent or not os.path.isfile(ent["path"]):
+                return {"ok": False, "err": "找不到这条视频，请刷新重试"}
+            nick = ent["account"]
+            deny = _auth_check_nick(auth, nick, "outro")
+            if deny:
+                return {"ok": False, "err": deny}
+            ou = wmstore.OUTRO.get(ent["path"])
+            h_ou = outrocheck.hit_info(ou) or {}
+            start_s = float(h_ou.get("start") or 0.0)
+            if start_s <= 0.5:
+                return {"ok": False, "err": "这条视频未识别到可剪片尾时间点"}
+            targets.append({"path": ent["path"], "title": ent["title"], "start": start_s, "dur": float(ent.get("dur") or 0.0)})
+        else:
+            if not nick:
+                return {"ok": False, "err": "缺少账号名"}
+            deny = _auth_check_nick(auth, nick, "outro")
+            if deny:
+                return {"ok": False, "err": deny}
+            _is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
+            for v in (sc.get("videos") or []):
+                ou = wmstore.OUTRO.get(v.path)
+                if not wmstore.blocks(ou):
+                    continue
+                h_ou = outrocheck.hit_info(ou) or {}
+                start_s = float(h_ou.get("start") or 0.0)
+                if start_s > 0.5:
+                    targets.append({"path": v.path, "title": v.title, "start": start_s, "dur": float(dimcache.get_dur(v.path) or 0.0)})
+        if not targets:
+            return {"ok": False, "err": f"「{nick}」目前没有需要剪片尾的视频"}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能剪片尾"}
+        if _is_checking(nick):
+            return {"ok": True, "already_checking": True, "msg": f"「{nick}」正在处理中…"}
+        aplog.write("成员看板" if role != "leader" else "组长看板", f"「{actor}」发起一键剪片尾：「{nick}」（{len(targets)} 条）", level="INFO", account=nick, day_iso=day_iso)
+        _spawn_outro_cut_job(st, nick, targets, day_iso)
+        return {"ok": True, "msg": f"已开始剪片尾（{len(targets)} 条，原片自动备份留底）"}
 
     if action == "approve_item":
         vid_id = str(body.get("id") or "").strip()
@@ -794,12 +1385,7 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
         with _LOCK:
             if nick in _BOARD_CHECKING:
                 return {"ok": True, "already_checking": True, "msg": f"「{nick}」正在检查中…"}
-        enabled_api = {a["nick"]: a for a in (apiacc.load() or []) if a.get("enabled", True)}
-        if nick not in enabled_api:
-            return {"ok": False, "err": f"「{nick}」暂不支持看板在线检查"}
-        roots = list(st.get("api_roots") or apisrc.DEFAULT_ROOTS)
-        fmap = apisrc.account_folder_list(roots, {nick})
-        sc = _scan_account_videos(st, rec, nick, md, day_iso, roots, fmap.get(nick) or [], vertical.ffmpeg_path(), allow_probe=False)
+        _is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
         vids = sc["videos"]
         if not vids:
             return {"ok": False, "err": f"「{nick}」今天文件夹里还没有未发视频"}
@@ -816,16 +1402,28 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
             return {"ok": True, "already_running": True, "msg": f"「{nick}」已在发布中"}
         if _is_checking(nick):
             return {"ok": False, "err": f"「{nick}」正在检查中，请等几秒查完再点可发"}
-        # 重新快速扫描该号今日无硬伤视频（含待审核目录）
-        enabled_api = {a["nick"]: a for a in (apiacc.load() or []) if a.get("enabled", True)}
-        if nick not in enabled_api:
-            return {"ok": False, "err": f"「{nick}」暂不支持看板直接发布"}
-        roots = list(st.get("api_roots") or apisrc.DEFAULT_ROOTS)
-        fmap = apisrc.account_folder_list(roots, {nick})
-        sc = _scan_account_videos(st, rec, nick, md, day_iso, roots, fmap.get(nick) or [], vertical.ffmpeg_path(), allow_probe=False)
+        is_api_acc, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
         ready_vs = sc["ready_videos"]
         if not ready_vs:
             return {"ok": False, "err": f"「{nick}」目前没有可发的无问题视频（有问题的请先放行或等剪辑修改）"}
+
+        # 组长放行后自动消掉该号的成员待复核标记与未读通知
+        with _LOCK:
+            _BOARD_SUBMISSIONS.pop(nick, None)
+            for it in _BOARD_NOTICES:
+                if it.get("nick") == nick:
+                    it["read"] = True
+
+        if not is_api_acc:
+            # 教育号：标记组长已放行并通知发布人员软件端（避免绕过教育封面检查）
+            now_hm = bj_now().strftime("%H:%M")
+            with _LOCK:
+                _EDU_RELEASED[nick] = {"day_iso": day_iso, "time": now_hm, "count": len(ready_vs)}
+            aplog.write("组长看板", f"组长点「已检查，可发」：教育号「{nick}」（{len(ready_vs)} 条已放行，已通知发布人员）", level="OK", account=nick, day_iso=day_iso)
+            _emit_release_event("edu_ready", nick, {"count": len(ready_vs), "day_iso": day_iso})
+            invalidate_cache()
+            _notify_mutated()
+            return {"ok": True, "msg": f"已放行教育号「{nick}」（{len(ready_vs)} 条），已通知发布人员安排发布"}
 
         aplog.write("组长看板", f"组长点「已检查，可发」：立即触发发布「{nick}」（{len(ready_vs)} 条无硬伤视频）", level="INFO", account=nick, day_iso=day_iso)
 
@@ -842,6 +1440,289 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
         return {"ok": True, "msg": f"已启动发布「{nick}」（{len(ready_vs)} 条）"}
 
     return {"ok": False, "err": f"不支持的操作：{action}"}
+
+
+def _spawn_vertical_job(st, nick: str, vids: list[apisrc.ApiVideo], day_iso: str, deps: dict | None = None):
+    """并行转竖屏（主机最多 2 路 + 全部在线子端并行），已竖屏自动跳过，实时更新进度条。"""
+    deps = deps or {}
+    total = len(vids)
+    init_steps = [{"key": "vert", "label": "横屏转竖屏", "done": 0, "total": total, "hits": 0}]
+    with _LOCK:
+        _BOARD_CHECKING[nick] = {
+            "label": "转竖屏中", "done": 0, "total": total,
+            "detail": f"正在逐条检测画幅并转竖屏（0/{total}）…",
+            "current": "正在准备开始转竖屏…",
+            "steps": init_steps, "started_at": time.time(),
+        }
+
+    def _run():
+        ff = str(deps.get("ffmpeg_path") or vertical.ffmpeg_path() or "")
+        whub = deps.get("worker_hub") or worker_hub.active_hub()
+        rem_cap = whub.remote_check_capacity() if whub is not None else 0
+        max_w = min(max(2, rem_cap + 2), 12, max(1, total))
+        vert_fn = deps.get("vertical_fn", vertical.to_vertical)
+        cq = vertical.clamp_cq(st.get("vertical_cq", vertical.DEFAULT_CQ)) if st is not None else vertical.DEFAULT_CQ
+        done_n = [0]
+        conv_n = [0]
+        dlock = threading.Lock()
+
+        def _one(v: apisrc.ApiVideo):
+            converted = False
+            short_t = (v.title or "")[:20]
+            try:
+                if nick in _all_running(st) or not os.path.isfile(v.path):
+                    return
+                with _LOCK:
+                    if nick in _BOARD_CHECKING:
+                        _BOARD_CHECKING[nick]["current"] = f"正在检查/转竖屏：《{short_t}》"
+                wh = dimcache.get(v.path)
+                dur = dimcache.get_dur(v.path)
+                if (wh is None or dur is None) and ff:
+                    with _LOCAL_FF_SEM:
+                        info = vertical.probe(v.path, ff)
+                    if info.get("w"):
+                        wh = (int(info["w"]), int(info["h"]))
+                        dur = float(info.get("dur") or 0.0)
+                        dimcache.put(v.path, *wh, dur=dur)
+                if not wh:
+                    return
+                if not (vertical.is_landscape({"w": wh[0], "h": wh[1]}) or vertical.is_squarish({"w": wh[0], "h": wh[1]})):
+                    return
+                # 优先派给在线子端显卡转竖屏，掉线回退本机限流 2 路
+                new_p = ""
+                if vert_fn is vertical.to_vertical and whub is not None:
+                    wid = whub.pick_worker(nick, "vertical", st)
+                    if wid:
+                        try:
+                            new_p, _orig = whub.run_vertical(
+                                st, v.path, account=nick, title=v.title,
+                                keep_orig=False, cq=cq, worker_id=wid,
+                            )
+                        except Exception:
+                            new_p = ""
+                if not new_p:
+                    if vert_fn is vertical.to_vertical:
+                        with _LOCAL_FF_SEM:
+                            new_p, _orig = vert_fn(v.path, ff, keep_orig=False, cq=cq)
+                    else:
+                        new_p, _orig = vert_fn(v.path, ff, keep_orig=False, cq=cq)
+                if new_p and os.path.isfile(new_p):
+                    dimcache.put(new_p, 1080, 1920, dur=float(dur or 0.0))
+                    converted = True
+            except Exception:
+                pass
+            finally:
+                with dlock:
+                    done_n[0] += 1
+                    if converted:
+                        conv_n[0] += 1
+                    dn, cn = done_n[0], conv_n[0]
+                with _LOCK:
+                    ent_c = _BOARD_CHECKING.get(nick)
+                    if ent_c:
+                        ent_c["done"] = dn
+                        ent_c["detail"] = f"正在转竖屏（已处理 {dn}/{total} 条，已转 {cn} 条）…"
+                        if ent_c.get("steps"):
+                            ent_c["steps"][0]["done"] = dn
+
+        try:
+            with ThreadPoolExecutor(max_workers=max_w) as ex:
+                list(ex.map(_one, vids))
+            dimcache.save()
+            aplog.write("成员看板", f"「{nick}」转竖屏完成（扫描 {total} 条，新转 {conv_n[0]} 条）", level="OK", account=nick, day_iso=day_iso)
+        finally:
+            with _LOCK:
+                _BOARD_CHECKING.pop(nick, None)
+            invalidate_cache()
+            _notify_mutated()
+
+    t = threading.Thread(target=_run, daemon=True, name=f"board_vert_{nick}")
+    t.start()
+    return t
+
+
+def _spawn_outro_check_job(st, nick: str, vids: list[apisrc.ApiVideo], day_iso: str, deps: dict | None = None):
+    """成员端专用：仅检查片尾求关注（主机 + 在线子端并行抽尾帧），不跑其他多余项。"""
+    deps = deps or {}
+    total = len(vids)
+    init_steps = [{"key": "outro", "label": "片尾求关注检查", "done": 0, "total": total, "hits": 0}]
+    with _LOCK:
+        _BOARD_CHECKING[nick] = {
+            "label": "查片尾中", "done": 0, "total": total,
+            "detail": f"正在逐条检查片尾求关注（0/{total}）…",
+            "current": "正在准备检查片尾…",
+            "steps": init_steps, "started_at": time.time(),
+        }
+
+    def _run():
+        ff = str(deps.get("ffmpeg_path") or vertical.ffmpeg_path() or "")
+        whub = deps.get("worker_hub") or worker_hub.active_hub()
+        rem_cap = whub.remote_check_capacity() if whub is not None else 0
+        max_w = min(max(3, rem_cap + 2), 16, max(1, total))
+        vis_ai = aiconf.vision(st)
+        ou_fn = deps.get("outro_check_fn", outrocheck.check)
+        done_n = [0]
+        hit_n = [0]
+        dlock = threading.Lock()
+
+        def _one(v: apisrc.ApiVideo):
+            is_hit = False
+            short_t = (v.title or "")[:20]
+            try:
+                if nick in _all_running(st) or not os.path.isfile(v.path):
+                    return
+                with _LOCK:
+                    if nick in _BOARD_CHECKING:
+                        _BOARD_CHECKING[nick]["current"] = f"正在查片尾求关注：《{short_t}》"
+                dur = dimcache.get_dur(v.path)
+                if dur is None and ff:
+                    with _LOCAL_FF_SEM:
+                        info = vertical.probe(v.path, ff)
+                    if info.get("w"):
+                        dur = float(info.get("dur") or 0.0)
+                        dimcache.put(v.path, int(info["w"]), int(info["h"]), dur=dur)
+                dur_f = float(dur or 1.0)
+                ou_res = wmstore.OUTRO.get(v.path)
+                if ou_res is None:
+                    pre_o = None
+                    if ou_fn is outrocheck.check and whub is not None:
+                        wid = whub.pick_worker(nick, "extract_frames", st)
+                        if wid:
+                            try:
+                                _d_o, pre_o = whub.run_extract_frames(
+                                    st, v.path, mode="outro", dur=dur_f,
+                                    account=nick, title=v.title, worker_id=wid,
+                                )
+                            except Exception:
+                                pre_o = None
+                    if ou_fn is outrocheck.check and pre_o is not None:
+                        ou_res = outrocheck.check(v.path, ff, dur_f, vis_ai, pre_frames=pre_o)
+                    elif ou_fn is outrocheck.check and ff:
+                        with _LOCAL_FF_SEM:
+                            ou_res = ou_fn(v.path, ff, dur_f, vis_ai)
+                    elif ou_fn is not outrocheck.check:
+                        ou_res = ou_fn(v.path, ff, dur_f, vis_ai)
+                    if ou_res is not None:
+                        wmstore.OUTRO.put(v.path, ou_res)
+                is_hit = bool(ou_res and wmstore.blocks(ou_res))
+            except Exception:
+                pass
+            finally:
+                with dlock:
+                    done_n[0] += 1
+                    if is_hit:
+                        hit_n[0] += 1
+                    dn, hn = done_n[0], hit_n[0]
+                with _LOCK:
+                    ent_c = _BOARD_CHECKING.get(nick)
+                    if ent_c:
+                        ent_c["done"] = dn
+                        ent_c["detail"] = f"正在检查片尾求关注（{dn}/{total}，发现 {hn} 条）…"
+                        if ent_c.get("steps"):
+                            ent_c["steps"][0]["done"] = dn
+                            ent_c["steps"][0]["hits"] = hn
+
+        try:
+            with ThreadPoolExecutor(max_workers=max_w) as ex:
+                list(ex.map(_one, vids))
+            dimcache.save()
+            aplog.write("成员看板", f"「{nick}」片尾检查完成（共 {total} 条，发现 {hit_n[0]} 条待剪）", level="OK", account=nick, day_iso=day_iso)
+        finally:
+            with _LOCK:
+                _BOARD_CHECKING.pop(nick, None)
+            invalidate_cache()
+            _notify_mutated()
+
+    t = threading.Thread(target=_run, daemon=True, name=f"board_ouchk_{nick}")
+    t.start()
+    return t
+
+
+def _spawn_outro_cut_job(st, nick: str, targets: list[dict[str, Any]], day_iso: str, deps: dict | None = None):
+    """并行剪掉片尾求关注（原片自动备份进 结尾原片/，剪完立即更新缓存变绿）。"""
+    deps = deps or {}
+    total = len(targets)
+    init_steps = [{"key": "cut", "label": "剪掉片尾", "done": 0, "total": total, "hits": 0}]
+    with _LOCK:
+        _BOARD_CHECKING[nick] = {
+            "label": "剪片尾中", "done": 0, "total": total,
+            "detail": f"正在剪掉片尾（0/{total}，原片自动备份）…",
+            "current": "正在准备剪片尾…",
+            "steps": init_steps, "started_at": time.time(),
+        }
+
+    def _run():
+        ff = str(deps.get("ffmpeg_path") or vertical.ffmpeg_path() or "")
+        whub = deps.get("worker_hub") or worker_hub.active_hub()
+        cut_fn = deps.get("cut_outro_fn", outrocheck.cut)
+        done_n = [0]
+        ok_n = [0]
+        dlock = threading.Lock()
+
+        def _one(t_it: dict[str, Any]):
+            ok_cut = False
+            path = str(t_it.get("path") or "")
+            title = str(t_it.get("title") or "")[:20]
+            start_s = float(t_it.get("start") or 0.0)
+            try:
+                if nick in _all_running(st) or not os.path.isfile(path) or start_s <= 0.5:
+                    return
+                with _LOCK:
+                    if nick in _BOARD_CHECKING:
+                        _BOARD_CHECKING[nick]["current"] = f"正在剪片尾：《{title}》"
+                new_p = ""
+                new_dur = start_s
+                if cut_fn is outrocheck.cut and whub is not None:
+                    wid = whub.pick_worker(nick, "cut_outro", st)
+                    if wid:
+                        try:
+                            new_p, _bk, new_dur = whub.run_cut_outro(
+                                st, path, start=start_s, account=nick, title=title, worker_id=wid,
+                            )
+                        except Exception:
+                            new_p = ""
+                if not new_p:
+                    if cut_fn is outrocheck.cut:
+                        with _LOCAL_FF_SEM:
+                            new_p, _bk, new_dur = cut_fn(path, start_s, ff)
+                    else:
+                        new_p, _bk, new_dur = cut_fn(path, start_s, ff)
+                if new_p and os.path.isfile(new_p):
+                    wmstore.OUTRO.put(new_p, {"hits": [], "cut_from": start_s})
+                    wh = dimcache.get(path)
+                    if wh:
+                        dimcache.put(new_p, wh[0], wh[1], dur=float(new_dur or start_s))
+                    ok_cut = True
+            except Exception:
+                pass
+            finally:
+                with dlock:
+                    done_n[0] += 1
+                    if ok_cut:
+                        ok_n[0] += 1
+                    dn, on = done_n[0], ok_n[0]
+                with _LOCK:
+                    ent_c = _BOARD_CHECKING.get(nick)
+                    if ent_c:
+                        ent_c["done"] = dn
+                        ent_c["detail"] = f"正在剪片尾（已完成 {dn}/{total}，成功 {on} 条）…"
+                        if ent_c.get("steps"):
+                            ent_c["steps"][0]["done"] = dn
+
+        try:
+            with ThreadPoolExecutor(max_workers=min(4, max(1, total))) as ex:
+                list(ex.map(_one, targets))
+            dimcache.save()
+            aplog.write("成员看板", f"「{nick}」剪片尾完成（成功 {ok_n[0]}/{total} 条，原片已留底）", level="OK", account=nick, day_iso=day_iso)
+        finally:
+            with _LOCK:
+                _BOARD_CHECKING.pop(nick, None)
+            invalidate_cache()
+            _notify_mutated()
+
+    t = threading.Thread(target=_run, daemon=True, name=f"board_oucut_{nick}")
+    t.start()
+    return t
 
 
 def _notify_mutated():
@@ -1238,6 +2119,19 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .acc-card.done{opacity:.72}
 .acc-card.issues{border-color:var(--warn)}
 .acc-card.running,.acc-card.checking{border-color:var(--acc)}
+.acc-card.submitted{border-color:var(--ok);box-shadow:0 0 0 2px var(--ok-bg),var(--shadow)}
+.acc-card.flash{animation:cardFlash 1.6s ease}
+@keyframes cardFlash{0%,100%{box-shadow:var(--shadow)}35%{box-shadow:0 0 0 4px var(--acc),var(--shadow)}}
+/* 组长右下角实时通知卡片 */
+.notice-stack{position:fixed;right:20px;bottom:20px;z-index:95;display:flex;flex-direction:column;gap:10px;width:348px;max-width:calc(100vw - 28px)}
+.notice-card{background:var(--card);border:1.5px solid var(--ok);border-radius:14px;padding:13px 15px;box-shadow:0 12px 32px rgba(0,0,0,.28);display:flex;flex-direction:column;gap:8px;animation:slideUp .25s cubic-bezier(.2,.8,.2,1)}
+@keyframes slideUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}
+.notice-top{display:flex;align-items:center;gap:8px}
+.notice-dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px var(--ok-bg);flex-shrink:0}
+.notice-title{font-size:14px;font-weight:700;flex:1}
+.notice-time{font-size:11px;color:var(--dim)}
+.notice-body{font-size:12px;color:var(--mu);line-height:1.5}
+.notice-acts{display:flex;justify-content:flex-end;gap:8px}
 .chk-box{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
 .chk-hdr{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--acc);font-weight:600}
 .chk-steps{display:flex;flex-wrap:wrap;gap:6px}
@@ -1307,26 +2201,28 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 <div class="wrap" id="app" hidden>
   <div class="topbar">
     <div>
-      <div class="title">今日发布进度看板 <span class="pill acc" id="dayBadge">今天</span></div>
+      <div class="title"><span id="pageTitle">今日发布进度看板</span> <span class="pill acc" id="dayBadge">今天</span> <span class="pill" id="roleBadge" hidden></span></div>
       <div class="meta" id="syncMeta">连接中…</div>
     </div>
     <div class="spacer"></div>
-    <button class="btn" id="btnRefresh">刷新检查</button>
+    <button class="btn" id="btnRefresh">刷新</button>
     <button class="btn-primary" id="btnCopySum">复制今日汇总</button>
     <button class="btn" id="btnTheme">浅色 / 深色</button>
+    <button class="btn" id="btnLogout">切换口令</button>
   </div>
 
   <div class="rings" id="rings"></div>
 
-  <div class="toolbar">
+  <div class="toolbar" id="toolbar">
     <div class="seg" id="segBar">
       <button class="on" data-f="all">全部</button>
+      <button data-f="submitted" id="segSub" hidden>待复核</button>
       <button data-f="issues">待核对问题</button>
       <button data-f="waiting">待放行</button>
       <button data-f="running">发布中</button>
       <button data-f="done">已发满</button>
     </div>
-    <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--mu);cursor:pointer">
+    <label id="lblUndone" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--mu);cursor:pointer">
       <input type="checkbox" id="chkUndone"> 只看未发满
     </label>
     <input class="search" id="searchBox" placeholder="搜账号或标题…" style="margin-left:auto">
@@ -1334,6 +2230,8 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 
   <div class="grid" id="accGrid"></div>
 </div>
+
+<div class="notice-stack" id="noticeStack"></div>
 
 <dialog id="prevDlg" class="dlg-prev">
   <div style="display:flex;align-items:center;gap:8px">
@@ -1356,8 +2254,26 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 const $ = id => document.getElementById(id);
 let STATE = null, FLT = 'all', TOKEN = localStorage.getItem('lb_tok') || '', POLL_TIMER = null;
 const OPEN_VLIST = new Set();
+const SEEN_NOTICES = new Set();
 const savedTheme = localStorage.getItem('lb_theme') || 'dark';
 document.documentElement.dataset.theme = savedTheme;
+
+function playChime(){
+  try{
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if(!Ctx) return;
+    const ctx = new Ctx();
+    [660, 880].forEach((freq, i)=>{
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'sine'; o.frequency.value = freq;
+      g.gain.setValueAtTime(0.001, ctx.currentTime + i*0.12);
+      g.gain.exponentialRampToValueAtTime(0.12, ctx.currentTime + i*0.12 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i*0.12 + 0.22);
+      o.connect(g); g.connect(ctx.destination);
+      o.start(ctx.currentTime + i*0.12); o.stop(ctx.currentTime + i*0.12 + 0.24);
+    });
+  }catch(e){}
+}
 
 function toast(msg){
   const el = $('toast'); el.textContent = msg; el.classList.add('show');
@@ -1461,10 +2377,49 @@ async function loadState(force=false){
 
 function render(){
   if(!STATE) return;
+  const isMember = STATE.role === 'member';
+  $('pageTitle').textContent = isMember ? `视频预处理工作台` : `今日发布进度看板`;
   $('dayBadge').textContent = STATE.md + ' 今天';
-  $('syncMeta').textContent = `实时同步 · 更新于 ${STATE.now} · 每 6 秒自动刷新`;
-  // 圆环
-  $('rings').innerHTML = (STATE.rings||[]).map(r=>{
+  $('roleBadge').hidden = !isMember;
+  if(isMember) $('roleBadge').textContent = `成员：${STATE.user_name || ''}`;
+  $('btnCopySum').hidden = isMember;
+  $('rings').hidden = isMember;
+  $('toolbar').hidden = isMember && (STATE.accounts||[]).length <= 2;
+  $('syncMeta').textContent = `实时同步 · 更新于 ${STATE.now} · 自动刷新`;
+
+  // 组长右下角通知卡片 + 标题提醒 + 提示音
+  const notices = isMember ? [] : (STATE.notices || []);
+  let hasNewNotice = false;
+  notices.forEach(n=>{
+    if(!SEEN_NOTICES.has(n.id)){
+      SEEN_NOTICES.add(n.id);
+      hasNewNotice = true;
+      try{
+        if(window.Notification && Notification.permission === 'granted'){
+          new Notification(`🔔 ${n.member} 通知检查「${n.nick}」`, {body:`共 ${n.count} 条${n.note ? ' · ' + n.note : ''}`});
+        }
+      }catch(e){}
+    }
+  });
+  if(hasNewNotice) playChime();
+  document.title = notices.length
+    ? `【${notices.length} 条待复核】今日发布进度看板`
+    : (isMember ? `视频预处理工作台 · ${STATE.user_name||''}` : `今日发布进度看板`);
+  $('noticeStack').innerHTML = notices.map(n=>`<div class="notice-card">
+    <div class="notice-top">
+      <span class="notice-dot"></span>
+      <span class="notice-title">${esc(n.member)} 通知检查「${esc(n.nick)}」</span>
+      <span class="notice-time">${esc(n.time)}</span>
+    </div>
+    <div class="notice-body">已完成预处理（共 ${n.count} 条视频）${n.note ? `<br>备注：${esc(n.note)}` : ''}，请组长复核检查。</div>
+    <div class="notice-acts">
+      <button class="btn-sm" onclick="dismissNotice(${n.id})">知道了</button>
+      <button class="btn-primary" style="padding:5px 12px;font-size:12px" onclick="jumpToNotice(${n.id},'${esc(n.nick)}')">去检查这个号</button>
+    </div>
+  </div>`).join('');
+
+  // 圆环（仅组长可见）
+  $('rings').innerHTML = isMember ? '' : (STATE.rings||[]).map(r=>{
     const col = r.color==='ok'?'var(--ok)':(r.color==='warn'?'var(--warn)':'var(--acc)');
     const off = (163.4 * (1 - Math.max(0, Math.min(1, r.pct||0)))).toFixed(1);
     return `<div class="ring-card">
@@ -1483,7 +2438,8 @@ function render(){
 
   // 分段计数
   const c = STATE.counts || {};
-  const mapLbl = {all:`全部 ${c.all||0}`, issues:`待核对 ${c.issues||0}`, waiting:`待放行 ${c.waiting||0}`, running:`发布中 ${c.running||0}`, done:`已发满 ${c.done||0}`};
+  $('segSub').hidden = !(c.submitted > 0);
+  const mapLbl = {all:`全部 ${c.all||0}`, submitted:`待复核 ${c.submitted||0}`, issues:`待核对 ${c.issues||0}`, waiting:`待放行 ${c.waiting||0}`, running:`发布中 ${c.running||0}`, done:`已发满 ${c.done||0}`};
   $('segBar').querySelectorAll('button').forEach(b=>{
     const k=b.dataset.f; b.textContent=mapLbl[k]||k; b.classList.toggle('on', FLT===k);
   });
@@ -1491,11 +2447,14 @@ function render(){
   const kw = ($('searchBox').value||'').trim().toLowerCase();
   const undoneOnly = $('chkUndone').checked;
   const list = (STATE.accounts||[]).filter(a=>{
-    if(undoneOnly && a.state==='done') return false;
-    if(FLT==='issues' && a.state!=='issues') return false;
-    if(FLT==='waiting' && a.state!=='waiting' && a.state!=='ready' && a.state!=='checking') return false;
-    if(FLT==='running' && a.state!=='running') return false;
-    if(FLT==='done' && a.state!=='done') return false;
+    if(!isMember && undoneOnly && a.state==='done') return false;
+    if(!isMember){
+      if(FLT==='submitted' && a.state!=='submitted') return false;
+      if(FLT==='issues' && a.state!=='issues') return false;
+      if(FLT==='waiting' && a.state!=='waiting' && a.state!=='ready' && a.state!=='checking' && a.state!=='submitted') return false;
+      if(FLT==='running' && a.state!=='running') return false;
+      if(FLT==='done' && a.state!=='done') return false;
+    }
     if(kw){
       const hitAcc = (a.nick+a.cat).toLowerCase().includes(kw);
       const hitIt = (a.issues||[]).some(it=>(it.title+it.desc).toLowerCase().includes(kw));
@@ -1505,7 +2464,7 @@ function render(){
   });
 
   if(!list.length){
-    $('accGrid').innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:42px;color:var(--mu)">当前筛选下没有账号</div>`;
+    $('accGrid').innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:42px;color:var(--mu)">${isMember ? '当前还没给你分配账号，或今天文件夹里暂无视频' : '当前筛选下没有账号'}</div>`;
     return;
   }
 
@@ -1514,14 +2473,31 @@ function render(){
     const pct = chkProg
       ? Math.min(100, Math.round((chkProg.done||0)*100/Math.max(1,chkProg.total||1)))
       : (a.quota ? Math.min(100, Math.round(a.sent*100/a.quota)) : (a.sent?100:0));
-    const progTxt = chkProg ? `${chkProg.done} / ${chkProg.total}` : `${a.sent} / ${a.rule || '不限'}`;
-    const fillCls = a.state==='done'?'ok':(a.state==='issues'?'warn':'');
-    const chkBtn = a.can_check
-      ? `<button class="btn-primary" style="padding:6px 12px;font-size:12px" onclick="checkAccount('${esc(a.nick)}',${a.local_count})">开始检查 (${a.unchecked_count}条)</button>`
-      : '';
-    const relBtn = a.can_release
-      ? `<button class="btn-ok" onclick="releaseAccount('${esc(a.nick)}',${a.ready_count},${a.unchecked_count||0})">✓ 已检查，可发</button>`
-      : '';
+    const progTxt = chkProg ? `${chkProg.done} / ${chkProg.total}` : (isMember ? `共 ${a.local_count||0} 条` : `${a.sent} / ${a.rule || '不限'}`);
+    const fillCls = a.state==='done' || a.state==='submitted' ? 'ok' : (a.state==='issues'?'warn':'');
+
+    const acts = [];
+    if(a.can_vertical){
+      const vTxt = a.landscape_count > 0 ? `一键转竖屏 (${a.landscape_count}条)` : `检测并转竖屏 (${a.local_count}条)`;
+      acts.push(`<button class="btn-primary" style="padding:6px 12px;font-size:12px" onclick="convertVertical('${esc(a.nick)}',${a.local_count})">${vTxt}</button>`);
+    }
+    if(a.can_outro_check){
+      const oTxt = a.outro_unchecked_count > 0 ? `查片尾求关注 (${a.outro_unchecked_count}条)` : `重新查片尾`;
+      acts.push(`<button class="btn" style="padding:6px 12px;font-size:12px" onclick="checkOutro('${esc(a.nick)}',${a.local_count})">${oTxt}</button>`);
+    }
+    if(a.can_outro_cut){
+      acts.push(`<button class="btn-warn" onclick="cutOutroAll('${esc(a.nick)}',${(a.outro_items||[]).length})">✂ 一键剪片尾 (${(a.outro_items||[]).length}条)</button>`);
+    }
+    if(a.can_notify){
+      acts.push(`<button class="btn-ok" onclick="notifyLeader('${esc(a.nick)}',${a.local_count})">${a.submitted ? '✓ 再次通知组长' : '✓ 弄好了，通知组长'}</button>`);
+    }
+    if(a.can_check){
+      acts.push(`<button class="btn-primary" style="padding:6px 12px;font-size:12px" onclick="checkAccount('${esc(a.nick)}',${a.local_count})">开始检查 (${a.unchecked_count||a.local_count}条)</button>`);
+    }
+    if(a.can_release){
+      acts.push(`<button class="btn-ok" onclick="releaseAccount('${esc(a.nick)}',${a.ready_count},${a.unchecked_count||0})">✓ 已检查，可发</button>`);
+    }
+
     let chkHtml = '';
     if(a.state==='checking' && chkProg && chkProg.steps && chkProg.steps.length){
       const pills = chkProg.steps.map(s=>{
@@ -1534,16 +2510,42 @@ function render(){
       }).join('');
       const curLine = chkProg.current ? `<div class="chk-cur">${esc(chkProg.current)}</div>` : '';
       chkHtml = `<div class="chk-box">
-        <div class="chk-hdr"><span>检查项目进度（共 ${chkProg.steps.length} 项）</span><span>${chkProg.done} / ${chkProg.total} 条</span></div>
+        <div class="chk-hdr"><span>${esc(chkProg.label||'处理进度')}（共 ${chkProg.steps.length} 项）</span><span>${chkProg.done} / ${chkProg.total} 条</span></div>
         <div class="chk-steps">${pills}</div>
         ${curLine}
       </div>`;
     }
+
+    // 成员端片尾求关注命中清单（带看最后 8 秒、截帧、单条剪片尾）
+    let outroHtml = '';
+    if(isMember && a.outro_items && a.outro_items.length){
+      const orows = a.outro_items.map(it=>`<div class="issue-item">
+        <div class="issue-top">
+          <span class="pill warn">片尾求关注</span>
+          <div class="issue-title">${esc(it.title)}</div>
+        </div>
+        <div class="issue-desc">${esc(it.label)}（将从 ${it.start}s 处剪掉片尾，原片自动备份留底）</div>
+        <div class="issue-acts">
+          <button class="btn-sm" onclick="openOutroPreview('${it.id}','vid')">▶ 看最后 8 秒</button>
+          <button class="btn-sm" onclick="openOutroPreview('${it.id}','shot')">🖼 截帧</button>
+          <button class="btn-primary" style="padding:5px 11px;font-size:12px" onclick="cutOutroOne('${it.id}','${esc(it.title)}')">✂ 剪掉片尾</button>
+        </div>
+      </div>`).join('');
+      outroHtml = `<div class="issue-box">
+        <div class="issue-hdr">
+          <span>查到片尾求关注（${a.outro_items.length} 条）</span>
+          <button class="btn-link" onclick="cutOutroAll('${esc(a.nick)}',${a.outro_items.length})">全部一键剪掉</button>
+        </div>
+        ${orows}
+      </div>`;
+    }
+
     let issueHtml = '';
     if(a.issues && a.issues.length){
       const rows = a.issues.map(it=>{
         const bPrev = it.can_preview ? `<button class="btn-sm" onclick="openPreview('${it.id}','vid')">▶ 看预览</button>` : '';
         const bShot = it.has_shot ? `<button class="btn-sm" onclick="openPreview('${it.id}','shot')">🖼 截帧</button>` : '';
+        const bCut = it.seek_end ? `<button class="btn-sm" onclick="cutOutroOne('${it.id}','${esc(it.title)}')">✂ 剪片尾</button>` : '';
         const bOk = (it.can_approve && !it.can_rename)
           ? `<button class="btn-ok" onclick="approveItem('${it.id}',false)">没问题，放行</button>`
           : (it.can_rename ? `<button class="btn-primary" style="padding:5px 11px;font-size:12px" onclick="renameItem('${it.id}')">改个标题发</button>` : '');
@@ -1557,7 +2559,7 @@ function render(){
             <div class="issue-title">${esc(it.title)}</div>
           </div>
           <div class="issue-desc">${esc(it.desc)}</div>
-          <div class="issue-acts">${bPrev}${bShot}${bOk}${bTrash}${bForceDup}</div>
+          <div class="issue-acts">${bPrev}${bShot}${bCut}${bOk}${bTrash}${bForceDup}</div>
         </div>`;
       }).join('');
       issueHtml = `<div class="issue-box">
@@ -1575,15 +2577,19 @@ function render(){
       let listBox = '';
       if(isOpen){
         listBox = `<div class="vlist">` + a.videos.map((v, idx)=>{
-          const tag = v.badge ? `<span class="pill ${esc(v.tone)}">${esc(v.badge)}</span>`
-            : (v.checked ? `<span class="pill ok">无硬伤</span>` : `<span class="pill">未查</span>`);
+          const tag = isMember
+            ? (v.needs_vertical ? `<span class="pill warn">横屏 ${esc(v.res)}</span>`
+              : (v.outro_hit ? `<span class="pill warn">有片尾</span>`
+                : `<span class="pill ok">${esc(v.res||'已就绪')}</span>`))
+            : (v.badge ? `<span class="pill ${esc(v.tone)}">${esc(v.badge)}</span>`
+              : (v.checked ? `<span class="pill ok">无硬伤</span>` : `<span class="pill">未查</span>`));
           const pb = v.can_preview ? `<button class="btn-sm" onclick="openAnyPreview('${v.id}')">▶ 预览</button>` : '';
           return `<div class="vrow"><span style="color:var(--dim);min-width:22px">${idx+1}.</span>${tag}<span class="vrow-t" title="${esc(v.title)}">${esc(v.title)}</span>${pb}</div>`;
         }).join('') + `</div>`;
       }
       vidsHtml = toggleBtn + listBox;
     }
-    return `<div class="acc-card ${esc(a.state)}">
+    return `<div class="acc-card ${esc(a.state)}" data-nick="${esc(a.nick)}">
       <div class="acc-head">
         <div class="avatar">${esc((a.nick||'?')[0])}</div>
         <div style="flex:1;min-width:0">
@@ -1592,12 +2598,13 @@ function render(){
         </div>
         <span class="pill ${esc(a.tone)}">${esc(a.badge)}</span>
       </div>
-      ${(chkBtn || relBtn) ? `<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">${chkBtn}${relBtn}</div>` : ''}
+      ${acts.length ? `<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">${acts.join('')}</div>` : ''}
       <div class="prog-row">
         <div class="prog-track"><div class="prog-fill ${fillCls}" style="width:${pct}%"></div></div>
         <div class="prog-num">${progTxt}</div>
       </div>
       ${chkHtml}
+      ${outroHtml}
       ${issueHtml}
       ${vidsHtml}
     </div>`;
@@ -1627,6 +2634,86 @@ async function checkAccount(nick, cnt){
   if(!j.ok){toast(j.err||'启动检查失败'); return;}
   toast(j.msg||`已开始检查「${nick}」`);
   await loadState(false);
+}
+
+async function convertVertical(nick, cnt){
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'convert_vertical',nick,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'启动转竖屏失败'); return;}
+  toast(j.msg||`已开始转竖屏「${nick}」`);
+  await loadState(false);
+}
+
+async function checkOutro(nick, cnt){
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'check_outro',nick,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'启动查片尾失败'); return;}
+  toast(j.msg||`已开始查片尾「${nick}」`);
+  await loadState(false);
+}
+
+async function cutOutroAll(nick, cnt){
+  const ok = await ask({title:'一键剪片尾', text:`将自动剪掉「${nick}」这 ${cnt} 条视频结尾的求关注片段（原片自动备份到「结尾原片」文件夹）？`, yes:`开始剪片尾 (${cnt}条)`});
+  if(!ok) return;
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'cut_outro',nick,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'剪片尾失败'); return;}
+  toast(j.msg||'已开始剪片尾');
+  await loadState(false);
+}
+
+async function cutOutroOne(id, title){
+  const ok = await ask({title:'剪掉这条片尾', text:`将剪掉《${title}》结尾的求关注片段（原片自动备份留底）？`, yes:'剪掉片尾'});
+  if(!ok) return;
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'cut_outro',id,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'剪片尾失败'); return;}
+  toast(j.msg||'已开始剪片尾');
+  if($('prevDlg').open) closePreview();
+  await loadState(false);
+}
+
+async function notifyLeader(nick, cnt){
+  const note = await askInput({title:`通知组长检查 · ${nick}`, text:`已处理好这 ${cnt} 条视频？可以附一句简短说明（可留空直接通知）：`, val:'', yes:'发送通知给组长', no:'先不发'});
+  if(note === null) return;
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'notify_leader',nick,note,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'通知失败'); return;}
+  toast(j.msg||'已通知组长');
+  await loadState(false);
+}
+
+async function dismissNotice(id){
+  await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'dismiss_notice',id,day_iso:STATE?.day_iso})});
+  await loadState(false);
+}
+
+async function jumpToNotice(id, nick){
+  FLT = 'all';
+  await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'dismiss_notice',id,day_iso:STATE?.day_iso})});
+  await loadState(false);
+  const el = document.querySelector(`.acc-card[data-nick="${CSS.escape(nick)}"]`);
+  if(el){
+    el.scrollIntoView({behavior:'smooth', block:'center'});
+    el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
+  }
+}
+
+function findOutroItem(id){
+  for(const a of (STATE?.accounts||[])){
+    for(const it of (a.outro_items||[])) if(it.id===id) return it;
+  }
+  return null;
+}
+function openOutroPreview(id, tab){
+  const it = findOutroItem(id); if(!it) return;
+  PREV_ITEM = {
+    id: it.id, account: it.account, title: it.title, badge: '片尾求关注',
+    desc: `${it.label}（建议从 ${it.start}s 处剪掉）`, dur: it.dur||0,
+    can_preview: true, has_shot: it.has_shot, seek_end: true
+  };
+  $('prevTitle').textContent = `[${it.account}] ${it.title}`;
+  $('prevBadge').textContent = '片尾求关注';
+  $('prevDesc').textContent = PREV_ITEM.desc;
+  $('btnSeekEnd').hidden = !(it.dur > 8);
+  showPrevTab(tab==='shot' ? 'shot' : 'vid');
+  $('prevActs').innerHTML = `<button class="btn-primary" onclick="cutOutroOne('${it.id}','${esc(it.title)}')">✂ 剪掉片尾</button><button class="btn" onclick="closePreview()">关闭</button>`;
+  $('prevDlg').showModal();
 }
 
 function openAnyPreview(id){
@@ -1747,6 +2834,12 @@ $('btnCopySum').onclick = ()=>{if(STATE?.copy_text) copyText(STATE.copy_text, '�
 $('btnTheme').onclick = ()=>{
   const nxt = document.documentElement.dataset.theme==='dark'?'light':'dark';
   document.documentElement.dataset.theme = nxt; localStorage.setItem('lb_theme', nxt);
+};
+$('btnLogout').onclick = ()=>{
+  TOKEN = ''; localStorage.removeItem('lb_tok');
+  document.cookie = 'lb_tok=; Path=/board; Max-Age=0';
+  $('pinInput').value = '';
+  showLogin('请输入其他角色访问口令');
 };
 $('segBar').onclick = e=>{const f=e.target.dataset?.f; if(f){FLT=f; render();}};
 $('chkUndone').onchange = render;

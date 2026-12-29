@@ -912,6 +912,7 @@ class AssistantHub(QObject):
     _task_event_sig = Signal(object)
     _ext_start_sig = Signal(str, int)
     _ext_done_sig = Signal(str, object, str)
+    _edu_ready_sig = Signal(str, int)
     key_alert = Signal(str)
     status_changed = Signal(str)
     busy_changed = Signal(bool)
@@ -946,6 +947,7 @@ class AssistantHub(QObject):
         self._task_event_sig.connect(self._on_task_event)
         self._ext_start_sig.connect(self._on_ext_start)
         self._ext_done_sig.connect(self._on_ext_done)
+        self._edu_ready_sig.connect(self._on_edu_ready)
         self._watch_timer = QTimer(self)
         self._watch_timer.setInterval(1000)
         self._watch_timer.timeout.connect(self._on_watch_second)
@@ -1333,6 +1335,15 @@ class AssistantHub(QObject):
 
     def _on_err(self, err: str):
         self._append("assistant", f"出错了：{err}")
+
+    def notify_edu_ready(self, nick: str, count: int):
+        """组长在看板放行教育号时提示发布人员。"""
+        self._edu_ready_sig.emit(str(nick or ""), int(count or 0))
+
+    def _on_edu_ready(self, nick: str, count: int):
+        self._append("assistant", f"📢 组长已检查并放行教育号「{nick}」（{count} 条），可前往「教育」页一键直发！")
+        self.status_changed.emit(f"组长已放行教育号：{nick}（{count} 条）")
+        self.data_changed.emit()
 
     def notify_external_start(self, nick: str, count: int):
         """组长端放行触发发布时从后台线程调用，实时把 AI 助手看板与流水点亮。"""

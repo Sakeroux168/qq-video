@@ -99,6 +99,7 @@ DEFAULTS = {
     "worker_assign": {},           # 按账号指定算力节点:{账号名: "auto" | "local" | "<子端名>"}
     "board_enabled": True,         # 组长局域网网页看板总开关(/board，对方电脑零安装)
     "board_pin": "",               # 组长看板 4~6 位访问口令(留空首次自动生成)
+    "board_members": [],           # 多成员访问码列表:[{"name","pin","accounts":[...],"tools":["vertical","outro"]}]
     "wecom_sheet1_url": "https://doc.weixin.qq.com/sheet/e3_AdAAYQbOAA0CNgGNbaQYXQbmu8mQG?scode=AFsA1wc-AEQQuWp6BHAc4AGwYrAL0&tab=aoqm4g",
     "wecom_sheet1_tab": "企鹅号每日发文情况",
     "wecom_sheet2_url": "https://doc.weixin.qq.com/sheet/e3_AdAAYQbOAA0CNUGW8e7ROS7esVZHW?scode=AFsA1wc-AEQriy4kD0Ac4AGwYrAL0&tab=aabtrw",

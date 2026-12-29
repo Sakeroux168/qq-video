@@ -13470,6 +13470,148 @@ def test_wecom_sheet_autofill(tmp: Path):
     _ = app
 
 
+def test_board_members_and_edu_pilot(tmp: Path):
+    print("[看板多成员访问码 + 教育号转竖屏/剪片尾试点 + 组长右下角通知卡片(2026-12-29)]")
+    import json, socket, urllib.request, urllib.error
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from qe import apiacc, dimcache, lansync, leader_board as LB, wmstore
+    from qe.config import Settings, bj_now
+    from qe.records import Records
+    from gui.board_members_dialog import BoardMembersDialog
+
+    n = bj_now()
+    day_iso = n.strftime("%Y-%m-%d")
+    md = f"{n.month}.{n.day}"
+    edu_root = tmp / "edu_mat"
+    ed_dir = edu_root / md / "小天地"
+    ed_dir.mkdir(parents=True, exist_ok=True)
+    v_land = ed_dir / "横屏带片尾教学.mp4"
+    v_land.write_bytes(b"v" * 4096)
+    dimcache.put(str(v_land), 1920, 1080, dur=35.0)
+    wmstore.OUTRO.put(str(v_land), {"hits": [{"kind": "follow", "start": 30.0}]})
+
+    api_root = tmp / "api_mat"
+    cs_dir = api_root / "CSGO--CSGO战神君" / md
+    cs_dir.mkdir(parents=True, exist_ok=True)
+    v_cs = cs_dir / "CSGO保密视频.mp4"
+    v_cs.write_bytes(b"c" * 4096)
+    dimcache.put(str(v_cs), 1080, 1920, dur=25.0)
+
+    apiacc.save([{"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "c1", "secret": apiacc.seal("s1"), "category": 1604, "enabled": True}])
+    st = Settings(tmp / "st_mem.json")
+    st["material_root"] = str(edu_root)
+    st["api_roots"] = [str(api_root)]
+    st["board_enabled"] = True
+    st["board_pin"] = "9999"
+    st["board_members"] = [
+        {"name": "教育小王", "pin": "2211", "accounts": ["家长小天地"], "tools": ["vertical", "outro"], "enabled": True},
+    ]
+    rec = Records(tmp / "rec_mem.sqlite")
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+
+    rel_events = []
+    LB.register_runtime(on_release_event=lambda k, nk, p: rel_events.append((k, nk, p)))
+    with LB._LOCK:
+        LB._BOARD_NOTICES.clear()
+        LB._BOARD_SUBMISSIONS.clear()
+        LB._EDU_RELEASED.clear()
+    LB.invalidate_cache()
+    srv = lansync.HostServer(st, rec, port=port, token="lan_m")
+    srv.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        def _post(path, obj, tok=""):
+            req = urllib.request.Request(
+                f"{base}{path}", data=json.dumps(obj).encode("utf-8"),
+                headers={"Content-Type": "application/json", **({"X-Board-Token": tok} if tok else {})},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        def _get(path, tok):
+            req = urllib.request.Request(f"{base}{path}", headers={"X-Board-Token": tok})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        # 1. 成员登录与组长登录严格隔离
+        m_log = _post("/board/api/login", {"pin": "2211"})
+        l_log = _post("/board/api/login", {"pin": "9999"})
+        check(m_log["ok"] and m_log["role"] == "member" and m_log["name"] == "教育小王"
+              and l_log["ok"] and l_log["role"] == "leader",
+              f"成员与组长口令自动识别角色 -> m={m_log}, l={l_log}")
+        mtok, ltok = m_log["token"], l_log["token"]
+
+        m_st = _get("/board/api/state", mtok)
+        m_nicks = [a["nick"] for a in m_st["accounts"]]
+        check(m_nicks == ["家长小天地"] and m_st["rings"] == [] and m_st["notices"] == [],
+              f"成员只能看到自己负责的「家长小天地」，不露全组圆环和别的号 -> nicks={m_nicks}")
+        ed_card = m_st["accounts"][0]
+        check(ed_card["can_vertical"] and ed_card["can_outro_check"] and ed_card["can_outro_cut"]
+              and ed_card["can_notify"] and not ed_card["can_release"]
+              and ed_card["landscape_count"] == 1 and len(ed_card["outro_items"]) == 1,
+              f"教育成员页只开放转竖屏/查剪片尾/通知组长，无发布按钮 -> {ed_card}")
+
+        # 2. 越权保护：成员不能看 CSGO 视频，也不能调放行/删移
+        l_st0 = _get("/board/api/state", ltok)
+        cs_vid_id = next(a for a in l_st0["accounts"] if a["nick"] == "CSGO战神君")["videos"][0]["id"]
+        got_403_m = False
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{base}/board/api/media?id={cs_vid_id}", headers={"X-Board-Token": mtok}), timeout=5)
+        except urllib.error.HTTPError as e:
+            got_403_m = (e.code == 403)
+        r_forbid_rel = _post("/board/api/action", {"action": "release_account", "nick": "家长小天地"}, mtok)
+        r_forbid_other = _post("/board/api/action", {"action": "convert_vertical", "nick": "CSGO战神君"}, mtok)
+        check(got_403_m and not r_forbid_rel["ok"] and not r_forbid_other["ok"],
+              f"严防成员越权看别人视频/直接发布/操作他人账号 -> 403={got_403_m}, rel={r_forbid_rel}, other={r_forbid_other}")
+
+        # 3. 教育号转竖屏 + 剪片尾（mock 转码与剪裁）
+        from qe import apisrc as _as
+        t_v = LB._spawn_vertical_job(
+            st, "家长小天地", [_as.ApiVideo(path=str(v_land), title="横屏带片尾教学", account="家长小天地", date=md, folder=str(ed_dir))],
+            day_iso, deps={"vertical_fn": lambda p, ff, **_k: (p, "")},
+        )
+        t_v.join(timeout=5)
+        check(dimcache.get(str(v_land)) == (1080, 1920), f"转竖屏任务完成后分辨率更新为 1080x1920 -> {dimcache.get(str(v_land))}")
+
+        t_c = LB._spawn_outro_cut_job(
+            st, "家长小天地", [{"path": str(v_land), "title": "横屏带片尾教学", "start": 30.0, "dur": 35.0}],
+            day_iso, deps={"cut_outro_fn": lambda p, st_s, ff: (p, "", st_s)},
+        )
+        t_c.join(timeout=5)
+        check(not wmstore.blocks(wmstore.OUTRO.get(str(v_land))), "剪片尾完成后片尾报警清除")
+
+        # 4. 成员点「通知组长」→ 组长端立刻收到右下角未读通知卡片且该号置顶
+        r_nt = _post("/board/api/action", {"action": "notify_leader", "nick": "家长小天地", "note": "已转竖屏并剪完片尾"}, mtok)
+        check(r_nt["ok"] and r_nt.get("notice_id", 0) > 0, f"成员通知组长成功 -> {r_nt}")
+        l_st = _get("/board/api/state", ltok)
+        check(len(l_st["notices"]) == 1 and l_st["notices"][0]["member"] == "教育小王"
+              and l_st["notices"][0]["nick"] == "家长小天地"
+              and l_st["accounts"][0]["nick"] == "家长小天地" and l_st["accounts"][0]["state"] == "submitted",
+              f"组长收到右下角未读通知且家长小天地置顶待复核 -> notices={l_st['notices']}, top={l_st['accounts'][0]['nick']}/{l_st['accounts'][0]['state']}")
+
+        # 5. 组长点「已检查，可发」放行教育号 -> 通知清零 + 触发 edu_ready 回调
+        r_ed_rel = _post("/board/api/action", {"action": "release_account", "nick": "家长小天地"}, ltok)
+        l_st2 = _get("/board/api/state", ltok)
+        check(r_ed_rel["ok"] and l_st2["notices"] == []
+              and any(k == "edu_ready" and nk == "家长小天地" for k, nk, _p in rel_events),
+              f"组长放行教育号成功并通知发布端 -> res={r_ed_rel}, events={rel_events}")
+
+        # 6. 设置页成员管理弹窗冒烟
+        mdlg = BoardMembersDialog(st, f"{base}/board")
+        check(mdlg.lst.count() == 1 and "教育小王" in mdlg.lst.item(0).text(), "成员管理弹窗正常列出已配成员")
+        mdlg.close()
+    finally:
+        srv.stop()
+        LB.register_runtime(None, None, None, None)
+        rec.close()
+    _ = app
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -13614,6 +13756,7 @@ if __name__ == "__main__":
     test_verify_pending_pullback_deletes_remote(tmp)
     test_leader_board_web(tmp)
     test_wecom_sheet_autofill(tmp)
+    test_board_members_and_edu_pilot(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

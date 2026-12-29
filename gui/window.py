@@ -1359,6 +1359,8 @@ class MainWindow(QMainWindow):
                     hub.notify_external_start(nick, int(payload.get("count") or 0))
                 elif kind == "done":
                     hub.notify_external_done(nick, payload.get("report"), str(payload.get("error") or ""))
+                elif kind == "edu_ready":
+                    hub.notify_edu_ready(nick, int(payload.get("count") or 0))
             except Exception:
                 pass
 
@@ -4953,6 +4955,32 @@ class MainWindow(QMainWindow):
         h_burl.addWidget(b_copy_burl)
         h_burl.addWidget(b_open_burl)
         flb.addRow("看板网址", w_burl)
+
+        w_bmem = QWidget()
+        h_bmem = QHBoxLayout(w_bmem)
+        h_bmem.setContentsMargins(0, 0, 0, 0)
+        h_bmem.setSpacing(6)
+        lab_bmem = QLabel("")
+        lab_bmem.setObjectName("muted")
+
+        def _upd_bmem():
+            ms = _LB.list_members(self.st)
+            if ms:
+                lab_bmem.setText(f"已配 {len(ms)} 名成员：" + "、".join(f"{m['name']}({m['pin']})" for m in ms[:5]))
+            else:
+                lab_bmem.setText("未配成员访问码（点右侧新增，可给教育剪辑分配转竖屏+剪片尾）")
+
+        def _open_bmem():
+            from gui.board_members_dialog import BoardMembersDialog
+            BoardMembersDialog(self.st, _board_url_str(), d).exec()
+            _upd_bmem()
+
+        b_bmem = QPushButton("管理成员访问码…")
+        b_bmem.clicked.connect(_open_bmem)
+        _upd_bmem()
+        h_bmem.addWidget(lab_bmem, 1)
+        h_bmem.addWidget(b_bmem)
+        flb.addRow("成员分工", w_bmem)
         outer.addWidget(g_lb)
 
         labs = [fl.itemAt(r, QFormLayout.ItemRole.LabelRole).widget() for fl in (f, f2, f4, f3, fs, f_cache, f5, fh, fc, flb) for r in range(fl.rowCount())
