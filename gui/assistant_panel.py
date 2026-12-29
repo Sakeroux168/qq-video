@@ -3604,21 +3604,46 @@ class _Bubble(QFrame):
         actions = list(msg.get("actions") or [])
         if actions:
             af = QWidget()
-            al = QVBoxLayout(af) if compact else QHBoxLayout(af)
-            al.setContentsMargins(0, 2, 0, 0)
-            al.setSpacing(6)
+            af_v = QVBoxLayout(af)
+            af_v.setContentsMargins(0, 2, 0, 0)
+            af_v.setSpacing(6)
+            cur_row: QHBoxLayout | None = None
+            cur_chars = 0
+            cur_cnt = 0
+            max_row_chars = 16 if compact else 22
             for act in actions:
-                b = QPushButton(str(act.get("label") or "执行"))
+                full_lbl = str(act.get("label") or "执行").strip()
+                disp_lbl = full_lbl if len(full_lbl) <= 22 else (full_lbl[:21] + "…")
+                b = QPushButton(disp_lbl)
+                if disp_lbl != full_lbl:
+                    b.setToolTip(full_lbl)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
                 if act.get("tone") == "primary":
                     b.setObjectName("primary")
                 else:
                     b.setObjectName("pill")
                 b.clicked.connect(lambda _c=False, a=act: self.on_action(a))
-                al.addWidget(b)
                 self.action_buttons.append(b)
-            if not compact:
-                al.addStretch(1)
+                need_new = (
+                    compact
+                    or cur_row is None
+                    or cur_cnt >= 2
+                    or (cur_cnt > 0 and cur_chars + len(disp_lbl) > max_row_chars)
+                )
+                if need_new:
+                    if cur_row is not None:
+                        cur_row.addStretch(1)
+                    cur_row = QHBoxLayout()
+                    cur_row.setContentsMargins(0, 0, 0, 0)
+                    cur_row.setSpacing(6)
+                    af_v.addLayout(cur_row)
+                    cur_chars = 0
+                    cur_cnt = 0
+                cur_row.addWidget(b, 0)
+                cur_chars += len(disp_lbl)
+                cur_cnt += 1
+            if cur_row is not None:
+                cur_row.addStretch(1)
             cv.addWidget(af)
 
         if role == "user":
@@ -3778,6 +3803,7 @@ class AssistantView(QWidget):
         self._msg_lay.addWidget(self.welcome)
         self._msg_lay.addStretch(1)
         self.scroll.setWidget(self._msg_host)
+        self.scroll.viewport().installEventFilter(self)
         parent_lay.addWidget(self.scroll, 1)
 
         # 进度条 / 停止按钮（仅非全自动的普通查询显示，彻底避免和右栏全自动停止按钮重复）
@@ -3892,6 +3918,11 @@ class AssistantView(QWidget):
             b.sync_card()
 
     def eventFilter(self, obj, ev):
+        if hasattr(self, "scroll") and obj is self.scroll.viewport() and ev.type() == QEvent.Type.Resize:
+            vw = self.scroll.viewport().width()
+            if vw > 60:
+                self._msg_host.setMaximumWidth(vw)
+                self.scroll.horizontalScrollBar().setValue(0)
         if obj is self.ed_input and ev.type() == QEvent.Type.KeyPress:
             if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (ev.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 self._send_clicked()

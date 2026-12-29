@@ -20,7 +20,7 @@ def platform_hits(title: str, words=None) -> list[str]:
     t = str(title or "")
     low = t.lower()
     hits = []
-    for w in words or PLATFORM_WORDS:
+    for w in (PLATFORM_WORDS if words is None else words):
         w = str(w).strip()
         if not w:
             continue
