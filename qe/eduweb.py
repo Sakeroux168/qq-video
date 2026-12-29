@@ -61,6 +61,39 @@ def _cookies_path(account: str, create: bool = True) -> str:
     return os.path.join(profile_dir(account, create=create), "_cookies.enc")
 
 
+def _port_file(account: str, create: bool = False) -> str:
+    return os.path.join(profile_dir(account, create=create), "_cdp_port.json")
+
+
+def _read_saved_port(account: str) -> dict:
+    fp = _port_file(account, create=False)
+    if not os.path.isfile(fp):
+        return {}
+    try:
+        d = json.loads(open(fp, encoding="utf-8").read() or "{}")
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_saved_port(account: str, port: int, pid: int, headless: bool):
+    fp = _port_file(account, create=True)
+    try:
+        with open(fp, "w", encoding="utf-8") as f:
+            json.dump({"port": int(port), "pid": int(pid), "headless": bool(headless), "ts": time.time()}, f)
+    except OSError:
+        pass
+
+
+def _clear_saved_port(account: str):
+    fp = _port_file(account, create=False)
+    try:
+        if os.path.isfile(fp):
+            os.remove(fp)
+    except OSError:
+        pass
+
+
 def dump_cookies_from_page(pg: Page, path: str) -> int:
     """用 CDP 读取当前浏览器全部 qq.com / gtimg.com 登录 Cookie（含 HttpOnly 和会话 Cookie），
     DPAPI 加密保存到本地，彻底解决关闭浏览器 / 无头重启后会话 Cookie 丢失的问题。"""
@@ -261,7 +294,21 @@ def _port_pages(port: int) -> list[dict]:
 
 def _shutdown_locked(account: str):
     ent = _pool.pop(account, None)
+    saved = _read_saved_port(account)
     if not ent:
+        # 如果进程池里没有，但磁盘记录着上次遗留的活端口（例如上次崩溃没关干净），也优雅关掉释放 lockfile
+        sp = int(saved.get("port") or 0)
+        if sp and _port_pages(sp):
+            try:
+                pg = Page(_port_pages(sp)[0], timeout=3)
+                try:
+                    pg.cmd("Browser.close", timeout=3)
+                finally:
+                    pg.close()
+                time.sleep(0.5)
+            except Exception:
+                pass
+        _clear_saved_port(account)
         return
     t = ent.get("timer")
     if t is not None:
@@ -273,6 +320,7 @@ def _shutdown_locked(account: str):
     port = int(ent.get("port") or 0)
     if proc is not None:
         graceful_close(proc, port)
+    _clear_saved_port(account)
 
 
 def _arm_idle_locked(account: str):
@@ -357,6 +405,11 @@ def ensure_port(account: str, headless: bool = True, restart: bool = False, url:
                 ent["last_used"] = time.monotonic()
                 _arm_idle_locked(account)
                 return port
+        if not restart:
+            saved = _read_saved_port(account)
+            sp = int(saved.get("port") or 0)
+            if sp > 0 and _port_pages(sp) and (headless or not saved.get("headless")):
+                return sp
         _shutdown_locked(account)
 
         exe = omlogin.browser_path()
@@ -422,6 +475,7 @@ def ensure_port(account: str, headless: bool = True, restart: bool = False, url:
             "last_used": time.monotonic(),
             "timer": None,
         }
+        _write_saved_port(account, port, getattr(proc, "pid", 0) or 0, bool(headless))
         _arm_idle_locked(account)
         return port
 
