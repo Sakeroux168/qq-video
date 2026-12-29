@@ -5,10 +5,10 @@
 """
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QBrush, QColor
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDateEdit, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
-                               QMenu, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDateEdit, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+                               QMenu, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from qe import plan
+from qe import plan, wecom_sheet
 from qe.config import bj_now
 from gui.widgets import StatCards, repolish
 
@@ -54,10 +54,14 @@ class DailyTab(QWidget):
         tip = QLabel("按「哪天发出去的」算,不看素材文件夹的日期")
         tip.setObjectName("muted")
         top.addWidget(tip, 1)
-        self.b_copy = QPushButton("复制,贴到企业微信表")
-        self.b_copy.setObjectName("primary")
-        self.b_copy.setToolTip("复制这天的「游戏 / 教育 / 动漫 / 总发布量」四行(日期、工作内容、品类、规定、实际)。\n"
-                               "到企业微信表「彭超」页,点一下要放的那一格(日期那一列),Ctrl+V 就填好了。")
+        self.b_fill_wecom = QPushButton("一键填企业微信表")
+        self.b_fill_wecom.setObjectName("primary")
+        self.b_fill_wecom.setToolTip("自动把这天数据填进两张企业微信表（表 1「企鹅号每日发文情况」+ 表 2「彭超」），\n"
+                                     "严格锁死只动你的标签页，填完附截图给你确认。")
+        self.b_fill_wecom.clicked.connect(self.fill_wecom_sheets)
+        top.addWidget(self.b_fill_wecom)
+        self.b_copy = QPushButton("复制汇总")
+        self.b_copy.setToolTip("手动复制这天的「游戏 / 教育 / 动漫 / 娱乐 / 总发布量」五行，到企业微信表 Ctrl+V 粘贴。")
         self.b_copy.clicked.connect(self.copy_day)
         top.addWidget(self.b_copy)
         b = QPushButton("复制没达标的号")
@@ -91,6 +95,16 @@ class DailyTab(QWidget):
         self.hint_more.setObjectName("muted")
         hr.addWidget(self.hint_more)
         hr.addStretch(1)
+        self.k_auto_wecom = QCheckBox("发完自动填表")
+        self.k_auto_wecom.setChecked(bool(self.st.get("wecom_sheet_auto", False)))
+        self.k_auto_wecom.setToolTip("勾上后：每次发完视频自动在后台把当天数据更新到两张企业微信表（不用自己动手）")
+        self.k_auto_wecom.toggled.connect(self._toggle_auto_wecom)
+        hr.addWidget(self.k_auto_wecom)
+        b_wc = QPushButton("企业微信表设置…")
+        b_wc.setObjectName("link")
+        b_wc.setToolTip("扫码登录企业微信表格、修改两张表链接或切换静默/前台填表")
+        b_wc.clicked.connect(self.open_wecom_settings)
+        hr.addWidget(b_wc)
         how = QLabel("双击一个号 = 改它每天规定几条")
         how.setObjectName("muted")
         hr.addWidget(how)
@@ -259,6 +273,48 @@ class DailyTab(QWidget):
                 elif q:
                     it.setBackground(yellow if a > q else green if a >= q else red)
                 self.t.setItem(i, c, it)
+
+    def fill_wecom_sheets(self):
+        from gui.wecom_sheet_dialog import run_fill_dialog
+        res = run_fill_dialog(self, self.st, self.rec, self.day())
+        self.k_auto_wecom.blockSignals(True)
+        self.k_auto_wecom.setChecked(bool(self.st.get("wecom_sheet_auto", False)))
+        self.k_auto_wecom.blockSignals(False)
+        if res and hasattr(self.window(), "say"):
+            self.window().say(res.get("summary") or "企业微信表已填好")
+
+    def open_wecom_settings(self):
+        from gui.wecom_sheet_dialog import WecomSheetConfigDialog
+        dlg = WecomSheetConfigDialog(self.st, self)
+        dlg.exec()
+        self.k_auto_wecom.blockSignals(True)
+        self.k_auto_wecom.setChecked(bool(self.st.get("wecom_sheet_auto", False)))
+        self.k_auto_wecom.blockSignals(False)
+
+    def _toggle_auto_wecom(self, on: bool):
+        if on and not wecom_sheet.is_logged_in():
+            r = QMessageBox.question(
+                self,
+                "发完自动填表需要先登录",
+                "开启「发完自动填表」前，需要先扫一次企业微信二维码登录表格。\n现在去扫码登录吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if r != QMessageBox.StandardButton.Yes:
+                self.k_auto_wecom.blockSignals(True)
+                self.k_auto_wecom.setChecked(False)
+                self.k_auto_wecom.blockSignals(False)
+                return
+            self.open_wecom_settings()
+            if not wecom_sheet.is_logged_in():
+                self.k_auto_wecom.blockSignals(True)
+                self.k_auto_wecom.setChecked(False)
+                self.k_auto_wecom.blockSignals(False)
+                return
+        self.st["wecom_sheet_auto"] = bool(on)
+        self.st.save()
+        if hasattr(self.window(), "say"):
+            self.window().say("已开启「发完自动填表」：之后发完视频自动帮你填两张企业微信表" if on else "已关闭「发完自动填表」")
 
     def copy_day(self):
         QApplication.clipboard().setText(plan.as_tsv(self._s))

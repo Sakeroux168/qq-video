@@ -3477,6 +3477,11 @@ class MainWindow(QMainWindow):
         if self._unattended and self._sched_batch_done(ok, bad, ready, err, pub):
             return
         if pub in ("ok", "direct_ok"):
+            try:
+                from qe import wecom_sheet as _ws
+                _ws.schedule_auto_fill(self.st, self.rec)
+            except Exception:
+                pass
             if pub == "direct_ok":
                 n = len(ok)
                 self.say(f"极速直发完成：这批 {n} 条已发出({bj_str()})" + (f"，另有 {len(bad)} 条失败留在原地" if bad else ""))
@@ -3803,6 +3808,11 @@ class MainWindow(QMainWindow):
         self.batch_id = ""
         self._after_batch()
         self.schedule_black_scan()
+        try:
+            from qe import wecom_sheet as _ws
+            _ws.schedule_auto_fill(self.st, self.rec)
+        except Exception:
+            pass
 
     def batch_dropped(self):
         if not self.batch_id:

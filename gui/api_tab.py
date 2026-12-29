@@ -757,6 +757,12 @@ class ApiTab(QWidget):
         else:
             line = "全部收工,今天也很高效"
         s.set_numbers(p["ok"], p["fail"], line, took)
+        if p["ok"]:
+            try:
+                from qe import wecom_sheet as _ws
+                _ws.schedule_auto_fill(self.st, self.rec)
+            except Exception:
+                pass
         if p["ok"] and self.isVisible():
             from gui.widgets import Confetti
             Confetti(self.hero)                         # 发完撒一把彩带

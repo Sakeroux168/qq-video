@@ -99,6 +99,12 @@ DEFAULTS = {
     "worker_assign": {},           # 按账号指定算力节点:{账号名: "auto" | "local" | "<子端名>"}
     "board_enabled": True,         # 组长局域网网页看板总开关(/board，对方电脑零安装)
     "board_pin": "",               # 组长看板 4~6 位访问口令(留空首次自动生成)
+    "wecom_sheet1_url": "https://doc.weixin.qq.com/sheet/e3_AdAAYQbOAA0CNgGNbaQYXQbmu8mQG?scode=AFsA1wc-AEQQuWp6BHAc4AGwYrAL0&tab=aoqm4g",
+    "wecom_sheet1_tab": "企鹅号每日发文情况",
+    "wecom_sheet2_url": "https://doc.weixin.qq.com/sheet/e3_AdAAYQbOAA0CNUGW8e7ROS7esVZHW?scode=AFsA1wc-AEQriy4kD0Ac4AGwYrAL0&tab=aabtrw",
+    "wecom_sheet2_tab": "彭超",
+    "wecom_sheet_auto": False,     # 发完自动把当天汇总填进两张企业微信表（需先扫码登录一次）
+    "wecom_sheet_headless": True,  # 填表时默认后台静默运行（不弹浏览器窗口）
 }
 
 

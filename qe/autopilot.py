@@ -3132,6 +3132,12 @@ def _run_impl(
         + "。"
     )
     aplog.write("批次结束", summary, level=("WARN" if (fail_n or blk_acc_n or was_stopped) else "OK"), day_iso=day_iso)
+    if (pub_n > 0 or ret_n > 0) and not deps:
+        try:
+            from . import wecom_sheet as _ws
+            _ws.schedule_auto_fill(st, rec, day_iso)
+        except Exception:
+            pass
 
     return {
         "day_iso": day_iso,

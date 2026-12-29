@@ -13305,6 +13305,171 @@ def test_leader_board_web(tmp: Path):
         rec.close()
 
 
+def test_wecom_sheet_autofill(tmp: Path):
+    print("[企业微信双表独立网页自动填表(2026-12-29):锁死标签页/表1动态列与公式/表2追加与原地更新/防覆盖/发完自动填表]")
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from qe import apisrc, wecom_sheet as WS
+    from qe.config import Settings
+    from qe.records import Records
+    from gui.daily_tab import DailyTab
+    from gui.wecom_sheet_dialog import WecomSheetConfigDialog
+
+    # 1. 列号转换
+    check(WS.col_letter(1) == "A" and WS.col_letter(13) == "M" and WS.col_letter(37) == "AK"
+          and WS.col_index("AK") == 37 and WS.col_index("M") == 13, "列坐标字母/数字互转准确")
+
+    class FakeSheetDriver:
+        def __init__(self, tab_name: str, cells: dict[str, str]):
+            self.tab = tab_name
+            self.cells = dict(cells)
+            self.writes: list[tuple[str, str]] = []
+
+        def ensure_tab(self, expected_tab: str):
+            if self.tab != expected_tab:
+                raise WS.SheetError(f"安全拦截：当前标签页是「{self.tab}」，不是「{expected_tab}」")
+
+        def goto(self, addr: str):
+            pass
+
+        def read_cell(self, addr: str) -> str:
+            return str(self.cells.get(addr.upper(), ""))
+
+        def write_cell(self, addr: str, val: str):
+            a = addr.upper()
+            self.cells[a] = str(val)
+            self.writes.append((a, str(val)))
+
+    st = Settings(tmp / "st_wc.json")
+    import copy as _copy
+    from qe import plan as _pl
+    dp = _copy.deepcopy(_pl.plan(st))
+    if not any(g.get("cat") == "娱乐" for g in dp):
+        dp.append({"cat": "娱乐", "label": "娱乐总发布量", "accounts": {"娱乐观察室Q": 40, "舞台高光情报局": 40, "娱乐情报局W": 40, "粉圈安利站": 40}})
+        st["daily_plan"] = dp
+    rec = Records(tmp / "rec_wc.sqlite")
+    day_iso = "2026-12-29"
+    # 写入 CSGO 3 条、国漫趣谈 2 条、娱乐观察室Q 4 条（发布日期为 day_iso）
+    for acc_n, cnt in (("CSGO战神君", 3), ("国漫趣谈", 2), ("娱乐观察室Q", 4)):
+        for i in range(cnt):
+            rid = rec.api_begin(apisrc.ApiVideo(path=str(tmp / f"{acc_n}_{i}.mp4"), title=f"{acc_n}片{i}", account=acc_n, date="12.29", folder=str(tmp)))
+            rec.api_finish(rid, "已发")
+            rec.conn.execute("UPDATE posts SET published_at=? WHERE id=?", (f"{day_iso} 12:00:0{i}", rid))
+    rec.conn.commit()
+
+    # 2. 表 1：错标签页严禁写入
+    bad_d1 = FakeSheetDriver("别的标签页", {"AK56": "12月29日"})
+    hit_tab_err = False
+    try:
+        WS.fill_sheet1_with_driver(bad_d1, WS.build_day_payload(st, rec, day_iso), tab_name="企鹅号每日发文情况")
+    except WS.SheetError as e:
+        hit_tab_err = "安全拦截" in str(e)
+    check(hit_tab_err and not bad_d1.writes, "表 1 错标签页立即安全拦截且零写入")
+
+    # 3. 表 1：精准跳过周汇总列、定位 AK 列，写入账号数 + 品类小计 + =SUM(...) 公式
+    s1_cells = {
+        "AG56": "12月26日", "AH56": "12月27日", "AI56": "12月第4周", "AJ56": "12月28日", "AK56": "12月29日",
+        "B57": "PUBG突围君", "B58": "和平精英上分君", "B59": "CSGO战神君",
+        "B60": "DNF连招档案馆", "B61": "LOLM峡谷日常", "B62": "LOL玩家聚集地",
+        "B63": "三角洲密探君", "B64": "云顶上分情报局", "B65": "暗区突围情报局",
+        "B66": "游戏情报馆", "B67": "游研社", "B68": "FPS游戏射击馆",
+        "B69": "QQ飞车漂移学堂", "B70": "光与夜心动剧场l", "A71": "游戏总发布量",
+        "B72": "家长研习空间", "B73": "家长小天地", "A74": "教育总发布量",
+        "B75": "国漫趣谈", "B76": "国漫解说馆z", "B77": "日漫漫谈社", "B78": "日漫解说馆", "A79": "动漫总发布量",
+        "B80": "娱乐观察室Q", "B81": "舞台高光情报局", "B82": "娱乐情报局W", "B83": "粉圈安利站", "A84": "娱乐总发布量",
+        "A85": "总发布量",
+    }
+    d1 = FakeSheetDriver("企鹅号每日发文情况", s1_cells)
+    r1 = WS.fill_sheet1_with_driver(d1, WS.build_day_payload(st, rec, day_iso), tab_name="企鹅号每日发文情况")
+    check(r1["date_col"] == "AK" and d1.cells["AK59"] == "3" and d1.cells["AK75"] == "2" and d1.cells["AK80"] == "4"
+          and d1.cells["AK71"] == "3" and d1.cells["AK79"] == "2" and d1.cells["AK84"] == "4"
+          and d1.cells["AK85"] == "=SUM((AK71,AK74,AK79,AK84))" and "AI59" not in d1.cells,
+          f"表 1 精准写入 AK 列与总发布量公式且绝不碰周汇总列 -> {r1}, AK85={d1.cells.get('AK85')}")
+
+    # 4. 表 2：错标签页（比如刘循淋）严禁写入
+    bad_d2 = FakeSheetDriver("刘循淋", {"M1": "日期", "O1": "品类", "Q1": "实际发布视频条数"})
+    hit_tab2_err = False
+    try:
+        WS.fill_sheet2_with_driver(bad_d2, WS.build_day_payload(st, rec, day_iso), tab_name="彭超")
+    except WS.SheetError as e:
+        hit_tab2_err = "安全拦截" in str(e)
+    check(hit_tab2_err and not bad_d2.writes, "表 2 切到同事标签页立即安全拦截且零写入")
+
+    # 5. 表 2：首次追加到表尾空行（137~141 行）
+    s2_cells = {"M1": "日期", "N1": "工作内容", "O1": "品类", "P1": "规定视频条数", "Q1": "实际发布视频条数"}
+    # 模拟 12月1日~12月27日 共 27 天 * 5 行 = 2..136 行
+    for idx_d in range(27):
+        base_r = 2 + idx_d * 5
+        s2_cells[f"M{base_r}"] = f"12月{idx_d + 1}日"
+        s2_cells[f"N{base_r}"] = "发布企鹅号视频"
+        for k_l, lb in enumerate(("游戏总发布量", "教育总发布量", "动漫总发布量", "娱乐总发布量", "总发布量")):
+            s2_cells[f"O{base_r + k_l}"] = lb
+            s2_cells[f"P{base_r + k_l}"] = "100"
+            s2_cells[f"Q{base_r + k_l}"] = "90"
+
+    d2 = FakeSheetDriver("彭超", s2_cells)
+    r2_add = WS.fill_sheet2_with_driver(d2, WS.build_day_payload(st, rec, day_iso), tab_name="彭超")
+    check(r2_add["mode"] == "append" and r2_add["start_row"] == 137 and r2_add["end_row"] == 141
+          and d2.cells["M137"] == "12月29日" and d2.cells["N137"] == "发布企鹅号视频"
+          and d2.cells["O137"] == "游戏总发布量" and d2.cells["Q137"] == "3" and d2.cells["Q141"] == "9",
+          f"表 2 追加到表尾第 137~141 行正确 -> {r2_add}")
+
+    # 6. 表 2：当天再更新一次（模拟企鹅号核对实发 CSGO=5），自动原地更新第 137~141 行，绝不重复追加
+    p_ver = WS.build_day_payload(st, rec, day_iso, verify_results={"CSGO战神君": {"ok": 5, "live": 5}})
+    r2_upd = WS.fill_sheet2_with_driver(d2, p_ver, tab_name="彭超")
+    check(r2_upd["mode"] == "update" and r2_upd["start_row"] == 137 and d2.cells["Q137"] == "5"
+          and d2.cells["Q141"] == "11" and "M142" not in d2.cells,
+          f"表 2 已有今天日期时原地更新不重复追加，且采用核对实发数 -> {r2_upd}, Q141={d2.cells.get('Q141')}")
+
+    # 7. 表 2：新行若意外非空（例如 Q143 有残留字）直接安全拦截绝不覆盖
+    d2_dirty = FakeSheetDriver("彭超", dict(d2.cells, Q143="同事备注别动"))
+    hit_dirty = False
+    try:
+        WS.fill_sheet2_with_driver(d2_dirty, WS.build_day_payload(st, rec, "2026-12-30"), tab_name="彭超")
+    except WS.SheetError as e:
+        hit_dirty = "安全拦截" in str(e)
+    check(hit_dirty and not d2_dirty.writes, "表 2 目标空行有残留内容时立即拦截防覆盖")
+
+    # 8. 发完自动填表开关（关闭不触发；开启后触发一次，数字没变第二次跳过）
+    WS._LAST_FILLED_FP.clear()
+    st["wecom_sheet_auto"] = False
+    check(not WS.schedule_auto_fill(st, rec, day_iso, delay_sec=0, deps={"driver_factory": lambda k, u: d1 if k == "sheet1" else d2}),
+          "未勾「发完自动填表」时不触发")
+    auto_hits = []
+    st["wecom_sheet_auto"] = True
+    def _fac(k, _u):
+        auto_hits.append(k)
+        return d1 if k == "sheet1" else d2
+    done_ev = []
+    WS.add_auto_listener(done_ev.append)
+    try:
+        ok_s = WS.schedule_auto_fill(st, rec, day_iso, delay_sec=0, deps={"driver_factory": _fac})
+        t0 = _time.monotonic()
+        while not done_ev and _time.monotonic() - t0 < 5.0:
+            _time.sleep(0.05)
+        check(ok_s and len(done_ev) == 1 and done_ev[0].get("ok") and auto_hits == ["sheet1", "sheet2"],
+              f"勾选「发完自动填表」后后台自动更新两张表 -> hits={auto_hits}, ev={done_ev}")
+        # 数字未变再触发：应跳过不再打开浏览器
+        WS.schedule_auto_fill(st, rec, day_iso, delay_sec=0, deps={"driver_factory": _fac})
+        _time.sleep(0.2)
+        check(len(auto_hits) == 2, f"数字无变化时自动跳过不重复填表 -> hits={auto_hits}")
+    finally:
+        WS.remove_auto_listener(done_ev.append)
+
+    # 9. UI 控件冒烟（每日汇总页一键填表按钮 + 发完自动填表复选框 + 设置弹窗）
+    dt = DailyTab(st, rec)
+    check(hasattr(dt, "b_fill_wecom") and hasattr(dt, "k_auto_wecom") and dt.k_auto_wecom.isChecked(),
+          "每日汇总页正常渲染一键填表按钮与自动填表勾选项")
+    cfg_dlg = WecomSheetConfigDialog(st)
+    check("aoqm4g" in cfg_dlg.e_u1.text() and cfg_dlg.e_t2.text() == "彭超",
+          "企业微信填表设置弹窗默认载入两张表链接与锁死标签页名")
+    cfg_dlg.close()
+    dt.close()
+    rec.close()
+    _ = app
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -13448,6 +13613,7 @@ if __name__ == "__main__":
     test_platform_title_auto_clean_and_ui_boot(tmp)
     test_verify_pending_pullback_deletes_remote(tmp)
     test_leader_board_web(tmp)
+    test_wecom_sheet_autofill(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

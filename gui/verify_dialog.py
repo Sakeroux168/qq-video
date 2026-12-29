@@ -177,6 +177,11 @@ class VerifyDialog(QDialog):
         self.b_xls.setEnabled(False)
         self.b_xls.clicked.connect(self.export)
         h.addWidget(self.b_xls)
+        self.b_wecom = QPushButton("填进企业微信表")
+        self.b_wecom.setToolTip("把本次企鹅号核对后的「已发布」实发条数直接填入两张企业微信表（表 1 企鹅号每日发文情况 + 表 2 彭超）")
+        self.b_wecom.setEnabled(False)
+        self.b_wecom.clicked.connect(self.fill_wecom)
+        h.addWidget(self.b_wecom)
         b = QPushButton("关闭")
         b.clicked.connect(self.close)
         h.addWidget(b)
@@ -216,6 +221,7 @@ class VerifyDialog(QDialog):
         self.lab_extra.setText("")
         self.b_back.setEnabled(False)
         self.b_xls.setEnabled(False)
+        self.b_wecom.setEnabled(False)
         self.rows, self.extra, self.results = [], [], {}
         accs = apiacc.check_accounts()                   # 16 个号 + 取了钥匙的教育号(只查不发)
         if self.nicks:
@@ -252,6 +258,14 @@ class VerifyDialog(QDialog):
             QMessageBox.warning(self, "导出表格", f"存不了(文件是不是正开着?):{e.strerror or e}")
             return
         self.lab_done.setText(f"导出好了:{p}")
+
+    def fill_wecom(self):
+        if self.st is None:
+            return
+        from gui.wecom_sheet_dialog import run_fill_dialog
+        res = run_fill_dialog(self, self.st, self.rec, self.day, verify_results=self.results)
+        if res:
+            self.lab_done.setText(res.get("summary") or "企业微信表已填好")
 
     def _one(self, r: dict):
         s = self.sender()
@@ -403,6 +417,7 @@ class VerifyDialog(QDialog):
         self.lab_done.setText((("查完了：" + " · ".join(parts)) if parts else "查完了:软件记的已发,企鹅号「已发布」里都有 ✓")
                               + (" · 刚发 1~2 小时内接口列表有延迟(开着创作罐头登着号再点「查」看实时)" if lag else ""))
         self.b_xls.setEnabled(self.st is not None)
+        self.b_wecom.setEnabled(self.st is not None and len(getattr(self, "days", [self.day])) == 1)
         if self.extra:
             self.lab_extra.setText(f"企鹅号上{'这段日子' if len(getattr(self, 'days', [])) > 1 else '这天'}还有 {len(self.extra)} 条软件没记的(手动发的 / 别的软件发的,不用管):" +
                                    ";".join(f"{n} · {e['title'][:20]}" for n, e in self.extra[:8]) + ("…" if len(self.extra) > 8 else ""))
