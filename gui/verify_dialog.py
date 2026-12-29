@@ -350,7 +350,7 @@ class VerifyDialog(QDialog):
             it.setHidden(key != "all" and bkt != key)
         tips = {
             "sure": "当前只显示「确实没发上」的条目（已自动打勾，直接点「拎回来重发」即可；想看审核/加工中的点上面标签切换）：",
-            "pending": "这些视频企鹅号后台已经收到了，正在审核或转码加工，正常不用管（只有卡很久没动才需要手动打勾拎回）：",
+            "pending": "这些视频企鹅号后台还在审核或转码加工，正常不用管（若卡很久没动，勾选后点「删后台并拎回重发」会先自动删掉后台那条再拎回今天重发）：",
             "other": "这些视频已被删除、被打回或已有同标题记录（默认不打勾，确需补发再手动勾上）：",
             "all": "全部条目一览（红底为确实没发上已打勾，其余为审核/加工中或需看一眼默认不打勾）：",
         }
@@ -358,11 +358,20 @@ class VerifyDialog(QDialog):
 
     def _refresh_back_btn(self):
         checked = 0
+        pend_n = 0
         for k in range(self.miss.count()):
             it = self.miss.item(k)
             if it.checkState() == Qt.CheckState.Checked and not it.data(Qt.ItemDataRole.UserRole + 1):
                 checked += 1
-        self.b_back.setText(f"拎回来重发 (已勾 {checked} 条)" if checked else "拎回来重发")
+                row = self.rows[it.data(Qt.ItemDataRole.UserRole)]
+                if row.get("pending"):
+                    pend_n += 1
+        if not checked:
+            self.b_back.setText("拎回来重发")
+        elif pend_n:
+            self.b_back.setText(f"删后台并拎回重发 (已勾 {checked} 条，含 {pend_n} 条审核/加工中)")
+        else:
+            self.b_back.setText(f"拎回来重发 (已勾 {checked} 条)")
         self.b_back.setEnabled(checked > 0)
 
     def _end(self):
@@ -399,43 +408,97 @@ class VerifyDialog(QDialog):
                                    ";".join(f"{n} · {e['title'][:20]}" for n, e in self.extra[:8]) + ("…" if len(self.extra) > 8 else ""))
 
     def pull_back(self):
-        """打勾的:视频挪回原来的文件夹、记录改成没发成。"""
-        from qe import redo
+        """打勾的:视频挪回原来的文件夹、记录改成没发成。
+        2026-12-29:若勾选了「加工中 / 审核中」条目，先自动从企鹅号后台删除那条（删成功了才拎回本地重发，删失败绝不拎回以防重发）。"""
+        from PySide6.QtWidgets import QApplication
+        from qe import redo, remote_manage
         busy = redo.busy_reason(self)
         if busy:
             QMessageBox.information(self, "拎回来重发", busy)
             return
-        done, bad, room, warn = 0, [], 0, []
+
+        picked = []
         for k in range(self.miss.count()):
             it = self.miss.item(k)
             if it.checkState() != Qt.CheckState.Checked or it.data(Qt.ItemDataRole.UserRole + 1):
                 continue
-            row = self.rows[it.data(Qt.ItemDataRole.UserRole)]
-            if self.st is not None:
-                # 用「找视频重发」那套,连封面挪回今天的文件夹(用户 2026-10-26:16 个号原来挪回老的日期文件夹,今天的页面看不到):
-                # 教育号 = 素材盘今天的日期文件夹(结构照原样);16 个号 = 今天这个号发视频的文件夹(手选过就是手选的那个)
-                from qe import redo
-                from qe.config import bj_now
-                n = bj_now()
-                out = {}
-                _new, why = redo.pull_back(self.st, self.rec, row, f"{n.month}.{n.day}", out)
-                room += out.get("room", 0)                    # 补发不占今天的规定条数(额度在 pull_back 里加,同一条只加一次)
-                warn += out.get("warn") or []
-            else:
-                why = verify.pull_back(self.rec, row)
-            if why:
-                bad.append(f"{row['title'][:20]}:{why}")
-                it.setText(it.text() + f"  ✗ {why}")
-            else:
-                done += 1
-                it.setText("✓ 拎回来了 · " + it.text())
-                it.setData(Qt.ItemDataRole.UserRole + 1, True)
-                it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
-        self.lab_done.setText(f"拎回来 {done} 条(改成没发成;挪回今天的文件夹)→ 去那页刷新、再发" +
-                              (f";{len(bad)} 条没拎回来" if bad else "") +
-                              (f";补发的 {room} 条今天另外加了额度,不占今天的规定条数" if room else "") +
-                              (";" + ";".join(warn[:3]) if warn else ""))
-        self.b_back.setEnabled(False)
+            picked.append((it, self.rows[it.data(Qt.ItemDataRole.UserRole)]))
+        if not picked:
+            return
+
+        pend_picked = [(it, r) for it, r in picked if r.get("pending")]
+        if pend_picked:
+            from gui.api_tab import ask
+            sample = "\n".join(
+                f"· [{r.get('account', '')}] 《{str(r.get('title') or '')[:28]}》（{r.get('flag') or '审核/加工中'}）"
+                for _it, r in pend_picked[:6]
+            )
+            if len(pend_picked) > 6:
+                sample += f"\n· … 等共 {len(pend_picked)} 条"
+            other_n = len(picked) - len(pend_picked)
+            msg = (
+                f"{sample}\n\n"
+                "每条都会先从企鹅号后台删除，删成功后才把本地视频连封面拎回今天文件夹重发；\n"
+                "如果后台没删成，那条不会拎回（防止发重）。"
+                + (f"\n\n另外勾选的 {other_n} 条「确实没发上」会直接拎回。" if other_n else "")
+            )
+            if not ask(
+                self, "删后台并拎回重发", msg,
+                f"删后台并拎回 ({len(picked)} 条)", "先不",
+                head=f"会真从企鹅号后台删掉这 {len(pend_picked)} 条「加工中 / 审核中」的作品，删了找不回来",
+                default_no=True, danger=True,
+            ):
+                return
+
+        done, del_ok, bad, room, warn = 0, 0, [], 0, []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for it, row in picked:
+                was_pending = bool(row.get("pending"))
+                if was_pending:
+                    self.lab_done.setText(f"正在删除企鹅号后台：{row.get('account', '')} · {str(row.get('title') or '')[:20]}…")
+                    QApplication.processEvents()
+                    ok_del, del_msg = remote_manage.delete_pending_row(self.st, row)
+                    if not ok_del:
+                        why = f"后台没删成({del_msg})，为防重发未拎回"
+                        bad.append(f"{row['title'][:20]}:{why}")
+                        it.setText(it.text() + f"  ✗ {why}")
+                        continue
+                    del_ok += 1
+
+                if self.st is not None:
+                    # 用「找视频重发」那套,连封面挪回今天的文件夹(用户 2026-10-26:16 个号原来挪回老的日期文件夹,今天的页面看不到):
+                    # 教育号 = 素材盘今天的日期文件夹(结构照原样);16 个号 = 今天这个号发视频的文件夹(手选过就是手选的那个)
+                    from qe.config import bj_now
+                    n = bj_now()
+                    out = {}
+                    _new, why = redo.pull_back(self.st, self.rec, row, f"{n.month}.{n.day}", out)
+                    room += out.get("room", 0)                # 补发不占今天的规定条数(额度在 pull_back 里加,同一条只加一次)
+                    warn += out.get("warn") or []
+                else:
+                    why = verify.pull_back(self.rec, row)
+                if why:
+                    bad.append(f"{row['title'][:20]}:{why}")
+                    prefix = "（后台已删，但本地未拎回）" if was_pending else ""
+                    it.setText(it.text() + f"  ✗ {prefix}{why}")
+                else:
+                    done += 1
+                    tag = "✓ 已删后台并拎回 · " if was_pending else "✓ 拎回来了 · "
+                    it.setText(tag + it.text())
+                    it.setData(Qt.ItemDataRole.UserRole + 1, True)
+                    it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        self.lab_done.setText(
+            f"拎回来 {done} 条"
+            + (f"（其中 {del_ok} 条已同步删掉企鹅号后台）" if del_ok else "")
+            + "(改成没发成;挪回今天的文件夹)→ 去那页刷新、再发"
+            + (f";{len(bad)} 条失败" if bad else "")
+            + (f";补发的 {room} 条今天另外加了额度,不占今天的规定条数" if room else "")
+            + (";" + ";".join(warn[:3]) if warn else "")
+        )
+        self._refresh_back_btn()
         w = self.parent()
         while w is not None and not hasattr(w, "api_tab"):
             w = w.parent()

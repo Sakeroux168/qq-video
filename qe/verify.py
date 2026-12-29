@@ -188,7 +188,11 @@ def check_edu(cl, rec, nick: str, day: str, plat: list[dict] | None = None, near
             min(len(k), len(_tkey(p["title"]))) >= 8
             and (k.startswith(_tkey(p["title"])) or _tkey(p["title"]).startswith(k)))), None)
         if pend is not None:
-            missing.append(dict(r, why=_pending_why(pend["flag"]), sure=False, pending=True, flag=pend["flag"]))
+            missing.append(dict(
+                r, why=_pending_why(pend["flag"]), sure=False, pending=True, flag=pend["flag"],
+                remote_aid=str(pend.get("aid") or ""), remote_vid=str(pend.get("vid") or ""),
+                remote_source=int(pend.get("source") or 0), remote_sub_source=int(pend.get("sub_source") or 0),
+            ))
             continue
         bad = next((p for p in plat + near if _tkey(p["title"]) == k and not _on(p)), None)
         if bad is not None:
@@ -608,7 +612,11 @@ def check_account(cl, rec, nick: str, day: str, plat: list[dict] | None = None, 
             continue                                       # 前后一天已发布(跨半夜):发上了
         w0 = next((p for p in wait_all if (r["aid"] and p["aid"] == r["aid"]) or (r["vid"] and p["vid"] == r["vid"])), None)
         if w0 is not None:                                 # 还在加工中 / 审核中:未进已发布,列出来但不默认打勾
-            missing.append(dict(r, why=_pending_why(w0["flag"]), sure=False, pending=True, flag=w0["flag"]))
+            missing.append(dict(
+                r, why=_pending_why(w0["flag"]), sure=False, pending=True, flag=w0["flag"],
+                remote_aid=str(w0.get("aid") or r.get("aid") or ""), remote_vid=str(w0.get("vid") or r.get("vid") or ""),
+                remote_source=int(w0.get("source") or 0), remote_sub_source=int(w0.get("sub_source") or 0),
+            ))
             continue
         p0 = next((p for p in plat + near if r["aid"] and p["aid"] == r["aid"]), None)
         if p0 is not None:                                 # 列表里有这篇,但不在线
@@ -634,7 +642,11 @@ def check_account(cl, rec, nick: str, day: str, plat: list[dict] | None = None, 
                     missing.append(dict(r, why="", sure=None, bad="打回", flag=flag))
                 elif flag and t[:10] == day:
                     found_wait.append({"aid": r["aid"], "flag": flag})
-                    missing.append(dict(r, why=_pending_why(flag), sure=False, pending=True, flag=flag))
+                    missing.append(dict(
+                        r, why=_pending_why(flag), sure=False, pending=True, flag=flag,
+                        remote_aid=str(r.get("aid") or ""), remote_vid=str(r.get("vid") or ""),
+                        remote_source=0, remote_sub_source=0,
+                    ))
                 elif flag:
                     missing.append(dict(r, why=f"单查是「{flag}」,但发布时间是 {t[5:16] or '?'}(不是这天),看一眼再决定", sure=False))
                 else:

@@ -12924,6 +12924,92 @@ def test_platform_title_auto_clean_and_ui_boot(tmp: Path):
     check(bad_rew is None, f"AI 输出仍带平台词时严格拦截 -> {bad_rew!r}")
 
 
+def test_verify_pending_pullback_deletes_remote(tmp: Path):
+    print("[核对拎回加工中/审核中(2026-12-29):自动删后台再拎回;取消/删失败绝不拎回防重发]")
+    from unittest import mock
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from qe import apiacc, folders as F, remote_manage, verify
+    from qe.config import Settings
+    from qe.records import Records
+    from gui import api_tab as T
+    from gui.verify_dialog import VerifyDialog
+
+    app = QApplication.instance() or QApplication([])
+    st = Settings(tmp / "st_vp.json")
+    rec = Records(tmp / "rec_vp.sqlite")
+    apiacc.save([{"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "cid", "secret": apiacc.seal("sec"), "category": 1604, "enabled": True}])
+
+    # 1. check_edu / check_account 的 pending 条目保留 remote_aid / remote_vid
+    day = "2026-12-29"
+    v_edu = tmp / "卡加工教育.mp4"
+    v_edu.write_bytes(b"x")
+    rec.prepared(F.Video(path=str(v_edu), title="卡加工教育", account="家长小天地", employee="小王", date="12.29"), "b1")
+    rec.mark_batch_published("b1", f"{day} 10:00:00")
+    res_edu = verify.check_edu(
+        None, rec, "家长小天地", day,
+        plat=[{"aid": "AID_EDU_1", "vid": "VID_EDU_1", "title": "卡加工教育", "flag": "加工中", "deleted": False, "time": f"{day} 10:00:00", "source": 2, "sub_source": 3}],
+        near=[], from_web=True,
+    )
+    m_edu = res_edu["missing"][0]
+    check(m_edu.get("pending") and m_edu.get("remote_aid") == "AID_EDU_1" and m_edu.get("remote_vid") == "VID_EDU_1" and m_edu.get("remote_source") == 2,
+          f"教育号 pending 条目完整保留后台编号 -> {m_edu}")
+
+    # 2. remote_manage.delete_pending_row 分别走 OpenAPI 和网页删稿
+    del_api_calls = []
+
+    class FakeApiCl:
+        def delete_article(self, aid):
+            del_api_calls.append(aid)
+
+    ok1, msg1 = remote_manage.delete_pending_row(
+        st, {"account": "CSGO战神君", "title": "卡审核接口片", "remote_aid": "AID_API_9", "flag": "审核中"},
+        deps={"api_client": lambda _a: FakeApiCl()},
+    )
+    check(ok1 and del_api_calls == ["AID_API_9"], f"16+ 接口号走 OpenAPI 删后台 -> {(ok1, msg1, del_api_calls)}")
+
+    web_calls = []
+    ok2, msg2 = remote_manage.delete_pending_row(
+        st, m_edu,
+        deps={"web_eval": lambda nick, js, item: (web_calls.append((nick, item["aid"], item["vid"])), {"delRes": {"response": {"code": 0}}})[1]},
+    )
+    check(ok2 and web_calls == [("家长小天地", "AID_EDU_1", "VID_EDU_1")], f"教育号走网页两步协议删后台 -> {(ok2, msg2, web_calls)}")
+
+    # 3. VerifyDialog.pull_back：用户取消不删不拎；删失败绝不拎回；删成功先删后拎
+    with mock.patch("gui.verify_dialog.VerifyWorker.start", lambda self_: None):
+        dlg = VerifyDialog(rec, day, parent=None, nicks=["家长小天地"], st=st)
+    dlg._one(res_edu)
+    dlg._apply_filter("pending")
+    it0 = dlg.miss.item(0)
+    it0.setCheckState(Qt.CheckState.Checked)
+    check("删后台并拎回重发" in dlg.b_back.text(), f"勾选审核/加工中后按钮明确提示删后台 -> {dlg.b_back.text()}")
+
+    ops = []
+    # 3a) 点「先不」取消
+    with mock.patch.object(T, "ask", return_value=False), \
+         mock.patch.object(remote_manage, "delete_pending_row", side_effect=lambda *a, **k: (ops.append("del"), (True, "ok"))[1]), \
+         mock.patch("qe.redo.pull_back", side_effect=lambda *a, **k: (ops.append("pull"), ("new.mp4", ""))[1]):
+        dlg.pull_back()
+    check(ops == [], f"点先不取消：不删后台也不拎回 -> {ops}")
+
+    # 3b) 确认但后台删失败 -> 绝不调用 redo.pull_back
+    with mock.patch.object(T, "ask", return_value=True), \
+         mock.patch.object(remote_manage, "delete_pending_row", side_effect=lambda *a, **k: (ops.append("del_fail"), (False, "登录过期"))[1]), \
+         mock.patch("qe.redo.pull_back", side_effect=lambda *a, **k: (ops.append("pull"), ("new.mp4", ""))[1]):
+        dlg.pull_back()
+    check(ops == ["del_fail"] and "后台没删成" in it0.text(), f"后台删失败绝不拎回 -> ops={ops}, txt={it0.text()}")
+
+    # 3c) 确认且后台删成功 -> 先删后台再拎回
+    ops.clear()
+    with mock.patch.object(T, "ask", return_value=True), \
+         mock.patch.object(remote_manage, "delete_pending_row", side_effect=lambda *a, **k: (ops.append("del_ok"), (True, "已在企鹅号删除"))[1]), \
+         mock.patch("qe.redo.pull_back", side_effect=lambda *a, **k: (ops.append("pull_ok"), ("new.mp4", ""))[1]):
+        dlg.pull_back()
+    check(ops == ["del_ok", "pull_ok"] and "已删后台并拎回" in it0.text(), f"先删后台成功再拎回本地 -> ops={ops}, txt={it0.text()}")
+    dlg.close()
+    rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -13065,6 +13151,7 @@ if __name__ == "__main__":
     test_standalone_cover_and_v187(tmp)
     test_eduweb_standalone(tmp)
     test_platform_title_auto_clean_and_ui_boot(tmp)
+    test_verify_pending_pullback_deletes_remote(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

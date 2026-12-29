@@ -512,7 +512,7 @@ def delete_via_web(nick: str, item: dict, *, open_web: bool = True, deps: dict |
             return False, "当前环境禁止连接创作罐头网页"
         tab = verify._open_web_tab(nick) if open_web else verify._find_web_tab(nick)
         if tab is None:
-            return False, f"创作罐头里没找到「{nick}」的企鹅号页面，请先在罐头里打开这个号再删"
+            return False, f"没找到「{nick}」已登录的企鹅号网页（请先点「登录教育网页…」或打开创作罐头 1.8.5 再删）"
         from . import cdp
         pg = cdp.Page(tab, timeout=25)
         try:
@@ -535,6 +535,44 @@ def delete_via_web(nick: str, item: dict, *, open_web: bool = True, deps: dict |
     if str(code) == "-10403":
         return False, f"「{nick}」在创作罐头里的登录已过期，请重新登录后再删"
     return False, f"企鹅号删稿失败（code={code}）：{msg or '未知原因'}"
+
+
+def delete_pending_row(st, row: dict, *, deps: dict | None = None) -> tuple[bool, str]:
+    """核对窗口拎回「加工中 / 审核中」条目时，先自动删除企鹅号后台对应那条，防止重发后平台出现重复视频。
+    - 16+ 接口号：走官方 OpenAPI delete_article（无需开浏览器）；
+    - 教育号：走独立 Edge 网页（或创作罐头 1.8.5）delete_via_web。
+    返回 (成功与否, 中文说明)。"""
+    nick = str(row.get("account") or row.get("nick") or "").strip()
+    title = str(row.get("title") or "").strip()
+    aid = str(row.get("remote_aid") or row.get("aid") or _aid_of(row.get("note") or "")).strip()
+    vid = str(row.get("remote_vid") or row.get("vid") or "").strip()
+    source = int(row.get("remote_source") or row.get("source") or 0)
+    sub_source = int(row.get("remote_sub_source") or row.get("sub_source") or 0)
+    flag = str(row.get("flag") or "审核/加工中").strip()
+
+    if not nick:
+        return False, "缺少账号名，无法定位后台作品"
+    if not aid:
+        return False, "没拿到后台文章编号（article_id），无法自动删除（请点「查」用实时网页再核对一次，或去「后台管理」手动删）"
+
+    meta = account_info(nick, st)
+    if meta.get("has_api") and meta.get("acc"):
+        try:
+            cl = _make_api_client(meta["acc"], deps)
+            cl.delete_article(aid)
+            ok, msg = True, "已在企鹅号删除（接口）"
+        except Exception as e:
+            ok, msg = False, f"企鹅号接口删稿失败：{str(e)[:80]}"
+    else:
+        item = {"nick": nick, "aid": aid, "vid": vid, "source": source, "sub_source": sub_source, "title": title}
+        ok, msg = delete_via_web(nick, item, open_web=True, deps=deps)
+
+    if ok:
+        try:
+            aplog.write("后台删稿", f"[{nick}] 拎回重发前自动删除后台《{title[:40]}》({flag}, aid={aid}) -> {msg}")
+        except Exception:
+            pass
+    return ok, msg
 
 
 def delete_remote_items(
