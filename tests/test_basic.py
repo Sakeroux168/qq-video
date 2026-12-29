@@ -5767,6 +5767,52 @@ def test_find_redo(tmp: Path):
     got15 = redo.locate(st, row15)
     check(os.path.normcase(got15) == os.path.normcase(str(f15)),
           f"纯日期目录「15」归档到「12月/12.15」能靠发布时间自动找回 -> {got15}")
+
+    # 2026-12-29: 「找视频重发」一键「删后台并挪回重发」—— 先删后台成功才挪回；后台删失败绝不乱挪
+    from qe import remote_manage as RM
+    w2 = F.Video(path=str(acc / "10.24" / "一键删并挪测试.mp4"), title="一键删并挪测试", account="CSGO战神君", employee="", date="10.24")
+    rid2 = rec.api_begin(w2)
+    rec.api_finish(rid2, "已发", "article_id=A88 vid=V88")
+    (aarc / "一键删并挪测试.mp4").write_bytes(b"v2")
+    rec.mark_moved(rid2, str(aarc / "一键删并挪测试.mp4"))
+    del_log = []
+    real_del_redo = RM.delete_row_for_redo
+    T.ask = lambda *a, **k: True
+    try:
+        dlg2 = FindDialog(rec, st)
+        dlg2.e.setText("一键删并挪测试")
+        dlg2.find()
+        check(dlg2.b_back.text() == "删后台并挪回重发" and not dlg2.b_back_only.isHidden(),
+              f"16 个号已发视频默认显示「删后台并挪回重发」和「仅挪回本地」 -> {dlg2.b_back.text()}")
+        # 1) 模拟后台删除失败 -> 本地绝不挪动
+        RM.delete_row_for_redo = lambda _st, _r, **_k: (del_log.append(("fail", _r["title"])), (False, "模拟网络失败"))[1]
+        dlg2.pull_back()
+        check((aarc / "一键删并挪测试.mp4").is_file() and rec.status_by_id(rid2) == "已发",
+              "后台删除失败时本地文件不挪、状态不变")
+        # 2) 模拟后台删除成功 -> 先删后台再挪回今天文件夹
+        RM.delete_row_for_redo = lambda _st, _r, **_k: (del_log.append(("ok", _r["title"])), (True, "已在企鹅号删除（接口）"))[1]
+        dlg2.pull_back()
+        md_now = dlg2._md()
+        dst_now = Path(redo.target_dir(st, redo.search(rec, "一键删并挪测试")[0], md_now))
+        check((dst_now / "一键删并挪测试.mp4").is_file() and not (aarc / "一键删并挪测试.mp4").exists()
+              and rec.status_by_id(rid2) == "没发成" and ("ok", "一键删并挪测试") in del_log,
+              f"后台删除成功后自动挪回重发 -> dst={dst_now}, del_log={del_log}")
+    finally:
+        RM.delete_row_for_redo = real_del_redo
+        T.ask = real_ask
+
+    # 教育号无 article_id 时，delete_row_for_redo 通过 web_between 精准按标题定位后删后台
+    edu_del_calls = []
+    ok_ed, msg_ed = RM.delete_row_for_redo(
+        st,
+        {"account": "家长小天地", "title": "幼小衔接测试", "published_at": "2026-12-29 10:00:00", "note": ""},
+        deps={
+            "web_between": lambda *a, **k: [{"aid": "EDU999", "vid": "VE1", "title": "幼小衔接测试", "source": 1, "sub_source": 2}],
+            "web_eval": lambda nick, js, item: (edu_del_calls.append((nick, item["aid"])), {"delRes": {"response": {"code": 0}}})[1],
+        },
+    )
+    check(ok_ed and edu_del_calls == [("家长小天地", "EDU999")],
+          f"教育号无 article_id 时按标题精准查后台并删稿 -> ok={ok_ed}, msg={msg_ed}, calls={edu_del_calls}")
     _ = app
 
 

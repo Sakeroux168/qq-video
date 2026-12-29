@@ -1,13 +1,15 @@
-"""「找视频重发」窗口(用户 2026-10-25):输入标题里的几个字 → 列出发过的 → 选一条:挪回今天 / 明天重发、复制标题、
-(16 个号)在企鹅号上删掉。逻辑在 qe/redo.py。"""
+"""「找视频重发」窗口(用户 2026-10-25 / 2026-12-29 升级):输入标题里的几个字 → 列出发过的 → 选一条:
+一键「删后台并挪回重发」（先删企鹅号后台原稿，确认删掉后再把本地视频与封面挪回今天 / 明天重发），
+也支持「仅挪回本地」「仅删后台」「复制标题」。逻辑在 qe/redo.py 与 qe/remote_manage.py。"""
 import os
+import re
 from datetime import timedelta
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QVBoxLayout)
 
-from qe import redo
+from qe import eduweb, redo, remote_manage
 from qe.config import bj_now
 
 
@@ -17,10 +19,10 @@ class FindDialog(QDialog):
         super().__init__(parent)
         self.rec, self.st, self.after = rec, st, after
         self.setWindowTitle("找视频重发")
-        self.resize(820, 560)
+        self.resize(860, 560)
         v = QVBoxLayout(self)
-        tip = QLabel("输入标题里的几个字,找出发过的视频。选一条:挪回素材盘重发(视频和封面一起,文件夹照原样建好),"
-                     "或者复制标题去企鹅号后台删;16 个号还能直接在企鹅号上删掉。")
+        tip = QLabel("输入标题里的几个字,找出发过的视频。点「删后台并挪回重发」会先自动删掉企鹅号后台原视频，确认删成功后"
+                     "再把视频和封面挪回素材盘重发（如后台已手动删过，可点「仅挪回本地」）。")
         tip.setObjectName("muted")
         tip.setWordWrap(True)
         v.addWidget(tip)
@@ -54,18 +56,42 @@ class FindDialog(QDialog):
         self.b_copy = QPushButton("复制标题(去后台搜)")
         self.b_copy.clicked.connect(self.copy)
         a.addWidget(self.b_copy)
-        self.b_del = QPushButton("在企鹅号上删掉…")
+        self.b_del = QPushButton("仅删后台…")
         self.b_del.setObjectName("danger")
-        self.b_del.setToolTip("16 个号:软件直接在企鹅号上删掉这条(删了找不回)。教育号走罐头,删不了,去后台手动删")
+        self.b_del.setToolTip("只在企鹅号后台删掉这条视频（删了找不回），不挪回本地重发")
         self.b_del.clicked.connect(self.delete)
         a.addWidget(self.b_del)
-        self.b_back = QPushButton("挪回去重发")
+        self.b_back_only = QPushButton("仅挪回本地")
+        self.b_back_only.setToolTip("如果你已经在企鹅号后台手动删过原视频，点这个只把本地视频和封面挪回来")
+        self.b_back_only.clicked.connect(lambda: self.pull_back(delete_remote=False))
+        a.addWidget(self.b_back_only)
+        self.b_back = QPushButton("删后台并挪回重发")
         self.b_back.setObjectName("primary")
         self.b_back.clicked.connect(self.pull_back)
         a.addWidget(self.b_back)
         v.addLayout(a)
         self.rows = []
         self._sel()
+
+    @staticmethod
+    def _already_deleted_remote(r: dict | None) -> bool:
+        if not r:
+            return False
+        note = str(r.get("note") or "")
+        return ("在企鹅号上删掉了" in note) or ("已在企鹅号删除" in note)
+
+    @staticmethod
+    def _can_delete_remote(r: dict | None) -> bool:
+        if not r or r.get("status") != "已发":
+            return False
+        if redo.is_api(r):
+            return True
+        if re.search(r"article_id=\w+", str(r.get("note") or "")):
+            return True
+        try:
+            return bool(eduweb.is_logged_in(str(r.get("account") or "")))
+        except Exception:
+            return False
 
     def find(self):
         self.rows = redo.search(self.rec, self.e.text())
@@ -98,12 +124,25 @@ class FindDialog(QDialog):
         r = self._cur()
         self.b_copy.setEnabled(bool(r))
         no = redo.why_not_movable(r) if r else ""
-        self.b_back.setEnabled(bool(r) and not no and bool(redo.locate(self.st, r)))
-        self.b_back.setToolTip(no or "视频和封面挪回那天的文件夹,记录改成没发,之后能再发(不会自己发)")
+        movable = bool(r) and not no and bool(redo.locate(self.st, r))
+        can_del = self._can_delete_remote(r)
+        will_auto_del = can_del and not self._already_deleted_remote(r)
+
+        self.b_back.setText("删后台并挪回重发" if will_auto_del else "挪回去重发")
+        self.b_back.setEnabled(movable)
+        self.b_back.setToolTip(
+            no or (
+                "先自动在企鹅号后台删掉原视频，确认删掉后再把本地视频和封面挪回重发"
+                if will_auto_del else
+                "视频和封面挪回那天的文件夹,记录改成没发,之后能再发(不会自己发)"
+            )
+        )
+        self.b_back_only.setVisible(will_auto_del)
+        self.b_back_only.setEnabled(movable and will_auto_del)
         if r and no:
             self.lab.setText(no)
-        self.b_del.setEnabled(bool(r) and redo.is_api(r) and r["status"] == "已发")
-        self.b_del.setVisible(not r or redo.is_api(r))
+        self.b_del.setEnabled(can_del)
+        self.b_del.setVisible(not r or can_del or redo.is_api(r))
 
     def copy(self):
         r = self._cur()
@@ -111,7 +150,7 @@ class FindDialog(QDialog):
             QApplication.clipboard().setText(r["title"])
             self.lab.setText("标题复制好了:去企鹅号后台「内容管理」搜一下")
 
-    def pull_back(self):
+    def pull_back(self, delete_remote: bool | None = None):
         r = self._cur()
         if not r:
             return
@@ -122,16 +161,55 @@ class FindDialog(QDialog):
             return
         dst = redo.target_dir(self.st, r, md)
         from gui.api_tab import ask
-        if not ask(self, "挪回去重发", f"「{r['title'][:40]}」\n\n视频和封面挪到:\n{dst}\n\n记录改成没发,之后在"
-                   + ("「16 个号」" if redo.is_api(r) else "「教育号」") + f"页选 {md} 就能再发(不会自己发)。\n"
-                   "企鹅号上原来那条要删的话,记得去后台删(或者先点「在企鹅号上删掉」)。", "挪回去", "先不"):
-            return
+        auto_del = (self._can_delete_remote(r) and not self._already_deleted_remote(r)) if delete_remote is None else bool(delete_remote)
+
+        if auto_del:
+            m = re.search(r"article_id=(\w+)", str(r.get("note") or ""))
+            when = str(r.get("published_at") or "")[5:16] or "?"
+            aid_s = f" · 文章编号 {m.group(1)}" if m else ""
+            if not ask(
+                self,
+                "删后台并挪回重发",
+                f"「{r['title'][:40]}」（{r['account']}）\n发布时间 {when}{aid_s}\n\n"
+                f"将按顺序执行：\n"
+                f"1. 先在企鹅号后台删掉原来那条（删了找不回）；\n"
+                f"2. 确认后台删成功后，把视频和封面挪回：\n{dst}\n\n"
+                f"（如果后台删失败，本地文件不会动；如你已在后台手动删过，请点「仅挪回本地」）",
+                "删后台并挪回",
+                "先不",
+                default_no=True,
+                danger=True,
+            ):
+                return
+            self.lab.setText("正在企鹅号后台删除原视频…")
+            QApplication.processEvents()
+            ok, dmsg = remote_manage.delete_row_for_redo(self.st, r)
+            if not ok:
+                self.lab.setText(f"后台没删成：{dmsg}")
+                QMessageBox.warning(
+                    self,
+                    "删后台没成功，已停止挪回",
+                    f"企鹅号后台删稿失败，为防重复发布，本地视频暂未挪回：\n\n{dmsg}\n\n"
+                    f"如果你确认后台已经删掉了，可以点旁边的「仅挪回本地」。",
+                )
+                return
+            self.rec.note_once(r["id"], "(找视频重发:在企鹅号上删掉了)")
+            del_prefix = f"✓ {dmsg}\n"
+        else:
+            if not ask(self, "挪回去重发", f"「{r['title'][:40]}」\n\n视频和封面挪到:\n{dst}\n\n记录改成没发,之后在"
+                       + ("「16 个号」" if redo.is_api(r) else "「教育号」") + f"页选 {md} 就能再发(不会自己发)。\n"
+                       + ("企鹅号上原来那条若还没删,记得去后台删一下。" if not self._already_deleted_remote(r) else "后台原视频已标记删除。"),
+                       "挪回去", "先不"):
+                return
+            del_prefix = ""
+
         out = {}
         new, why = redo.pull_back(self.st, self.rec, r, md, out)    # 补发不占那天的规定条数:额度在里面加(用户 2026-10-26)
         if why:
-            QMessageBox.warning(self, "挪回去重发", why)
+            QMessageBox.warning(self, "挪回去重发", (f"{del_prefix}但本地挪回失败：" if del_prefix else "") + why)
+            self.find()
             return
-        self.lab.setText(f"挪回去了:{new}" + (f"\n「{r['account']}」{md} 多加了 1 条(补发的这条不占那天的规定条数)" if out.get("room") else "")
+        self.lab.setText(f"{del_prefix}挪回去了:{new}" + (f"\n「{r['account']}」{md} 多加了 1 条(补发的这条不占那天的规定条数)" if out.get("room") else "")
                          + ("\n" + ";".join(out["warn"]) if out.get("warn") else ""))
         if self.after:
             try:
@@ -142,10 +220,9 @@ class FindDialog(QDialog):
 
     def delete(self):
         r = self._cur()
-        if not r or not redo.is_api(r):
+        if not r or not self._can_delete_remote(r):
             return
         from gui.api_tab import ask
-        import re
         m = re.search(r"article_id=(\w+)", r.get("note") or "")
         when = str(r.get("published_at") or "")[5:16] or "?"
         # 审查 2026-10-26:同一个位置发过两次时容易删错 —— 写清楚是哪天发的、文章编号多少
@@ -153,9 +230,16 @@ class FindDialog(QDialog):
                    "在企鹅号上删掉这条?删了找不回来。\n(同一个视频发过好几次的,先去后台对一下是不是这一条)",
                    "删掉", "先不", default_no=True, danger=True):
             return
-        why = redo.delete_on_platform(r)
-        if why:
-            QMessageBox.warning(self, "在企鹅号上删掉", why)
-            return
+        if redo.is_api(r):
+            why = redo.delete_on_platform(r)
+            if why:
+                QMessageBox.warning(self, "在企鹅号上删掉", why)
+                return
+        else:
+            ok, dmsg = remote_manage.delete_row_for_redo(self.st, r)
+            if not ok:
+                QMessageBox.warning(self, "在企鹅号上删掉", dmsg)
+                return
         self.rec.note_once(r["id"], "(找视频重发:在企鹅号上删掉了)")
         self.lab.setText("企鹅号上删掉了。要重发就再点「挪回去重发」")
+        self.find()

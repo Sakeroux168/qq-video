@@ -575,6 +575,53 @@ def delete_pending_row(st, row: dict, *, deps: dict | None = None) -> tuple[bool
     return ok, msg
 
 
+def delete_row_for_redo(st, row: dict, *, deps: dict | None = None) -> tuple[bool, str]:
+    """「找视频重发」一键删后台并挪回重发时调用：
+    - 16+ 接口号（带 article_id）：直接走 OpenAPI delete_article；
+    - 教育号（已登独立网页 / 罐头）：若记录里带 article_id 直接删；没记 article_id 则按发布日期去网页精准按标题查到 aid 再删。
+    找不到唯一匹配绝不乱删，返回 (成功与否, 中文说明)。"""
+    nick = str(row.get("account") or row.get("nick") or "").strip()
+    title = str(row.get("title") or "").strip()
+    aid = str(row.get("remote_aid") or row.get("aid") or _aid_of(row.get("note") or "")).strip()
+    if aid:
+        return delete_pending_row(st, dict(row, flag="找视频重发"), deps=deps)
+
+    meta = account_info(nick, st)
+    if meta.get("has_api"):
+        return False, "软件没记下这条的文章编号（article_id），无法自动删后台，请先去企鹅号后台手动删，再点「仅挪回本地」"
+
+    # 教育号：没记下 article_id 时，按发布日期通过独立网页 / 罐头按标题精确匹配一次
+    pub_day = str(row.get("published_at") or row.get("prepared_at") or "")[:10]
+    if not pub_day or len(pub_day) != 10:
+        pub_day = bj_now().strftime("%Y-%m-%d")
+    web_fn = (deps or {}).get("web_between") or (verify.web_between if verify._can_web() else None)
+    if web_fn is None:
+        return False, "请先登录教育号独立网页（或打开创作罐头 1.8.5）后再删后台，或手动删完点「仅挪回本地」"
+    try:
+        items = web_fn(
+            nick, pub_day, pub_day,
+            max_pages=20, include_pending=True, open_if_needed=True, include_extra=True,
+        ) or []
+    except Exception as e:
+        return False, f"查询企鹅号后台失败：{str(e)[:80]}"
+    tk = _tkey(title)
+    hits = [it for it in items if _tkey(str(it.get("title") or "")) == tk and str(it.get("aid") or "").strip()]
+    if not hits:
+        return False, f"在企鹅号后台（{pub_day}）没找到《{title[:24]}》（可能已经删掉了；如确认已删可点「仅挪回本地」）"
+    if len(hits) > 1:
+        return False, f"后台同天查到 {len(hits)} 条同名作品《{title[:20]}》，为防删错请去「后台管理」手动勾选删除"
+    h0 = hits[0]
+    enriched = dict(
+        row,
+        remote_aid=str(h0.get("aid") or ""),
+        remote_vid=str(h0.get("vid") or ""),
+        remote_source=int(h0.get("source") or 0),
+        remote_sub_source=int(h0.get("sub_source") or 0),
+        flag=str(h0.get("flag") or "找视频重发"),
+    )
+    return delete_pending_row(st, enriched, deps=deps)
+
+
 def delete_remote_items(
     st,
     rec,
