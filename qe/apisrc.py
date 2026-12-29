@@ -122,13 +122,18 @@ def account_folder_list(roots, known=None) -> dict[str, list[str]]:
     同一个号有两个文件夹(「CSGO--X」「CS2--X」/ 两个根目录各一个)都算,不悄悄丢一个。"""
     out: dict[str, list[str]] = {}
     by_folder = {}                                       # 账号管理里「素材文件夹」填的是完整文件夹名的(号名和文件夹里写的不一样时)
+    by_prefix = {}                                       # 账号管理里填的是「--」前面前缀名的(如 source_name='光与夜之恋' 配 '光与夜之恋--光与夜心动剧场')
     if known is not None:
         try:
             from . import apiacc
-            by_folder = {str(a.get("source_name") or "").strip(): a["nick"] for a in apiacc.load()
-                         if a.get("nick") in known and str(a.get("source_name") or "").strip()}
+            for a in apiacc.load():
+                nk = a.get("nick")
+                sn = str(a.get("source_name") or "").strip()
+                if nk in known and sn:
+                    by_folder[sn] = nk
+                    by_prefix.setdefault(sn, nk)
         except Exception:
-            by_folder = {}
+            by_folder, by_prefix = {}, {}
     for root in roots or []:
         try:
             names = sorted(os.listdir(root))
@@ -139,14 +144,19 @@ def account_folder_list(roots, known=None) -> dict[str, list[str]]:
             if not os.path.isdir(p):
                 continue
             nick = nick_of_folder(n)
-            if known is not None and n.strip() in by_folder and nick not in known:
-                out.setdefault(by_folder[n.strip()], []).append(p)
+            ns = n.strip()
+            if known is not None and ns in by_folder and nick not in known:
+                out.setdefault(by_folder[ns], []).append(p)
                 continue
             if known is not None:
                 if nick not in known:
                     # 兼容单横杠 / 多横杠 / 破折号结尾写法:「腾讯系FPS射击游戏-FPS射击游戏馆」「三角洲---三角洲密探君」
-                    ns = n.strip()
                     nick = next((k for k in known if re.search(r"[-—–]+" + re.escape(k) + r"$", ns)), nick)
+                if nick not in known and re.search(r"[-—–]{2,}", ns):
+                    # 兼容「前缀--简称」写法(如「光与夜之恋--光与夜心动剧场」匹配 source_name='光与夜之恋')
+                    pref = re.split(r"[-—–]{2,}", ns)[0].strip()
+                    if pref in by_prefix:
+                        nick = by_prefix[pref]
                 if nick in known:
                     out.setdefault(nick, []).append(p)
             elif "--" in n or any(date_key(x) for x in _subdirs(p)):
