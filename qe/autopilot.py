@@ -101,6 +101,26 @@ _ACC_LOCK = threading.Lock()
 _ACC_LISTENERS: list[Callable[[dict], None]] = []
 _TASK_LOCK = threading.Lock()
 _TASK_LISTENERS: list[Callable[[dict], None]] = []
+_ACTIVE_LOCK = threading.RLock()
+_ACTIVE_RUNS: dict[int, dict[str, dict[str, Any]]] = {}  # run_id -> {nick: {stage, detail}}
+
+
+def active_running() -> dict[str, dict[str, Any]]:
+    """返回此刻全自动引擎正在处理/发布中的全部账号（线程安全、多批次并行互不覆盖），供组长看板实时锁定防冲突。"""
+    out: dict[str, dict[str, Any]] = {}
+    with _ACTIVE_LOCK:
+        for mp in _ACTIVE_RUNS.values():
+            for nk, info in mp.items():
+                out[nk] = dict(info)
+    return out
+
+
+def _board_invalidate_safe() -> None:
+    try:
+        from . import leader_board as _lb
+        _lb.invalidate_cache()
+    except Exception:
+        pass
 
 
 def add_account_listener(fn: Callable[[dict], None]) -> None:
@@ -708,26 +728,36 @@ def _scan_smart_folders(
                 continue
 
             # 数量标注检查（如 11.27(15)）：未凑够则继续巡检；连续 2 次巡检数量未涨则先行发布并提醒
+            # 注意：只叠加“已从这个目录里发出去归档的条数”，既不把别的文件夹算进来，也不让发了 9 条剩 1 条重发时被误卡等待
             exp = intent.get("expected_count")
             if watch is not None and exp is not None and not is_explicit:
+                try:
+                    sent_n = int(rec.sent_in_dir(nick, d_path) or 0) if hasattr(rec, "sent_in_dir") else 0
+                except Exception:
+                    sent_n = 0
                 actual_n = len(raw_vids)
+                total_seen = actual_n + sent_n
                 fk = os.path.normcase(os.path.abspath(d_path))
-                if actual_n < exp:
+                if total_seen < exp:
                     prev_n, stag = watch.count_tracker.get(fk, (-1, 0))
-                    if prev_n == actual_n:
+                    if prev_n == total_seen:
                         stag += 1
                     else:
                         stag = 0
-                    watch.count_tracker[fk] = (actual_n, stag)
+                    watch.count_tracker[fk] = (total_seen, stag)
                     if stag < 2:
                         waiting_folders.append({
                             "account": nick, "folder_name": sub_name, "path": d_path,
-                            "reason": f"文件夹标明 {exp} 条，当前只有 {actual_n} 条（已等 {stag}/2 轮），继续等齐",
+                            "reason": (
+                                f"文件夹标明 {exp} 条，当前已发 {sent_n} 条、夹内 {actual_n} 条（已等 {stag}/2 轮），继续等齐"
+                                if sent_n else
+                                f"文件夹标明 {exp} 条，当前只有 {actual_n} 条（已等 {stag}/2 轮），继续等齐"
+                            ),
                             "kind": "count_wait",
                         })
                         acc_waiting = True
                         continue
-                    count_notes.append(f"[{nick}] {sub_name} 标 {exp} 条实际 {actual_n} 条（连续 2 轮未涨，已先行处理）")
+                    count_notes.append(f"[{nick}] {sub_name} 标 {exp} 条实际 {total_seen} 条（连续 2 轮未涨，已先行处理）")
                     watch.count_tracker.pop(fk, None)
                 else:
                     watch.count_tracker.pop(fk, None)
@@ -1775,14 +1805,18 @@ def run(
 ) -> dict[str, Any]:
     """执行 16 个号全链路自动驾驶（6 阶段），返回结构化战报 dict。全程持有共享盘账号施工牌防多机撞车。"""
     held_groups: list[sharedsync.AccountLockGroup] = []
+    run_id = id(held_groups)
     try:
         return _run_impl(
             st, rec, day=day, accounts=accounts, on_progress=on_progress, stopped=stopped,
             deps=deps, explicit_videos=explicit_videos, watch=watch,
             ignore_platform_words=ignore_platform_words, skip_batch_game_guard=skip_batch_game_guard,
-            _held_groups=held_groups,
+            _held_groups=held_groups, _run_id=run_id,
         )
     finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_RUNS.pop(run_id, None)
+        _board_invalidate_safe()
         for grp in held_groups:
             try:
                 grp.release_all()
@@ -1954,6 +1988,7 @@ def _run_impl(
     ignore_platform_words: bool = False,
     skip_batch_game_guard: bool = False,
     _held_groups: list | None = None,
+    _run_id: int | None = None,
 ) -> dict[str, Any]:
     """执行 16 个号全链路自动驾驶（6 阶段）内部实现。"""
     deps = deps or {}
@@ -2020,6 +2055,11 @@ def _run_impl(
     sent_init = rec.sent_on(day_iso)
     done_set = {x["account"] for x in prep.get("done_accounts") or []}
     wait_by_acc = {wf["account"]: wf for wf in prep.get("waiting_folders") or []}
+    if watch is not None:
+        for wf in (getattr(watch, "waiting_summary", None) or []):
+            if isinstance(wf, dict) and wf.get("account"):
+                wait_by_acc.setdefault(wf["account"], wf)
+    ready_by_acc = {x["account"]: x for x in prep.get("ready_accounts") or []}
     cand_cnt_by_acc: dict[str, int] = {}
     for v in cand_vs:
         cand_cnt_by_acc[v.account] = cand_cnt_by_acc.get(v.account, 0) + 1
@@ -2052,6 +2092,15 @@ def _run_impl(
                 "detail": f"等待「{wf.get('folder_name', '')}」：{wf.get('reason', '')}",
                 "skipped": 0, "outro_cut": 0, "failed": 0,
             }
+        elif nk in ready_by_acc:
+            ri = ready_by_acc[nk]
+            rc = int(ri.get("estimated_run") or ri.get("pending_count") or 0)
+            acc_state[nk] = {
+                "account": nk, "status": "waiting", "stage": f"就绪 {rc} 条",
+                "sent": s0, "target": (0 if is_free else q0), "ready_count": rc,
+                "detail": f"今日目录有 {rc} 条待发，等待下轮处理",
+                "skipped": 0, "outro_cut": 0, "failed": 0,
+            }
         else:
             acc_state[nk] = {
                 "account": nk, "status": "idle", "stage": "无今日夹",
@@ -2059,6 +2108,19 @@ def _run_impl(
                 "detail": "今天素材文件夹还没放进来", "skipped": 0, "outro_cut": 0, "failed": 0,
             }
     _emit_acc({"__batch__": list(acc_state.values())}, deps)
+    if _run_id is not None:
+        init_active = {
+            nk: {
+                "stage": str(info.get("stage") or "发布中"),
+                "detail": str(info.get("detail") or "主机正在处理，已锁定"),
+            }
+            for nk, info in acc_state.items()
+            if info.get("status") == "running"
+        }
+        if init_active:
+            with _ACTIVE_LOCK:
+                _ACTIVE_RUNS[_run_id] = init_active
+            _board_invalidate_safe()
 
     def _set_acc(nk: str, **kw):
         with state_lock:
@@ -2075,6 +2137,14 @@ def _run_impl(
                 cur["failed"] = int(cur.get("failed") or 0) + int(kw.pop("fail_delta"))
             cur.update(kw)
             snap = dict(cur)
+        if _run_id is not None:
+            with _ACTIVE_LOCK:
+                mp = _ACTIVE_RUNS.setdefault(_run_id, {})
+                if snap.get("status") == "running":
+                    mp[nk] = {
+                        "stage": str(snap.get("stage") or "发布中"),
+                        "detail": str(snap.get("detail") or "主机正在处理，已锁定"),
+                    }
         _emit_acc(snap, deps)
 
     if not cand_vs:

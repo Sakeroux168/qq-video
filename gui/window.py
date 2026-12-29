@@ -1316,21 +1316,30 @@ class MainWindow(QMainWindow):
             out = {}
             try:
                 hub = getattr(self, "ai_hub", None)
-                if hub is not None:
-                    for item in (getattr(hub, "_last_accounts", None) or []):
-                        if isinstance(item, dict) and item.get("status") == "running" and item.get("nick"):
-                            out[item["nick"]] = {
+                if hub is not None and hasattr(hub, "account_cards_info"):
+                    for item in (hub.account_cards_info() or []):
+                        if not isinstance(item, dict) or item.get("status") != "running":
+                            continue
+                        nk = str(item.get("account") or item.get("nick") or "").strip()
+                        if nk:
+                            out[nk] = {
                                 "stage": str(item.get("stage") or "发布中"),
-                                "detail": str(item.get("detail") or "正在发布，不予检查"),
+                                "detail": str(item.get("detail") or "主机正在处理，已锁定"),
                             }
             except Exception:
                 pass
             try:
                 atab = getattr(self, "api_tab", None)
-                if atab is not None and hasattr(atab, "running_jobs"):
+                if atab is not None and hasattr(atab, "busy_accounts"):
+                    for nk, title in (atab.busy_accounts() or {}).items():
+                        if nk:
+                            out[nk] = {"stage": str(title or "处理中"), "detail": "主机正在处理，已锁定"}
+                elif atab is not None and hasattr(atab, "running_jobs"):
                     for j in atab.running_jobs():
+                        if getattr(j, "quiet", False):
+                            continue
                         for nk in (getattr(j, "accounts", None) or ()):
-                            out[nk] = {"stage": "发布中", "detail": "主机正在处理，不予检查"}
+                            out[nk] = {"stage": str(getattr(j, "title", "") or "发布中"), "detail": "主机正在处理，已锁定"}
             except Exception:
                 pass
             return out

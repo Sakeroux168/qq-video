@@ -631,6 +631,19 @@ class Records:
                 (f"{day}%",)).fetchall()
         return {r["account"]: int(r["n"]) for r in rows}
 
+    def sent_in_dir(self, account: str, dir_path: str) -> int:
+        """某账号从指定目录（含其 竖屏/ 子目录）里已经发出去几条，用于数量标注夹发了一半/补发剩余条数时不误卡等待。"""
+        if not account or not dir_path:
+            return 0
+        pref = pkey(dir_path).rstrip("\\/") + os.sep
+        with _LOCK:
+            r = self.conn.execute(
+                "SELECT COUNT(DISTINCT pkey) AS n FROM posts WHERE account=? AND status='已发' "
+                "AND substr(pkey, 1, ?) = ?",
+                (account, len(pref), pref),
+            ).fetchone()
+        return int(r["n"] or 0) if r else 0
+
     def published_on(self, day: str) -> list[dict]:
         """这天(北京日期 2026-10-18)发出去的 / 没发成的,按时间排(「今天」页画「今天发了这几批」用)。"""
         with _LOCK:

@@ -133,12 +133,19 @@ def register_runtime(
         _RUNTIME_HOOKS["on_mutated"] = on_mutated
 
 
-def _all_running() -> dict[str, dict[str, Any]]:
+def _all_running(st=None) -> dict[str, dict[str, Any]]:
+    """汇总所有正在处理/发布中的账号（看板直发 + 全自动引擎核心锁 + 主窗口人工任务 + 局域网他机施工牌）。"""
     out: dict[str, dict[str, Any]] = {}
     with _LOCK:
         for k, v in _BOARD_RUNNING.items():
             out[k] = dict(v)
         fn = _RUNTIME_HOOKS.get("get_running")
+    try:
+        from . import autopilot as _AP
+        for k, v in (_AP.active_running() or {}).items():
+            out[k] = dict(v) if isinstance(v, dict) else {"stage": "发布中", "detail": str(v)}
+    except Exception:
+        pass
     if fn is not None:
         try:
             ext = fn() or {}
@@ -147,7 +154,22 @@ def _all_running() -> dict[str, dict[str, Any]]:
                     out[k] = dict(v) if isinstance(v, dict) else {"stage": "发布中", "detail": str(v)}
         except Exception:
             pass
+    if st is not None:
+        try:
+            for k, info in (sharedsync.peer_locks(st) or {}).items():
+                if k and k not in out:
+                    out[k] = {
+                        "stage": "他机发布中",
+                        "detail": f"另一台电脑（{info.get('host') or '他机'}）正在处理此号，已自动锁定",
+                    }
+        except Exception:
+            pass
     return out
+
+
+def _is_checking(nick: str) -> bool:
+    with _LOCK:
+        return str(nick or "") in _BOARD_CHECKING
 
 
 def _vid_id(path: str) -> str:
@@ -474,7 +496,7 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
     """构建组长看板完整 JSON 状态（含 5 个圆环 + 各账号实时状态与 5 类硬伤清单）。"""
     day_iso, md = _today_iso_and_md(day_iso)
     rings, s, copy_text = _build_rings(st, rec, day_iso)
-    running = _all_running()
+    running = _all_running(st)
 
     with _LOCK:
         cache_ok = (
@@ -534,11 +556,14 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
 
         if run_info:
             state = "running"
-            badge = str(run_info.get("stage") or "发布中")
+            st_lbl = str(run_info.get("stage") or "发布中")
+            badge = st_lbl if "锁定" in st_lbl else f"{st_lbl} · 已锁定"
             tone = "acc"
-            detail = str(run_info.get("detail") or "正在发布，不予检查")
+            raw_det = str(run_info.get("detail") or "").strip()
+            detail = f"主机正在处理此号（{raw_det}），已自动锁定暂不可修改" if raw_det and "锁定" not in raw_det else (raw_det or "主机正在发布此号，已自动锁定暂不可修改")
             can_release = False
-            issues = []                               # 正在发的不予检查
+            can_check = False
+            issues = []                               # 正在发的彻底锁死，不露操作按钮也不予检查
             all_vids = []
         elif chk_info:
             state = "checking"
@@ -548,6 +573,9 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
             tone = "acc"
             detail = str(chk_info.get("detail") or f"正在逐条核查损坏、超长、无声与片尾（{c_done}/{c_tot}）…")
             can_release = False
+            can_check = False
+            issues = []                               # 检查未完先锁住修改按钮，查完自动弹出完整问题清单
+            all_vids = []
             chk_prog = {"done": c_done, "total": c_tot}
         elif quota > 0 and sent >= quota and not is_free:
             state = "done"
@@ -638,6 +666,7 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False) -> dict[str,
         "md": md,
         "now": bj_now().strftime("%H:%M:%S"),
         "any_checking": bool(checking_map),
+        "any_running": bool(running),
         "rings": rings,
         "copy_text": copy_text,
         "accounts": accounts_out,
@@ -671,8 +700,10 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
         if ent.get("kind") == "corrupt":
             return {"ok": False, "err": "损坏的视频不能放行，请让剪辑重新导出"}
         path, nick, title = ent["path"], ent["account"], ent["title"]
-        if nick in _all_running():
-            return {"ok": False, "err": f"「{nick}」正在发布中，暂不可操作"}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」正在发布中，已锁定暂不可操作"}
+        if _is_checking(nick):
+            return {"ok": False, "err": f"「{nick}」正在检查中，请等几秒查完再操作"}
         allow_dup = bool(body.get("force_dup"))
         # 写入对应放行标记（与本机完全共用同一套 store）
         try:
@@ -704,8 +735,10 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
         if not new_title or len(new_title) < 2:
             return {"ok": False, "err": "新标题太短，请重新输入"}
         path, nick, old_title = ent["path"], ent["account"], ent["title"]
-        if nick in _all_running():
-            return {"ok": False, "err": f"「{nick}」正在发布中，暂不可改名"}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」正在发布中，已锁定暂不可改名"}
+        if _is_checking(nick):
+            return {"ok": False, "err": f"「{nick}」正在检查中，请等几秒查完再改名"}
         if new_title == old_title:
             return {"ok": False, "err": "新标题和原标题一样，请修改几个字"}
         from . import autopilot as AP
@@ -723,8 +756,10 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
         if not ent or not os.path.isfile(ent["path"]):
             return {"ok": False, "err": "找不到这条视频（可能已移走），请刷新看板"}
         path, nick, title = ent["path"], ent["account"], ent["title"]
-        if nick in _all_running():
-            return {"ok": False, "err": f"「{nick}」正在发布中，暂不可移走"}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」正在发布中，已锁定暂不可移走"}
+        if _is_checking(nick):
+            return {"ok": False, "err": f"「{nick}」正在检查中，请等几秒查完再移走"}
         from . import autopilot as AP
         res = AP.trash_issue_items([{"account": nick, "title": title, "path": path}], day=day_iso)
         if not res.get("moved"):
@@ -738,8 +773,8 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
         nick = str(body.get("nick") or "").strip()
         if not nick:
             return {"ok": False, "err": "缺少账号名"}
-        if nick in _all_running():
-            return {"ok": False, "err": f"「{nick}」正在发布中，无需检查"}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」正在发布中，已锁定暂不可检查"}
         with _LOCK:
             if nick in _BOARD_CHECKING:
                 return {"ok": True, "already_checking": True, "msg": f"「{nick}」正在检查中…"}
@@ -760,8 +795,10 @@ def handle_action(st, rec, body: dict) -> dict[str, Any]:
         nick = str(body.get("nick") or "").strip()
         if not nick:
             return {"ok": False, "err": "缺少账号名"}
-        if nick in _all_running():
+        if nick in _all_running(st):
             return {"ok": True, "already_running": True, "msg": f"「{nick}」已在发布中"}
+        if _is_checking(nick):
+            return {"ok": False, "err": f"「{nick}」正在检查中，请等几秒查完再点可发"}
         # 重新快速扫描该号今日无硬伤视频（含待审核目录）
         enabled_api = {a["nick"]: a for a in (apiacc.load() or []) if a.get("enabled", True)}
         if nick not in enabled_api:
@@ -824,6 +861,8 @@ def _spawn_cluster_check(st, nick: str, vids: list[apisrc.ApiVideo], day_iso: st
 
         def _one(v: apisrc.ApiVideo):
             try:
+                if nick in _all_running(st):
+                    return
                 if not os.path.isfile(v.path) or os.path.getsize(v.path) < 1024:
                     return
                 # 1) 基础探针（分辨率 / 时长 / 有无音轨）
@@ -1299,18 +1338,18 @@ async function doLogin(){
 
 function startPoll(){
   clearInterval(POLL_TIMER);
-  const ms = STATE?.any_checking ? 2500 : 6000;
+  const ms = (STATE?.any_checking || STATE?.any_running) ? 2500 : 6000;
   POLL_TIMER = setInterval(()=>{ if(!$('prevDlg').open) loadState(false); }, ms);
 }
 
 async function loadState(force=false){
   try{
-    const wasChk = !!(STATE?.any_checking);
+    const wasFast = !!(STATE?.any_checking || STATE?.any_running);
     const j = await api('/board/api/state' + (force ? '?force=1' : ''));
     if(!j.ok){toast(j.err||'加载失败'); return;}
     STATE = j;
     render();
-    if(wasChk !== !!(STATE.any_checking)) startPoll();
+    if(wasFast !== !!(STATE.any_checking || STATE.any_running)) startPoll();
   }catch(e){
     if(e.message !== 'need_login') $('syncMeta').textContent = '⚠ 暂时连不上主机，自动重试中…';
   }

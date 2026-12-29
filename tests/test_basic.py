@@ -13173,6 +13173,64 @@ def test_leader_board_web(tmp: Path):
         acc_post = next(a for a in st_post["accounts"] if a["nick"] == "CSGO战神君")
         check(any(it["kind"] == "audio" for it in acc_post["issues"]),
               f"子端检出的无声问题实时显示在看板上 -> {[it['kind'] for it in acc_post['issues']]}")
+        au_id = next(it["id"] for it in acc_post["issues"] if it["kind"] == "audio")
+
+        # 8b. 全自动引擎核心锁（autopilot._ACTIVE_RUNS）实时锁死组长端，不露操作按钮且拒绝改名/移走/放行/检查
+        from qe import autopilot as AP
+        with AP._ACTIVE_LOCK:
+            AP._ACTIVE_RUNS[999001] = {"CSGO战神君": {"stage": "发布中", "detail": "正在上传 1/5"}}
+        try:
+            LB.invalidate_cache()
+            st_lck = json.loads(urllib.request.urlopen(req_st, timeout=5).read().decode("utf-8"))
+            acc_lck = next(a for a in st_lck["accounts"] if a["nick"] == "CSGO战神君")
+            check(acc_lck["state"] == "running" and "已锁定" in acc_lck["badge"]
+                  and acc_lck["issues"] == [] and acc_lck["videos"] == []
+                  and st_lck.get("any_running") is True,
+                  f"主机全自动运行时组长端立即锁死 -> {acc_lck}")
+            for act_body in (
+                {"action": "rename_item", "id": au_id, "new_title": "试图改名标题"},
+                {"action": "trash_item", "id": au_id},
+                {"action": "approve_item", "id": au_id},
+                {"action": "check_account", "nick": "CSGO战神君"},
+            ):
+                r_blk = LB.handle_action(st, rec, act_body)
+                check(not r_blk["ok"] and "锁定" in r_blk["err"],
+                      f"发布中拒绝 {act_body['action']} -> {r_blk}")
+        finally:
+            with AP._ACTIVE_LOCK:
+                AP._ACTIVE_RUNS.pop(999001, None)
+            LB.invalidate_cache()
+
+        # 8c. 正在检查中（_BOARD_CHECKING）同样隐藏待核对按钮并拒绝改名/移走/点可发，防边查边改冲突
+        with LB._LOCK:
+            LB._BOARD_CHECKING["CSGO战神君"] = {"done": 1, "total": 5, "detail": "检查中 1/5"}
+        try:
+            st_ck = LB.get_state(st, rec, day_iso=day_iso, force_scan=False)
+            acc_ck = next(a for a in st_ck["accounts"] if a["nick"] == "CSGO战神君")
+            check(acc_ck["state"] == "checking" and acc_ck["issues"] == [] and acc_ck["videos"] == [],
+                  f"检查中隐藏操作项与视频列表 -> {acc_ck}")
+            r_ck_blk = LB.handle_action(st, rec, {"action": "trash_item", "id": au_id})
+            check(not r_ck_blk["ok"] and "检查中" in r_ck_blk["err"], f"检查中拒绝移走 -> {r_ck_blk}")
+        finally:
+            with LB._LOCK:
+                LB._BOARD_CHECKING.pop("CSGO战神君", None)
+
+        # 8d. 数量标注检查（如 12.29（10）未改比例）必须计入本目录已发条数，避免发了 9 条剩 1 条重发时被误卡等待
+        cnt_dir = acc_dir.parent / f"{md}（10）未改比例"
+        cnt_dir.mkdir(parents=True, exist_ok=True)
+        rem_v = cnt_dir / "剩余第10条重发视频.mp4"
+        rem_v.write_bytes(b"\x00" * 4096)
+        for idx_s in range(9):
+            rid_s = rec.api_begin(apisrc.ApiVideo(path=str(cnt_dir / f"sent_{idx_s}.mp4"), title=f"已发视频{idx_s}", account="CSGO战神君", date=md, folder=str(cnt_dir)))
+            rec.api_finish(rid_s, "已发")
+        w_cnt = AP.WatchState(day_iso=day_iso, md=md, active=True)
+        scan_cnt = AP._scan_smart_folders(
+            st, rec, [{"nick": "CSGO战神君", "enabled": True}], md, day_iso,
+            watch=w_cnt, check_stability=False,
+        )
+        check(any(v.title == "剩余第10条重发视频" for v in scan_cnt["ready_videos"])
+              and not any(w.get("kind") == "count_wait" for w in scan_cnt["waiting_folders"]),
+              f"已发 9 条 + 夹内 1 条 = 10 条不再被 count_wait 误拦截 -> ready={[v.title for v in scan_cnt['ready_videos']]} wait={scan_cnt['waiting_folders']}")
 
         # 9. 总开关关闭立即返回 403
         st["board_enabled"] = False
