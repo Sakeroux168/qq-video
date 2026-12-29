@@ -4147,44 +4147,58 @@ class ApiTab(QWidget):
         self.say(f"批量替换:改了 {n} 条(「{e_find.text()}」→「{e_to.text() or '删掉'}」;点「更多 → 撤销」能改回去)")
 
     def run_topic(self, only: list[int] | None = None):
-        """整理标题:先删乱码尾巴 / @ 那段(titleclean,不用 AI);话题写法不对的按固定规矩改;挂了好几个话题的 AI 留一个。"""
+        """整理标题:删乱码尾巴 / @ / 含平台词的话题(不用 AI);正文含平台词用 AI 照原意改写去掉平台名;话题写法不对的按规矩改;多话题 AI 留一个。"""
         only = self._idle_rows(self.target_rows(only), "整理标题")
         if not only:
             return
+        pwords = self.st.get("api_platform_words") or None
 
-        def base(v):                                 # 先删乱码尾巴 / @ 那段(titleclean),再看话题
-            return titleclean.clean(v.title) or v.title
+        def base(v):                                 # 先删乱码尾巴 / @ 那段 + 含平台词的 #话题(不用 AI),再看正文和话题
+            s = titleclean.clean(v.title) or v.title
+            s, _ = titleclean.strip_platform_tags(s, pwords)
+            return s
+
+        def body_plat(v):
+            return bool(titleclean.body_platform_hits(base(v), pwords))
 
         def multi(v):
             return len(topic.split_topics(base(v))["tags"]) > 1
-        rows = [i for i in only if (multi(self.videos[i]) or topic.bad_format(base(self.videos[i]))
+
+        def needs_ai(v):
+            return multi(v) or body_plat(v)
+
+        rows = [i for i in only if (needs_ai(self.videos[i]) or topic.bad_format(base(self.videos[i]))
                                     or base(self.videos[i]) != self.videos[i].title) and not self._sent(i)]
         if not rows:
-            QMessageBox.information(self, "整理标题", "这些里标题都没问题(没有乱码、@、话题问题)。")
+            QMessageBox.information(self, "整理标题", "这些里标题都没问题(没有乱码、@、平台词、话题问题)。")
             return
-        n_ai = sum(1 for i in rows if multi(self.videos[i]))
+        n_ai_topic = sum(1 for i in rows if multi(self.videos[i]))
+        n_ai_plat = sum(1 for i in rows if body_plat(self.videos[i]))
+        n_ai = sum(1 for i in rows if needs_ai(self.videos[i]))
         n_junk = sum(1 for i in rows if base(self.videos[i]) != self.videos[i].title)
         n_fmt = sum(1 for i in rows if not multi(self.videos[i]) and topic.bad_format(base(self.videos[i])))
         from qe import aiconf
         key = aiconf.text(self.st, str(self.st.get("topic_model") or "qwen-plus"))   # 填了「自己的模型」就问它
         no_key = 0
         if n_ai and not key.key:                         # 新员工试用:原来没 Key 就整个不改 → 不用 AI 的先改,只跳过要 AI 的
-            no_key, n_ai = n_ai, 0
-            rows = [i for i in rows if not multi(self.videos[i])]
+            no_key, n_ai, n_ai_topic, n_ai_plat = n_ai, 0, 0, 0
+            rows = [i for i in rows if not needs_ai(self.videos[i])]
             if not rows:
-                QMessageBox.warning(self, "整理标题", f"这 {no_key} 条挂了好几个话题,要用 AI 挑一个,先在「设置」里填阿里百炼 Key。")
+                QMessageBox.warning(self, "整理标题", f"这 {no_key} 条要 AI 挑话题或改写去掉平台名,先在「设置」里填阿里百炼 Key。")
                 return
         model = str(self.st.get("topic_model") or "qwen-plus")
         lines = []
         if no_key:
-            lines.append(f"· {no_key} 条挂了好几个话题要 AI 挑,还没填阿里百炼 Key,这次先不改(设置里填了再点)")
+            lines.append(f"· {no_key} 条要 AI 挑话题或去正文平台名,还没填阿里百炼 Key,这次先不改(设置里填了再点)")
         if n_junk:
             ex = next(self.videos[i] for i in rows if base(self.videos[i]) != self.videos[i].title)
-            lines.append(f"· {n_junk} 条标题有乱码 / @ 那段:删掉(比如「{ex.title[:30]}」→「{base(ex)[:30]}」)")
+            lines.append(f"· {n_junk} 条标题有乱码 / @ / 含平台词的话题:直接删掉(比如「{ex.title[:30]}」→「{base(ex)[:30]}」)")
+        if n_ai_plat:
+            lines.append(f"· {n_ai_plat} 条标题正文含别的平台名:AI 照原意改写去掉平台名")
         if n_fmt:
             lines.append(f"· {n_fmt} 条话题写法不对 / 结尾多空格:按固定规矩改(不用 AI)")
-        if n_ai:
-            lines.append(f"· {n_ai} 条挂了好几个话题:AI 各留一个最好搜的(游戏 / 电视剧 / 电影 / 动漫名优先)")
+        if n_ai_topic:
+            lines.append(f"· {n_ai_topic} 条挂了好几个话题:AI 各留一个最好搜的(游戏 / 电视剧 / 电影 / 动漫名优先)")
         if not ask(self, "整理标题", f"{self._who(only)}里面:\n" + "\n".join(lines) +
                    "\n\n改文件名,同名的封面图跟着改。改错了可以点「撤销上次改名」。", "整理", "先不"):
             return
@@ -4202,22 +4216,29 @@ class ApiTab(QWidget):
             try:
                 name = None
                 b0 = base(v)
-                if not multi(v):
+                plat_note = ""
+                if titleclean.body_platform_hits(b0, pwords):
+                    rew, hits = titleclean.ai_rewrite_platform_body(b0, key, words=pwords)
+                    if rew:
+                        b0 = rew
+                        plat_note = f"AI 去掉平台词({'/'.join(hits[:2])})"
+                is_multi = len(topic.split_topics(b0)["tags"]) > 1
+                if not is_multi:
                     name = topic.tidy(b0)                # 只是写法不对:固定规矩改,不问 AI
                 else:
                     for k in range(2):                   # 读不出顺序再问一次
                         try:
-                            name = topic.new_name(b0, lambda b, t: topic.ask_ai(b, t, key, model))
+                            name = topic.new_name(b0, lambda b, t: topic.ask_ai(b, t, key, model), platform_words=pwords)
                             break
                         except RuntimeError:
                             if k:
                                 raise
-                if not name and b0 != v.title:          # 只删了乱码 / @
+                if not name and b0 != v.title:          # 只删了乱码 / @ / 含平台词话题 / AI 改写去平台词
                     name = b0
                 if not name:
                     emit(v, "")
                     return
-                note = self._tidy_note(v.title) if not multi(v) else ""
+                note = plat_note or (self._tidy_note(v.title) if not is_multi else "")
                 with lock:
                     moves = topic.rename_logged(v.path, name, self.ledger, at)
                 old = v.title

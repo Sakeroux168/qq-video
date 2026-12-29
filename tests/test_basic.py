@@ -12870,6 +12870,60 @@ def test_eduweb_standalone(tmp: Path):
             check(u.endswith("/edu_shared/0"), f"接口号通过教育号独立网页成功传封面 -> {u}")
 
 
+def test_platform_title_auto_clean_and_ui_boot(tmp: Path):
+    print("[含平台词整理标题(2026-12-29):话题删话题/正文AI照原意改写 + AssistantView 启动不报错]")
+    import json
+    from PySide6.QtWidgets import QApplication
+    from qe import checks, titleclean, topic
+    from qe.config import Settings
+    from qe.records import Records
+    from gui.assistant_panel import AssistantHub, AssistantView
+
+    app = QApplication.instance() or QApplication([])
+    st = Settings(tmp / "st_av.json")
+    rec_av = Records(tmp / "rec_av.sqlite")
+    hub = AssistantHub(st, rec_av)
+    v_full = AssistantView(hub, compact=False)
+    v_cmp = AssistantView(hub, compact=True)
+    check(v_full.scroll is not None and v_cmp.scroll is not None, "AssistantView 全屏/紧凑双模式正常构造不报 ed_input 错")
+    hub.shutdown()
+    rec_av.close()
+
+    # 1. #话题 含平台词：直接删该话题，不调 AI
+    t_tag = "最爱的动漫之一，堪称二次元艺术品——虫师 #动漫 #动漫推荐 #日漫 #虫师 #我在抖音看动漫 #治愈"
+    cleaned, rem = titleclean.strip_platform_tags(t_tag)
+    check(rem == ["#我在抖音看动漫"] and "#我在抖音看动漫" not in cleaned and "#虫师" in cleaned,
+          f"含平台词的话题直接删掉 -> {cleaned!r}, rem={rem}")
+    check(titleclean.body_platform_hits(t_tag) == [], "正文本身不含平台词")
+    final_t = topic.new_name(t_tag, pick=lambda b, tags: "虫师" if "虫师" in tags else tags[0])
+    check(final_t == "最爱的动漫之一，堪称二次元艺术品——虫师 #虫师" and checks.platform_hits(final_t) == [],
+          f"整理话题最终干净无平台词 -> {final_t!r}")
+
+    # 2. 正文含平台词：AI 照原意改写去掉平台名，保留干净话题
+    t_body = "刷抖音刷到这个神操作笑死我了 #我在快手看游戏 #和平精英"
+    check(titleclean.body_platform_hits(t_body) == ["抖音"], "识别正文平台词")
+    fake_cache = str(tmp / "plat_cache.json")
+    ai_calls = []
+
+    def fake_post(ai_obj, prompt, max_tok, timeout):
+        ai_calls.append(prompt)
+        return json.dumps({"clean_body": "刷到这个神操作笑死我了"}, ensure_ascii=False)
+
+    rew, hits = titleclean.ai_rewrite_platform_body(t_body, "k", cache_path=fake_cache, post=fake_post)
+    check(rew == "刷到这个神操作笑死我了 #和平精英" and checks.platform_hits(rew) == [],
+          f"正文平台词 AI 改写 + 含平台词话题删除 -> {rew!r}, hits={hits}")
+    # 缓存命中不再重复调 AI
+    rew2, _ = titleclean.ai_rewrite_platform_body(t_body, "k", cache_path=fake_cache, post=fake_post)
+    check(rew2 == rew and len(ai_calls) == 1, f"缓存生效不重复调 AI -> calls={len(ai_calls)}")
+
+    # 3. AI 输出仍残留平台词 → 严格拒绝，绝不放行脏标题
+    def bad_post(ai_obj, prompt, max_tok, timeout):
+        return json.dumps({"clean_body": "在B站看到的绝活"}, ensure_ascii=False)
+
+    bad_rew, _ = titleclean.ai_rewrite_platform_body("B站百万播放绝活 #三角洲行动", "k", cache_path=str(tmp / "plat_bad.json"), post=bad_post)
+    check(bad_rew is None, f"AI 输出仍带平台词时严格拦截 -> {bad_rew!r}")
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -13010,6 +13064,7 @@ if __name__ == "__main__":
     test_unsure_auto_probe_and_republish(tmp)
     test_standalone_cover_and_v187(tmp)
     test_eduweb_standalone(tmp)
+    test_platform_title_auto_clean_and_ui_boot(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

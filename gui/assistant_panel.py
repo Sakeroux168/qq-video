@@ -3918,12 +3918,14 @@ class AssistantView(QWidget):
             b.sync_card()
 
     def eventFilter(self, obj, ev):
-        if hasattr(self, "scroll") and obj is self.scroll.viewport() and ev.type() == QEvent.Type.Resize:
-            vw = self.scroll.viewport().width()
+        sc = getattr(self, "scroll", None)
+        if sc is not None and obj is sc.viewport() and ev.type() == QEvent.Type.Resize:
+            vw = sc.viewport().width()
             if vw > 60:
                 self._msg_host.setMaximumWidth(vw)
-                self.scroll.horizontalScrollBar().setValue(0)
-        if obj is self.ed_input and ev.type() == QEvent.Type.KeyPress:
+                sc.horizontalScrollBar().setValue(0)
+        ed = getattr(self, "ed_input", None)
+        if ed is not None and obj is ed and ev.type() == QEvent.Type.KeyPress:
             if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (ev.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 self._send_clicked()
                 return True

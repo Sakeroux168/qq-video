@@ -179,10 +179,11 @@ def ask_ai(body: str, tags: list[str], key, model: str = "qwen-plus",
     return tags[order[0] - 1]
 
 
-def new_name(stem: str, pick=None) -> str | None:
+def new_name(stem: str, pick=None, platform_words=None) -> str | None:
     """这个文件名清掉多余残片并只留一个话题以后叫什么。不用改返回 None。pick(body, tags) 负责 2 个以上时挑哪个。"""
     from . import titleclean
     base = titleclean.clean(stem) or stem
+    base, _rem_pt = titleclean.strip_platform_tags(base, platform_words)
     p = split_topics(base)
     tags = p["tags"]
     if len(tags) == 0:

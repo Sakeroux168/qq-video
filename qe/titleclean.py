@@ -567,3 +567,153 @@ def ai_clean_promo(
         cache[t] = {"promo": bool(valid), "clean": valid or "", "removed": rem if valid else ""}
     _save_promo_cache(cache, cpath)
     return (valid, rem) if valid else (None, "")
+
+
+# ---------------- 含站外平台词清理（2026-12-29）：话题里含平台词直接删话题；正文里含平台词用 AI 照原意改写去掉平台名 ----------------
+_PLAT_TAG_RE = re.compile(r"(?:^|\s*)[#＃]+\s*([^\s#＃]+)")
+_PLAT_CACHE_LOCK = threading.RLock()
+_PLAT_CACHE: dict[str, dict] | None = None
+_PLAT_CACHE_PATH: str = ""
+
+
+def strip_platform_tags(title: str, words=None) -> tuple[str, list[str]]:
+    """删掉标题里含站外平台词的 #话题（如 #我在抖音看动漫），保留正文与其它干净话题。
+    返回 (清理后的标题, 删掉的话题列表)。"""
+    from . import checks
+    t = str(title or "")
+    if not t:
+        return t, []
+    removed: list[str] = []
+
+    def _repl(m: re.Match) -> str:
+        tag_text = m.group(1)
+        if checks.platform_hits(tag_text, words):
+            removed.append("#" + tag_text)
+            return " "
+        return m.group(0)
+
+    out = _PLAT_TAG_RE.sub(_repl, t)
+    if not removed:
+        return t, []
+    out = re.sub(r"\s{2,}", " ", out)
+    out = re.sub(r"\s+([#＃])", r" \1", out).strip()
+    out = re.sub(r"(?<![A-Za-z0-9+#＃])[#＃]+\s*$", "", out).strip()
+    return (out or t), removed
+
+
+def body_platform_hits(title: str, words=None) -> list[str]:
+    """仅检查标题正文（去掉所有 #话题 之后）是否含站外平台词。"""
+    from . import checks, topic
+    t = str(title or "")
+    p = topic.split_topics(t)
+    body = re.sub(r"[#＃]+\s*[^\s#＃]+", " ", p["body"])
+    return checks.platform_hits(body, words)
+
+
+def _load_plat_cache(path: str | None = None) -> tuple[dict[str, dict], str]:
+    global _PLAT_CACHE, _PLAT_CACHE_PATH
+    p = str(path or (data_dir() / "标题去平台改写.json"))
+    with _PLAT_CACHE_LOCK:
+        if _PLAT_CACHE is not None and _PLAT_CACHE_PATH == p:
+            return _PLAT_CACHE, p
+        try:
+            with open(p, encoding="utf-8") as f:
+                d = json.load(f)
+            _PLAT_CACHE = d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            _PLAT_CACHE = {}
+        _PLAT_CACHE_PATH = p
+        return _PLAT_CACHE, p
+
+
+def _save_plat_cache(d: dict[str, dict], path: str) -> None:
+    with _PLAT_CACHE_LOCK:
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+def ai_rewrite_platform_body(
+    title: str,
+    ai,
+    *,
+    words=None,
+    cache_path: str | None = None,
+    post=None,
+) -> tuple[str | None, list[str]]:
+    """清理标题中的站外平台词：
+    1. #话题 里含平台词 → 直接删掉该话题（不用 AI）；
+    2. 标题正文里含平台词 → 调文本 AI 照原标题意思改写去掉平台名，保留干净 #话题。
+    返回 (清理后的完整标题或 None, 处理掉的平台词/话题列表)。
+    """
+    from . import aiconf, checks, topic
+    orig = str(title or "").strip()
+    if not orig:
+        return None, []
+    t1, rem_tags = strip_platform_tags(orig, words)
+    p = topic.split_topics(t1)
+    body = p["body"].strip()
+    body_hits = checks.platform_hits(body, words)
+    if not body_hits:
+        return (t1 if t1 != orig else None), rem_tags
+
+    ai_obj = aiconf.as_ai(ai, aiconf.TEXT_MODEL)
+    if post is None and not ai_obj.key:
+        return None, []
+
+    cache, cpath = _load_plat_cache(cache_path)
+    ckey = f"{body}|{'/'.join(sorted(body_hits))}"
+    with _PLAT_CACHE_LOCK:
+        hit = cache.get(ckey)
+
+    new_body = ""
+    if isinstance(hit, dict) and hit.get("clean_body"):
+        cand = str(hit.get("clean_body") or "").strip()
+        if cand and not checks.platform_hits(cand, words) and len(re.sub(r"[\s\W_]", "", cand)) >= 3:
+            new_body = cand
+
+    if not new_body:
+        prompt = (
+            f"你是短视频标题编辑。下面这条视频标题的正文里带有站外平台名（{'、'.join(body_hits)}），"
+            "请照着原标题的意思和语气自然改写，去掉平台名。\n"
+            "要求：\n"
+            "1. 保留原标题的核心意思、情绪和信息，不要编造原视频没有的内容，也不要生硬挖空留病句。\n"
+            "2. 绝对不能再出现任何站外平台名（如 抖音、快手、B站、哔哩哔哩、小红书、西瓜视频、今日头条、头条号、知乎、微博、YouTube、TikTok、dy、ks 等）。\n"
+            "3. 长度和原正文相近，不要加 #话题，不要加多余书名号或引号。\n"
+            "4. 只返回一行合法 JSON：{\"clean_body\": \"改写后的正文\"}\n\n"
+            f"原正文：{body}"
+        )
+        try:
+            fn = post or aiconf._post
+            raw = str(fn(ai_obj, prompt, 200, 25) or "").strip()
+            m = re.search(r"\{.*\}", raw, re.S)
+            if not m:
+                return None, []
+            obj = json.loads(m.group(0))
+            cand = str((obj or {}).get("clean_body") or "").strip()
+        except Exception:
+            return None, []
+        # 清理可能误带回的 #话题 和非法文件名字符
+        cand = re.sub(r"[#＃][^\s#＃]+", "", cand).strip()
+        cand = topic.sanitize(cand)
+        if not cand or checks.platform_hits(cand, words) or len(re.sub(r"[\s\W_]", "", cand)) < 3:
+            return None, []
+        new_body = cand
+        with _PLAT_CACHE_LOCK:
+            cache[ckey] = {"clean_body": new_body, "hits": body_hits}
+        _save_plat_cache(cache, cpath)
+
+    # 拼回干净的 #话题
+    clean_tags = [tg for tg in p["tags"] if not checks.platform_hits(tg, words)]
+    if clean_tags:
+        sep = p["sep"] if p["sep"] else " "
+        full = topic.sanitize(f"{new_body}{sep}" + " ".join(f"#{tg}" for tg in clean_tags))
+    else:
+        full = topic.sanitize(new_body)
+    if not full or checks.platform_hits(full, words):
+        return None, []
+    return (full if full != orig else None), rem_tags + body_hits

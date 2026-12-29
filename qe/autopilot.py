@@ -944,8 +944,21 @@ def _check_video_issues(
         reasons.append("视频打不开/文件损坏")
         return c, reasons, False, None
 
-    if c.get("platform"):
-        reasons.append("标题含别的平台名(" + "/".join(c["platform"]) + ")")
+    if c.get("platform") and not (words is not None and len(words) == 0):
+        # 2026-12-29: #话题 里含平台词（如 #我在抖音看动漫）自动删话题，不拦；
+        # 标题正文含平台词时自动用 AI 照原意改写去掉平台名（改写失败或没配 AI 才拦下来）。
+        body_hits = titleclean.body_platform_hits(v.title, words)
+        if body_hits:
+            ai_cfg = aiconf.text(st, str(st.get("topic_model") or aiconf.TEXT_MODEL))
+            rew, _hits = titleclean.ai_rewrite_platform_body(
+                v.title, ai_cfg, words=words,
+                cache_path=deps.get("platform_cache_path"),
+                post=deps.get("platform_ai_post"),
+            )
+            if rew:
+                c["_platform_fixed"] = rew
+            else:
+                reasons.append("标题含别的平台名(" + "/".join(body_hits) + ")")
 
     wr = titleclean.warn_remark_problem(v.title)
     if wr:
@@ -2482,11 +2495,25 @@ def _run_impl(
             cur_title = v.title
             promo_note = ""
             try:
+                # 0) 去掉含站外平台词的 #话题（0ms）与正文平台词 AI 改写（命中缓存 0ms）
+                c0, rem_pt = titleclean.strip_platform_tags(cur_title, words)
+                if rem_pt and c0 != cur_title:
+                    promo_note = f"去掉含平台词话题「{' '.join(rem_pt[:2])}」"
+                    cur_title = c0
+                if not (words is not None and len(words) == 0) and titleclean.body_platform_hits(cur_title, words):
+                    rew_p, p_hits = titleclean.ai_rewrite_platform_body(
+                        cur_title, ai_cfg, words=words,
+                        cache_path=deps.get("platform_cache_path"),
+                        post=deps.get("platform_ai_post"),
+                    )
+                    if rew_p and rew_p != cur_title:
+                        promo_note = (f"{promo_note} + " if promo_note else "") + f"AI 改写去掉平台名「{'/'.join(p_hits[:2])}」"
+                        cur_title = rew_p
                 # 1) Layer 1 精准去引流/乱码（0ms）；若删完后仍含疑似引流触发词（约 0.03%），再问一次文本 AI 兜底
                 c1 = titleclean.clean(cur_title) or cur_title
                 p1 = titleclean.promo_runs(cur_title)
                 if p1 and c1 != cur_title:
-                    promo_note = f"规则去掉引流「{' / '.join(p1[:2])}」"
+                    promo_note = (f"{promo_note} + " if promo_note else "") + f"规则去掉引流「{' / '.join(p1[:2])}」"
                 cur_title = c1
                 if titleclean.is_promo_suspect(cur_title) and (deps.get("promo_ai_post") is not None or ai_cfg.key):
                     ai_new, ai_rem = titleclean.ai_clean_promo(
@@ -2497,7 +2524,7 @@ def _run_impl(
                     if ai_new and ai_new != cur_title:
                         promo_note = (f"{promo_note} + " if promo_note else "") + f"AI 去掉引流「{ai_rem or '引流段'}」"
                         cur_title = ai_new
-                nn = topic.new_name(cur_title, pick=_pick) or (cur_title if cur_title != v.title else None)
+                nn = topic.new_name(cur_title, pick=_pick, platform_words=words) or (cur_title if cur_title != v.title else None)
             except Exception:
                 nn = cur_title if cur_title != v.title else None
             if nn and nn != v.title:
