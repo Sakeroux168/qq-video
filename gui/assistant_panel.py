@@ -910,6 +910,8 @@ class AssistantHub(QObject):
     _live_log_sig = Signal(str, str, str)
     _acc_event_sig = Signal(object)
     _task_event_sig = Signal(object)
+    _ext_start_sig = Signal(str, int)
+    _ext_done_sig = Signal(str, object, str)
     key_alert = Signal(str)
     status_changed = Signal(str)
     busy_changed = Signal(bool)
@@ -925,6 +927,7 @@ class AssistantHub(QObject):
         self._worker: _TaskWorker | None = None
         self._next_tick_at: float = 0.0
         self._live_active: bool = False
+        self._ext_runs: int = 0
         self._live_stage: int = 0
         self._live_headline: str = ""
         self._live_lines: list[str] = []
@@ -941,6 +944,8 @@ class AssistantHub(QObject):
         self._live_log_sig.connect(self._on_live_log)
         self._acc_event_sig.connect(self._on_acc_event)
         self._task_event_sig.connect(self._on_task_event)
+        self._ext_start_sig.connect(self._on_ext_start)
+        self._ext_done_sig.connect(self._on_ext_done)
         self._watch_timer = QTimer(self)
         self._watch_timer.setInterval(1000)
         self._watch_timer.timeout.connect(self._on_watch_second)
@@ -1329,8 +1334,49 @@ class AssistantHub(QObject):
     def _on_err(self, err: str):
         self._append("assistant", f"出错了：{err}")
 
-    def _on_done(self):
-        if self._live_active:
+    def notify_external_start(self, nick: str, count: int):
+        """组长端放行触发发布时从后台线程调用，实时把 AI 助手看板与流水点亮。"""
+        self._ext_start_sig.emit(str(nick or ""), int(count or 0))
+
+    def notify_external_done(self, nick: str, report: dict | None = None, err: str = ""):
+        """组长端放行发布结束后从后台线程调用，输出战报并刷新全页数据。"""
+        self._ext_done_sig.emit(str(nick or ""), report, str(err or ""))
+
+    def _on_ext_start(self, nick: str, count: int):
+        self._ext_runs += 1
+        self._append("assistant", f"📢 组长在看板放行了「{nick}」（{count} 条），已自动开始发布，右侧可实时查看进度…")
+        if not self._live_active:
+            self._live_active = True
+            self._live_stage = 1
+            self._live_headline = f"组长放行自动发布：{nick}（{count} 条）"
+            self._live_lines = []
+            self._live_started_at = time.monotonic()
+            self._live_phase = {"stage_idx": 1, "label": "扫描素材", "done": 0, "total": count, "unit": "条"}
+            self._active_tasks.clear()
+            self._last_done = None
+            self._hb_tick = 0
+            aplog.add_listener(self._aplog_listener)
+            AP.add_account_listener(self._acc_listener)
+            AP.add_task_listener(self._task_listener)
+            self._hb_timer.start()
+            self.live_changed.emit(self.live_info())
+        self.status_changed.emit(f"组长放行发布中：{nick}（{count} 条）")
+
+    def _on_ext_done(self, nick: str, report, err: str):
+        self._ext_runs = max(0, self._ext_runs - 1)
+        if err:
+            self._append("assistant", f"⚠ 组长放行的「{nick}」发布出错：{err[:120]}")
+        elif isinstance(report, dict):
+            pub_n = int(report.get("published_count") or 0)
+            ret_n = int(report.get("retried_count") or 0)
+            fail_n = int(report.get("failed_count") or 0)
+            skip_n = int(report.get("skipped_count") or 0)
+            auto_tip = "（已开启自动填表，8 秒后自动更新企业微信表）" if (pub_n + ret_n > 0 and self.st.get("wecom_sheet_auto")) else ""
+            tail = (f"，拦下 {skip_n} 条" if skip_n else "") + (f"，失败 {fail_n} 条" if fail_n else "")
+            self._append("assistant", f"✓ 组长放行的「{nick}」已完成：发布 {pub_n} 条{tail}{auto_tip}")
+        self.data_changed.emit()
+        worker_busy = bool(self._worker is not None and self._worker.isRunning())
+        if self._ext_runs == 0 and not worker_busy and self._live_active:
             aplog.remove_listener(self._aplog_listener)
             AP.remove_account_listener(self._acc_listener)
             AP.remove_task_listener(self._task_listener)
@@ -1340,7 +1386,22 @@ class AssistantHub(QObject):
             self._live_stage = 0
             self._live_headline = ""
             self.live_changed.emit(self.live_info())
-        self.status_changed.emit("")
+            self.status_changed.emit("")
+            self.refresh_board()
+
+    def _on_done(self):
+        if self._live_active and self._ext_runs == 0:
+            aplog.remove_listener(self._aplog_listener)
+            AP.remove_account_listener(self._acc_listener)
+            AP.remove_task_listener(self._task_listener)
+            self._hb_timer.stop()
+            self._active_tasks.clear()
+            self._live_active = False
+            self._live_stage = 0
+            self._live_headline = ""
+            self.live_changed.emit(self.live_info())
+        if self._ext_runs == 0:
+            self.status_changed.emit("")
         self.busy_changed.emit(False)
         if self.is_watching():
             self.watch_status_changed.emit(self.watch_info())

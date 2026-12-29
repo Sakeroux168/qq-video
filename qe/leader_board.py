@@ -54,6 +54,7 @@ _RUNTIME_HOOKS: dict[str, Callable | None] = {
     "get_running": None,                            # () -> {nick: {stage, detail}}
     "trigger_publish": None,                        # (nick, videos, day_iso) -> (ok, msg)
     "on_mutated": None,                             # () -> None (通知主界面刷新)
+    "on_release_event": None,                       # (kind, nick, payload) -> None (通知 AI 助手看板同步显示组长放行发布进度)
 }
 _SECRET_SALT = "qe_leader_board_v1_salt_2026"
 _ALLOWED_KINDS = ("corrupt", "dup", "long", "audio", "outro")
@@ -126,11 +127,23 @@ def register_runtime(
     get_running: Callable[[], dict[str, dict]] | None = None,
     trigger_publish: Callable[[str, list, str], tuple[bool, str]] | None = None,
     on_mutated: Callable[[], None] | None = None,
+    on_release_event: Callable[[str, str, dict], None] | None = None,
 ):
     with _LOCK:
         _RUNTIME_HOOKS["get_running"] = get_running
         _RUNTIME_HOOKS["trigger_publish"] = trigger_publish
         _RUNTIME_HOOKS["on_mutated"] = on_mutated
+        _RUNTIME_HOOKS["on_release_event"] = on_release_event
+
+
+def _emit_release_event(kind: str, nick: str, payload: dict):
+    with _LOCK:
+        cb = _RUNTIME_HOOKS.get("on_release_event")
+    if cb is not None:
+        try:
+            cb(kind, nick, dict(payload))
+        except Exception:
+            pass
 
 
 def _all_running(st=None) -> dict[str, dict[str, Any]]:
@@ -1035,15 +1048,18 @@ def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
     from . import autopilot as AP
     with _LOCK:
         _BOARD_RUNNING[nick] = {"stage": "发布中", "detail": f"组长放行，正在发布 {len(ready_vs)} 条…", "started_at": time.time()}
+    _emit_release_event("start", nick, {"count": len(ready_vs), "day_iso": day_iso})
 
     def _run():
+        rep = None
+        err_s = ""
         try:
             def _on_prog(msg: str):
                 with _LOCK:
                     if nick in _BOARD_RUNNING:
                         _BOARD_RUNNING[nick]["detail"] = str(msg or "")[:60]
 
-            AP.run(
+            rep = AP.run(
                 st, rec,
                 day=day_iso,
                 accounts=[nick],
@@ -1051,11 +1067,13 @@ def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
                 on_progress=_on_prog,
             )
         except Exception as e:
+            err_s = str(e)
             aplog.write("组长看板", f"「{nick}」后台发布异常：{e}", level="ERROR", account=nick, day_iso=day_iso)
         finally:
             with _LOCK:
                 _BOARD_RUNNING.pop(nick, None)
             invalidate_cache()
+            _emit_release_event("done", nick, {"report": rep, "error": err_s, "day_iso": day_iso})
             _notify_mutated()
 
     threading.Thread(target=_run, daemon=True, name=f"board_pub_{nick}").start()

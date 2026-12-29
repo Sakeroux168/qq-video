@@ -1350,7 +1350,24 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-        _lb.register_runtime(get_running=_get_running, trigger_publish=None, on_mutated=_on_mutated)
+        def _on_release_event(kind: str, nick: str, payload: dict):
+            try:
+                hub = getattr(self, "ai_hub", None)
+                if hub is None:
+                    return
+                if kind == "start":
+                    hub.notify_external_start(nick, int(payload.get("count") or 0))
+                elif kind == "done":
+                    hub.notify_external_done(nick, payload.get("report"), str(payload.get("error") or ""))
+            except Exception:
+                pass
+
+        _lb.register_runtime(
+            get_running=_get_running,
+            trigger_publish=None,
+            on_mutated=_on_mutated,
+            on_release_event=_on_release_event,
+        )
 
     # ---------------- 黑封面 ----------------
     BLACK_SCAN = True                                 # 测试里关掉(不去读真号)
