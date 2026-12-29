@@ -5025,7 +5025,7 @@ class MainWindow(QMainWindow):
                 shown = cur
                 dlg.setLabelText(base_text + (f"\n\n现在:{cur}" if cur else ""))
         dlg.close()
-        omlogin.close_browser(proc)
+        eduweb.graceful_close(proc, port)
 
         status, nick = res.get("r", ("停下了", ""))
         if status == "串号":

@@ -47,30 +47,35 @@ class CoverError(Exception):
 
 # ---------------- 独立网页登录状态 & 元信息 ----------------
 
-def standalone_profile_dir() -> str:
-    return omlogin.profile_dir(COVER_PROFILE)
+def standalone_profile_dir(create: bool = True) -> str:
+    if create:
+        return omlogin.profile_dir(COVER_PROFILE)
+    import re
+    from .config import data_dir
+    safe = re.sub(r'[<>:"/\\|?*\s]', "_", COVER_PROFILE) or "号"
+    return str(data_dir() / "浏览器登录" / safe)
 
 
-def _meta_path() -> str:
-    return os.path.join(standalone_profile_dir(), "_cover_meta.json")
+def _meta_path(create: bool = True) -> str:
+    return os.path.join(standalone_profile_dir(create=create), "_cover_meta.json")
+
+
+def _cookies_path(create: bool = True) -> str:
+    return os.path.join(standalone_profile_dir(create=create), "_cookies.enc")
 
 
 def has_standalone_profile() -> bool:
-    """是否曾经通过「独立网页」登录过（有元信息文件或 Edge Cookie 库）。"""
-    d = standalone_profile_dir()
-    if os.path.isfile(os.path.join(d, "_cover_meta.json")):
-        return True
-    for rel in (os.path.join("Default", "Network", "Cookies"), os.path.join("Default", "Cookies")):
-        p = os.path.join(d, rel)
-        if os.path.isfile(p) and os.path.getsize(p) > 0:
-            return True
-    return False
+    """是否曾经通过「独立网页」登录过（有元信息文件或加密 Cookie，不建空目录）。"""
+    d = standalone_profile_dir(create=False)
+    if not os.path.isdir(d):
+        return False
+    return os.path.isfile(os.path.join(d, "_cover_meta.json")) or os.path.isfile(os.path.join(d, "_cookies.enc"))
 
 
 def standalone_info() -> dict:
-    """读取独立传封面网页的登录元信息（纯本地读文件，不启浏览器）。"""
+    """读取独立传封面网页的登录元信息（纯本地读文件，不启浏览器、不建空目录）。"""
     info = {"configured": False, "nick": "", "logged_at": 0.0}
-    mp = _meta_path()
+    mp = _meta_path(create=False)
     if os.path.isfile(mp):
         try:
             d = json.loads(open(mp, encoding="utf-8").read() or "{}")
@@ -99,12 +104,12 @@ def save_standalone_meta(nick: str = ""):
 def clear_standalone_login() -> bool:
     """清掉独立传封面网页的登录状态。"""
     shutdown_standalone()
-    mp = _meta_path()
-    try:
-        if os.path.isfile(mp):
-            os.remove(mp)
-    except OSError:
-        pass
+    for fp in (_meta_path(create=False), _cookies_path(create=False)):
+        try:
+            if os.path.isfile(fp):
+                os.remove(fp)
+        except OSError:
+            pass
     return omlogin.clear_profile(COVER_PROFILE)
 
 
@@ -164,11 +169,13 @@ def _shutdown_standalone_locked():
             pass
         _hl["timer"] = None
     proc = _hl.get("proc")
+    port = int(_hl.get("port") or 0)
     _hl["proc"] = None
     _hl["port"] = 0
     _hl["last_used"] = 0.0
     if proc is not None:
-        omlogin.close_browser(proc)
+        from . import eduweb
+        eduweb.graceful_close(proc, port)
 
 
 def shutdown_standalone():
@@ -197,6 +204,9 @@ def _ensure_standalone_port(restart: bool = False) -> int:
         if not exe:
             return 0
         port = _free_port()
+        from . import eduweb
+        ck_path = _cookies_path(create=False)
+        has_ck = os.path.isfile(ck_path)
         cmd = [
             exe,
             "--headless=new",
@@ -206,7 +216,7 @@ def _ensure_standalone_port(restart: bool = False) -> int:
             "--no-default-browser-check",
             "--disable-gpu",
             "--mute-audio",
-            "https://om.qq.com/",
+            "about:blank" if has_ck else "https://om.qq.com/",
         ]
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NOWIN)
@@ -215,6 +225,33 @@ def _ensure_standalone_port(restart: bool = False) -> int:
         _hl["proc"] = proc
         _hl["port"] = port
         _hl["last_used"] = time.monotonic()
+
+        if has_ck:
+            blank_page = None
+            dl = time.monotonic() + 6.0
+            while time.monotonic() < dl:
+                if proc.poll() is not None:
+                    break
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1.5) as r:
+                        all_p = [t for t in json.loads(r.read().decode("utf-8")) if t.get("type") == "page"]
+                    if all_p:
+                        blank_page = all_p[0]
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.2)
+            if blank_page is not None:
+                pg = None
+                try:
+                    pg = Page(blank_page, timeout=10)
+                    eduweb.restore_cookies_to_page(pg, ck_path)
+                    pg.cmd("Page.navigate", {"url": "https://om.qq.com/main"}, timeout=10)
+                except Exception:
+                    pass
+                finally:
+                    if pg:
+                        pg.close()
 
         # 等待页面加载到 om.qq.com 并走完首页跳转（最多 8 秒）
         deadline = time.monotonic() + 8.0
@@ -301,6 +338,8 @@ def poll_standalone_login(port: int) -> tuple[str, str]:
         try:
             p = Page(t, timeout=8)
             if _logged_in(p):
+                from . import eduweb
+                eduweb.dump_cookies_from_page(p, _cookies_path(create=True))
                 nick = _read_nick(p)
                 LAST_LOGIN["detail"] = f"已登录（{nick or '企鹅号'}）"
                 return "已登录", nick
@@ -407,6 +446,8 @@ def check_detail() -> dict:
                     continue
                 try:
                     if _logged_in(p):
+                        from . import eduweb
+                        eduweb.dump_cookies_from_page(p, _cookies_path(create=True))
                         nick = _read_nick(p) or standalone_info().get("nick") or ""
                         if nick:
                             save_standalone_meta(nick)

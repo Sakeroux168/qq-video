@@ -4329,7 +4329,8 @@ class ApiTab(QWidget):
                 shown = cur
                 dlg.setLabelText(base_text + (f"\n\n现在:{cur}" if cur else ""))
         dlg.close()
-        omlogin.close_browser(proc)
+        from qe import eduweb
+        eduweb.graceful_close(proc, port)
         status, nick = res.get("r", ("停下了", ""))
         if status != "已登录":
             why = {"停下了": "已取消", "关闭了": "你关掉了浏览器窗口", "超时": "等待登录超时"}.get(status, status)

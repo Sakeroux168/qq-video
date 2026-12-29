@@ -44,34 +44,129 @@ def profile_name(account: str) -> str:
     return f"{_PREFIX}{str(account or '').strip()}"
 
 
-def profile_dir(account: str) -> str:
-    return omlogin.profile_dir(profile_name(account))
+def profile_dir(account: str, create: bool = True) -> str:
+    if create:
+        return omlogin.profile_dir(profile_name(account))
+    import re
+    from .config import data_dir
+    safe = re.sub(r'[<>:"/\\|?*\s]', "_", profile_name(account)) or "号"
+    return str(data_dir() / "浏览器登录" / safe)
 
 
-def _meta_path(account: str) -> str:
-    return os.path.join(profile_dir(account), "_edu_meta.json")
+def _meta_path(account: str, create: bool = True) -> str:
+    return os.path.join(profile_dir(account, create=create), "_edu_meta.json")
+
+
+def _cookies_path(account: str, create: bool = True) -> str:
+    return os.path.join(profile_dir(account, create=create), "_cookies.enc")
+
+
+def dump_cookies_from_page(pg: Page, path: str) -> int:
+    """用 CDP 读取当前浏览器全部 qq.com / gtimg.com 登录 Cookie（含 HttpOnly 和会话 Cookie），
+    DPAPI 加密保存到本地，彻底解决关闭浏览器 / 无头重启后会话 Cookie 丢失的问题。"""
+    from . import apiacc
+    try:
+        res = pg.cmd("Network.getAllCookies", timeout=10)
+    except Exception:
+        return 0
+    raw = res.get("cookies") or []
+    keep = [c for c in raw if isinstance(c, dict) and any(d in str(c.get("domain") or "").lower() for d in ("qq.com", "gtimg.com"))]
+    if not keep:
+        return 0
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        enc = apiacc.seal(json.dumps(keep, ensure_ascii=False))
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(enc)
+        os.replace(tmp, path)
+        return len(keep)
+    except Exception:
+        return 0
+
+
+def load_cookies_for_cdp(path: str) -> list[dict]:
+    """解密本地加密 Cookie 文件，转成 CDP Network.setCookies 所需格式。"""
+    if not os.path.isfile(path):
+        return []
+    from . import apiacc
+    try:
+        enc = open(path, encoding="utf-8").read().strip()
+        raw = json.loads(apiacc.unseal(enc) or "[]")
+    except Exception:
+        return []
+    out: list[dict] = []
+    for c in raw if isinstance(raw, list) else []:
+        if not isinstance(c, dict) or not c.get("name") or not c.get("domain"):
+            continue
+        item = {
+            "name": str(c["name"]),
+            "value": str(c.get("value") or ""),
+            "domain": str(c["domain"]),
+            "path": str(c.get("path") or "/"),
+            "secure": bool(c.get("secure")),
+            "httpOnly": bool(c.get("httpOnly")),
+        }
+        ss = str(c.get("sameSite") or "")
+        if ss in ("Strict", "Lax", "None"):
+            item["sameSite"] = ss
+            if ss == "None":
+                item["secure"] = True
+        exp = c.get("expires")
+        if not c.get("session") and isinstance(exp, (int, float)) and exp > time.time():
+            item["expires"] = float(exp)
+        out.append(item)
+    return out
+
+
+def restore_cookies_to_page(pg: Page, path: str) -> int:
+    cks = load_cookies_for_cdp(path)
+    if not cks:
+        return 0
+    try:
+        pg.cmd("Network.setCookies", {"cookies": cks}, timeout=12)
+        return len(cks)
+    except Exception:
+        return 0
+
+
+def graceful_close(proc, port: int = 0):
+    """先发 CDP Browser.close 让 Edge 优雅刷盘退出（最多等 3 秒），退不掉再兜底 taskkill。"""
+    if proc is None:
+        return
+    if port and proc.poll() is None:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1.5) as r:
+                pages = [t for t in json.loads(r.read().decode("utf-8")) if t.get("type") == "page"]
+            if pages:
+                pg = Page(pages[0], timeout=3)
+                try:
+                    pg.cmd("Browser.close", timeout=3)
+                finally:
+                    pg.close()
+            proc.wait(timeout=3.0)
+            return
+        except Exception:
+            pass
+    omlogin.close_browser(proc)
 
 
 def has_profile(account: str) -> bool:
-    """该教育号是否曾登录过独立网页（有元信息或 Edge Cookie 库）。"""
+    """该教育号是否曾成功登录过独立网页（只认有元信息或加密 Cookie，不创建空目录）。"""
     if not str(account or "").strip():
         return False
-    d = profile_dir(account)
-    if os.path.isfile(os.path.join(d, "_edu_meta.json")):
-        return True
-    for rel in (os.path.join("Default", "Network", "Cookies"), os.path.join("Default", "Cookies")):
-        p = os.path.join(d, rel)
-        if os.path.isfile(p) and os.path.getsize(p) > 0:
-            return True
-    return False
+    d = profile_dir(account, create=False)
+    if not os.path.isdir(d):
+        return False
+    return os.path.isfile(os.path.join(d, "_edu_meta.json")) or os.path.isfile(os.path.join(d, "_cookies.enc"))
 
 
 def account_info(account: str) -> dict:
-    """纯本地读取该教育号的独立网页登录信息（不启浏览器）。"""
+    """纯本地读取该教育号的独立网页登录信息（不启浏览器、不建空目录）。"""
     info = {"account": account, "configured": False, "nick": "", "logged_at": 0.0}
     if not str(account or "").strip():
         return info
-    mp = _meta_path(account)
+    mp = _meta_path(account, create=False)
     if os.path.isfile(mp):
         try:
             d = json.loads(open(mp, encoding="utf-8").read() or "{}")
@@ -120,10 +215,7 @@ def configured_accounts() -> list[str]:
             except Exception:
                 acc = ""
         if not acc:
-            # 只有真正存了 Cookie 才算已配置（避免空目录误触发）
-            has_ck = any((p / rel).is_file() and (p / rel).stat().st_size > 0
-                         for rel in (os.path.join("Default", "Network", "Cookies"), os.path.join("Default", "Cookies")))
-            if not has_ck:
+            if not (p / "_cookies.enc").is_file():
                 continue
             acc = p.name[len(_PREFIX):]
         if acc and acc not in out:
@@ -137,12 +229,12 @@ def has_any_profile() -> bool:
 
 def clear_login(account: str) -> bool:
     shutdown(account)
-    mp = _meta_path(account)
-    try:
-        if os.path.isfile(mp):
-            os.remove(mp)
-    except OSError:
-        pass
+    for fp in (_meta_path(account, create=False), _cookies_path(account, create=False)):
+        try:
+            if os.path.isfile(fp):
+                os.remove(fp)
+        except OSError:
+            pass
     return omlogin.clear_profile(profile_name(account))
 
 
@@ -178,8 +270,9 @@ def _shutdown_locked(account: str):
         except Exception:
             pass
     proc = ent.get("proc")
+    port = int(ent.get("port") or 0)
     if proc is not None:
-        omlogin.close_browser(proc)
+        graceful_close(proc, port)
 
 
 def _arm_idle_locked(account: str):
@@ -281,15 +374,45 @@ def ensure_port(account: str, headless: bool = True, restart: bool = False, url:
             cmd += ["--headless=new", "--disable-gpu", "--mute-audio"]
         else:
             cmd += ["--new-window"]
-        cmd.append(url)
+        ck_path = _cookies_path(account, create=False)
+        has_ck = os.path.isfile(ck_path)
+        cmd.append("about:blank" if has_ck else url)
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_NOWIN)
         except OSError:
             return 0
 
+        if has_ck:
+            # 先等 about:blank 就绪 → 注入加密保存的全部 Cookie（含会话 Cookie）→ 再跳企鹅号后台
+            blank_page = None
+            dl = time.monotonic() + 6.0
+            while time.monotonic() < dl:
+                if proc.poll() is not None:
+                    break
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1.5) as r:
+                        all_p = [t for t in json.loads(r.read().decode("utf-8")) if t.get("type") == "page"]
+                    if all_p:
+                        blank_page = all_p[0]
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.2)
+            if blank_page is not None:
+                pg = None
+                try:
+                    pg = Page(blank_page, timeout=10)
+                    restore_cookies_to_page(pg, ck_path)
+                    pg.cmd("Page.navigate", {"url": url or "https://om.qq.com/main"}, timeout=10)
+                except Exception:
+                    pass
+                finally:
+                    if pg:
+                        pg.close()
+
         pages = _wait_om_ready(proc, port, timeout=10.0)
         if not pages or proc.poll() is not None:
-            omlogin.close_browser(proc)
+            graceful_close(proc, port)
             return 0
 
         _pool[account] = {
@@ -356,6 +479,7 @@ def find_target(account: str, headless: bool = True, restart: bool = False, veri
                     who = _read_nick(pg)
                     if who and not _nick_match(who, account):
                         continue
+                    dump_cookies_from_page(pg, _cookies_path(account, create=True))
                     if who:
                         save_meta(account, who)
                     out = dict(t)
@@ -454,6 +578,7 @@ def poll_login(account: str, port: int) -> tuple[str, str]:
                 if who and not _nick_match(who, account):
                     LAST_LOGIN["detail"] = f"扫成了「{who}」，不是「{account}」"
                     return "串号", who
+                dump_cookies_from_page(pg, _cookies_path(account, create=True))
                 LAST_LOGIN["detail"] = f"已登录「{who or account}」"
                 return "已登录", who or account
         except Exception:
