@@ -840,6 +840,7 @@ BOARD_HTML = r"""<!DOCTYPE html>
   --warn:#f59e0b;--warn-bg:rgba(245,158,11,.15);--bad:#ef4444;--bad-bg:rgba(239,68,68,.15);--track:#23304c;--shadow:0 6px 24px rgba(0,0,0,.35);
 }
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Microsoft YaHei","PingFang SC",sans-serif;min-height:100vh}
 button{font:inherit;cursor:pointer;border:none;outline:none;transition:all .18s cubic-bezier(.2,.7,.2,1)}
 button:disabled{opacity:.45;cursor:not-allowed}
