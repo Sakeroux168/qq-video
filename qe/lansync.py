@@ -970,9 +970,20 @@ class HostServer:
         self.bound_port = int(self._httpd.server_address[1])
         self._thr = threading.Thread(target=self._httpd.serve_forever, daemon=True, name="qe-lan-host")
         self._thr.start()
+        try:
+            from . import leader_board as _lb
+            if _lb.is_enabled(self.st):
+                _lb.start_anomaly_scheduler(self.st, self.rec)
+        except Exception:
+            pass
         return self
 
     def stop(self):
+        try:
+            from . import leader_board as _lb
+            _lb.stop_anomaly_scheduler()
+        except Exception:
+            pass
         if self._httpd is not None:
             try:
                 self._httpd.shutdown()

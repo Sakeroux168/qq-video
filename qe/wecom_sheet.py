@@ -487,19 +487,27 @@ class CdpSheetDriver:
             "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": modifiers,
         }, timeout=5)
 
-    def goto(self, addr: str):
+    def goto(self, addr: str, *, allow_merged: bool = False) -> str:
+        """定位到目标单元格并返回实际坐标框文字。allow_merged=True 时仅用于只读，容忍合并单元格落到主格。"""
         target = str(addr or "").strip().upper()
-        for attempt in range(2):
-            box = self.pg.ev(
-                "(() => {"
-                "  const el = document.querySelector('input.bar-label');"
-                "  if (!el) return null;"
-                "  el.focus(); el.select();"
-                "  const r = el.getBoundingClientRect();"
-                "  return {x: r.left + r.width / 2, y: r.top + r.height / 2};"
-                "})()",
-                timeout=5,
-            )
+        cur = ""
+        for attempt in range(3):
+            box = None
+            t_wait = time.monotonic()
+            while time.monotonic() - t_wait < 2.0:
+                box = self.pg.ev(
+                    "(() => {"
+                    "  const el = document.querySelector('input.bar-label');"
+                    "  if (!el) return null;"
+                    "  el.focus(); el.select();"
+                    "  const r = el.getBoundingClientRect();"
+                    "  return r.width > 0 ? {x: r.left + r.width / 2, y: r.top + r.height / 2} : null;"
+                    "})()",
+                    timeout=5,
+                )
+                if isinstance(box, dict):
+                    break
+                time.sleep(0.15)
             if not isinstance(box, dict):
                 raise SheetError("找不到表格左上角坐标框，页面可能未加载完成")
             self.pg.cmd("Input.dispatchMouseEvent", {"type": "mousePressed", "x": box["x"], "y": box["y"], "button": "left", "clickCount": 1}, timeout=5)
@@ -508,14 +516,16 @@ class CdpSheetDriver:
             self._send_key("Backspace", "Backspace", 8)
             self.pg.cmd("Input.insertText", {"text": target}, timeout=5)
             self._send_key("Enter", "Enter", 13)
-            time.sleep(0.10 if attempt == 0 else 0.25)
+            time.sleep(0.12 if attempt == 0 else 0.25)
             cur = str(self.pg.ev("(() => (document.querySelector('input.bar-label')?.value || '').trim().toUpperCase())()", timeout=5) or "")
             if cur == target or cur.startswith(target + ":"):
-                return
+                return cur
+            if allow_merged and cur and re.match(r"^[A-Z]+\d+$", cur):
+                return cur
         raise SheetError(f"无法精准定位到单元格 {target}（当前在 {cur or '未知'}），已安全中止")
 
-    def read_cell(self, addr: str) -> str:
-        self.goto(addr)
+    def read_cell(self, addr: str, *, allow_merged: bool = False) -> str:
+        self.goto(addr, allow_merged=allow_merged)
         txt = self.pg.ev(
             "(() => {"
             "  const el = document.querySelector('#alloy-simple-text-editor, .formula-input');"
@@ -625,12 +635,57 @@ def build_day_payload(st, rec, day_iso: str, verify_results: dict | None = None)
 
 # ---------------- 表 1：企鹅号发布数据（企鹅号每日发文情况） ----------------
 
-def _norm_date_cn(txt: str) -> str:
+def _parse_ymd(txt: str) -> tuple[int, int, int] | None:
+    """解析表格日期文本为 (year_or_0, month, day)：支持 2026/12/28、2026-12-28、2026年12月28日、12月28日、12.28、12/28。"""
     s = str(txt or "").strip()
-    m = re.match(r"^0*(\d{1,2})\s*[月./-]\s*0*(\d{1,2})\s*日?$", s)
-    if m:
-        return f"{int(m.group(1))}月{int(m.group(2))}日"
-    return s
+    if not s or "周" in s:
+        return None
+    m_full = re.match(r"^(\d{4})\s*[年./-]\s*0*(\d{1,2})\s*[月./-]\s*0*(\d{1,2})\s*日?(?:\s+.*)?$", s)
+    if m_full:
+        return int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3))
+    m_md = re.match(r"^0*(\d{1,2})\s*[月./-]\s*0*(\d{1,2})\s*日?$", s)
+    if m_md:
+        return 0, int(m_md.group(1)), int(m_md.group(2))
+    return None
+
+
+def _norm_date_cn(txt: str) -> str:
+    ymd = _parse_ymd(txt)
+    if ymd is not None:
+        return f"{ymd[1]}月{ymd[2]}日"
+    return str(txt or "").strip()
+
+
+def _date_matches(cell_val: str, day_iso: str, date_cn: str = "") -> bool:
+    """判断单元格日期值是否等于目标日期（有年份时连年份一起严格校验，避免 2026/1/1 与 2027/1/1 混淆）。"""
+    want = _parse_ymd(day_iso) or _parse_ymd(date_cn)
+    got = _parse_ymd(cell_val)
+    if want is None or got is None:
+        return bool(date_cn and _norm_date_cn(cell_val) == _norm_date_cn(date_cn))
+    if want[0] and got[0] and want[0] != got[0]:
+        return False
+    return want[1] == got[1] and want[2] == got[2]
+
+
+def _match_account_key(sheet_nick: str, per_acc: dict[str, int]) -> str | None:
+    """把表 1 B 列的账号名匹配到 per_acc 里的账号（支持 exact 及如 游研社 ↔ 游研社M 的单字后缀差异）。"""
+    s = str(sheet_nick or "").strip()
+    if not s:
+        return None
+    if s in per_acc:
+        return s
+    sl = s.casefold()
+    for k in per_acc:
+        if k.casefold() == sl:
+            return k
+    # 单/双英文后缀容错（例如表格写「游研社」，软件里叫「游研社M」）
+    for k in per_acc:
+        kl = k.casefold()
+        short, long_ = (sl, kl) if len(sl) <= len(kl) else (kl, sl)
+        rest = long_[len(short):]
+        if len(short) >= 2 and long_.startswith(short) and len(rest) <= 2 and rest.isascii():
+            return k
+    return None
 
 
 def fill_sheet1_with_driver(
@@ -644,17 +699,23 @@ def fill_sheet1_with_driver(
 ) -> dict[str, Any]:
     """在已打开表 1 的 driver 上精准填入当天整列数据（带标签页强锁与周汇总列避让）。"""
     drv.ensure_tab(tab_name)
+    day_iso = str(payload.get("day_iso") or "")
     want_date = _norm_date_cn(payload["date_cn"])
     if on_progress:
         on_progress(f"表 1：正在定位「{want_date}」所在列…")
 
-    # 1) 动态找第 56 行的目标日期列（从 D=4 扫到 max_col；见到表头后再遇连续 6 个空列才提前结束）
+    # 1) 动态找第 56 行的目标日期列（从 D=4 扫到 max_col；遇到表格右边界或连续 6 个空列自动停止）
     date_col = ""
     empty_streak = 0
     seen_any = False
     for ci in range(4, max_col + 1):
         cl = col_letter(ci)
-        v = drv.read_cell(f"{cl}{header_row}")
+        try:
+            v = drv.read_cell(f"{cl}{header_row}")
+        except SheetError as e:
+            if seen_any and "无法精准定位到单元格" in str(e):
+                break                                        # 已到表格最右侧边界列（如 AO 列）
+            raise
         if not v:
             if seen_any:
                 empty_streak += 1
@@ -665,44 +726,56 @@ def fill_sheet1_with_driver(
         empty_streak = 0
         if "周" in v:
             continue                                         # 严禁触碰蓝色周汇总公式列
-        if _norm_date_cn(v) == want_date:
+        if _date_matches(v, day_iso, want_date):
             date_col = cl
             break
 
     if not date_col:
-        raise SheetError(f"表 1「{tab_name}」第 {header_row} 行没找到「{want_date}」列，为防写错列已中止")
+        raise SheetError(f"表 1「{tab_name}」第 {header_row} 行没找到「{want_date}」（{day_iso}）列，为防写错列已中止")
 
-    # 2) 动态扫描账号列 B 与品类小计列 A（从 header_row+1 到 总发布量）
+    # 2) 动态扫描账号列 B 与品类小计列 A（优先匹配账号；若 B 为空或不是已知账号，再核对 A 列是否品类小计/总发布量）
     if on_progress:
         on_progress(f"表 1：已定位 {date_col} 列（{want_date}），正在核对账号行号…")
+    per_acc = payload["per_account"]
     acc_rows: dict[str, int] = {}
     sub_rows: dict[str, int] = {}
     grand_row = 0
     empty_rows = 0
     for r in range(header_row + 1, header_row + 45):
-        b_val = drv.read_cell(f"B{r}")
-        if b_val:
+        b_val = drv.read_cell(f"B{r}").strip()
+        matched_k = _match_account_key(b_val, per_acc) if b_val else None
+        if matched_k is not None:
             empty_rows = 0
-            acc_rows[b_val.strip()] = r
+            acc_rows[matched_k] = r
             continue
-        a_val = drv.read_cell(f"A{r}")
-        if not a_val:
-            empty_rows += 1
-            if empty_rows >= 8 and (acc_rows or grand_row):
-                break
-            continue
-        empty_rows = 0
-        if a_val.strip() == "总发布量":
+        # B 列为空，或者像 B79 那样误填了无关文字（如 'A80'）：查 A 列确认是否汇总行
+        try:
+            a_val = drv.read_cell(f"A{r}", allow_merged=True).strip() if hasattr(drv, "goto") else drv.read_cell(f"A{r}").strip()
+        except TypeError:
+            a_val = drv.read_cell(f"A{r}").strip()
+        except SheetError:
+            a_val = ""
+        if a_val == "总发布量":
             grand_row = r
             break
         if "总发布量" in a_val:
-            sub_rows[a_val.strip()] = r
+            empty_rows = 0
+            sub_rows[a_val] = r
+            continue
+        if b_val and not re.match(r"^[A-Z]{1,3}\d+$", b_val.upper()):
+            # 表格里新增的账号（即使 per_acc 暂无记录也按 0 填，但跳过误敲的单元格坐标如 A80）
+            empty_rows = 0
+            acc_rows[b_val] = r
+            continue
+        if not a_val and not b_val:
+            empty_rows += 1
+            if empty_rows >= 8 and (acc_rows or grand_row):
+                break
 
     if not acc_rows:
         raise SheetError(f"表 1「{tab_name}」未读到任何账号名称，安全中止")
 
     # 3) 逐行写入各账号实发条数 + 品类小计 + 总发布量公式
-    per_acc = payload["per_account"]
     cat_totals = payload["cat_totals"]
     written = 0
     for nick, r in acc_rows.items():
@@ -761,6 +834,7 @@ def fill_sheet2_with_driver(
     if "日期" not in h_m or "品类" not in h_o or "实际" not in h_q:
         raise SheetError(f"表 2「{tab_name}」表头与预期不符（M1={h_m}, O1={h_o}, Q1={h_q}），为防写错列已中止")
 
+    day_iso = str(payload.get("day_iso") or "")
     want_date = _norm_date_cn(payload["date_cn"])
     rows2 = payload["rows2"]
     block_len = len(rows2)
@@ -793,7 +867,7 @@ def fill_sheet2_with_driver(
     scan_lo = max(2, last_non_empty - 80)
     for rr in range(last_non_empty, scan_lo - 1, -1):
         mv = drv.read_cell(f"M{rr}")
-        if mv and _norm_date_cn(mv) == want_date:
+        if mv and _date_matches(mv, day_iso, want_date):
             found_row = rr
             break
 

@@ -13953,6 +13953,71 @@ def test_board_title_processing_and_wecom_login_fix(tmp: Path):
         srv.stop()
         rec.close()
 
+    # 6. 企业微信表真实格式校验：YYYY/M/D（如 2026/12/28）、游研社↔游研社M、B79误填A80仍认动漫总发布量、右边界不崩
+    check(WS._date_matches("2026/12/28", "2026-12-28", "12月28日")
+          and not WS._date_matches("2027/1/1", "2026-01-01", "1月1日"),
+          "企微日期匹配支持 YYYY/M/D 且严格校验年份不跨年混淆")
+
+    class _FakeRealSheet1:
+        def __init__(self):
+            self.cells = {
+                "AI56": "12月第4周", "AJ56": "2026/12/28", "AK56": "2026/12/29",
+                "B67": "游研社", "A71": "游戏总发布量",
+                "B75": "国漫趣谈", "A79": "动漫总发布量", "B79": "A80",
+                "A85": "总发布量",
+            }
+            self.written = {}
+
+        def ensure_tab(self, want):
+            pass
+
+        def goto(self, addr, allow_merged=False):
+            return addr
+
+        def read_cell(self, addr, allow_merged=False):
+            if addr.startswith("AP"):
+                raise WS.SheetError("无法精准定位到单元格 AP56（当前在 AO56），已安全中止")
+            return self.cells.get(addr, "")
+
+        def write_cell(self, addr, val):
+            self.written[addr] = val
+
+    fd = _FakeRealSheet1()
+    res_s1 = WS.fill_sheet1_with_driver(
+        fd,
+        {
+            "day_iso": "2026-12-28", "date_cn": "12月28日",
+            "per_account": {"游研社M": 18, "国漫趣谈": 12},
+            "cat_totals": {"游戏总发布量": 18, "动漫总发布量": 12},
+            "grand_total": 30,
+        },
+        header_row=56,
+    )
+    check(res_s1["date_col"] == "AJ" and fd.written.get("AJ67") == "18"
+          and fd.written.get("AJ79") == "12" and fd.written.get("AJ85") == "=SUM((AJ71,AJ79))",
+          f"表1 匹配 2026/12/28、游研社↔游研社M、B79='A80' 仍认动漫总发布量 -> {fd.written}")
+
+    # 7. 每 2 小时自动巡检后台异常定时任务校验
+    check(LB.ANOMALY_AUTO_INTERVAL_SEC == 7200.0, "默认自动查后台异常间隔为 2 小时（7200s）")
+    sched_hits = []
+    LB._ANOMALY_SCAN.update({"running": False, "last_ts": 0.0, "last_day": "", "last_time": "", "next_time": ""})
+    t_auto = LB.start_anomaly_scheduler(
+        st, rec, interval_sec=0.2, initial_delay=0.0, force_in_test=True,
+        deps={
+            "nicks": ["CSGO战神君"],
+            "fetch_batch": lambda *a, **k: (sched_hits.append(1), {"items": []})[1],
+            "cover_accounts": [],
+        },
+    )
+    t_wait = time.monotonic() + 3.0
+    while not sched_hits and time.monotonic() < t_wait:
+        time.sleep(0.05)
+    LB.stop_anomaly_scheduler()
+    if t_auto is not None:
+        t_auto.join(timeout=2.0)
+    check(len(sched_hits) >= 1 and bool(LB._ANOMALY_SCAN.get("last_time")),
+          f"每 2 小时自动查后台异常定时任务可自动触发并更新上次查询时间 -> hits={len(sched_hits)}, last={LB._ANOMALY_SCAN.get('last_time')}")
+
 
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))

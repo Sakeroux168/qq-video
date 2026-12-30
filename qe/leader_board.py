@@ -18,7 +18,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from typing import Any, Callable
 
@@ -63,11 +63,17 @@ _EDU_RELEASED: dict[str, dict[str, Any]] = {}       # 组长已放行的教育�
 _BOARD_NOTICES: list[dict[str, Any]] = []           # 组长右下角实时通知队列
 _NOTICE_SEQ: int = 0
 PENDING_STALE_SEC = 7200.0                          # 加工中 / 审核中发布超过 2 小时才纳入后台异常
+ANOMALY_AUTO_INTERVAL_SEC = 7200.0                  # 每隔 2 小时自动查一次后台异常（组长端与成员端共享同步）
 _ANOMALY_SCAN_COOLDOWN = 45.0                       # 手动刷新后台异常的最小间隔秒数
 _ANOMALY_MAP: dict[str, dict[str, Any]] = {}        # anom_id -> {id, nick, aid, vid, title, kind, ...}
 _ANOMALY_JOB: dict[str, dict[str, Any]] = {}        # anom_id -> {status: working|done|failed, label, err, ts}
 _ANOMALY_IMG_CACHE: dict[str, tuple[float, bytes]] = {}
-_ANOMALY_SCAN: dict[str, Any] = {"running": False, "done": 0, "total": 0, "detail": "", "last_ts": 0.0, "last_day": ""}
+_ANOMALY_SCAN: dict[str, Any] = {
+    "running": False, "done": 0, "total": 0, "detail": "",
+    "last_ts": 0.0, "last_day": "", "last_time": "", "next_time": "", "auto_hours": 2,
+}
+_ANOMALY_SCHED_STOP = threading.Event()
+_ANOMALY_SCHED_THREAD: threading.Thread | None = None
 _RUNTIME_HOOKS: dict[str, Callable | None] = {
     "get_running": None,                            # () -> {nick: {stage, detail}}
     "trigger_publish": None,                        # (nick, videos, day_iso) -> (ok, msg)
@@ -2661,6 +2667,9 @@ def _build_anomalies(st, rec, day_iso: str, allowed_set: set[str] | None, now_dt
             "total": int(_ANOMALY_SCAN.get("total") or 0),
             "detail": str(_ANOMALY_SCAN.get("detail") or ""),
             "has_scanned": bool(_ANOMALY_SCAN.get("last_day") == day_iso and _ANOMALY_SCAN.get("last_ts")),
+            "last_time": str(_ANOMALY_SCAN.get("last_time") or "") if _ANOMALY_SCAN.get("last_day") == day_iso else "",
+            "next_time": str(_ANOMALY_SCAN.get("next_time") or ""),
+            "auto_hours": int(_ANOMALY_SCAN.get("auto_hours") or 2),
         }
 
     # 1) 黑封面 / 模糊封面（实时读 黑封面.json，自动巡检或手动查完秒同步）
@@ -2905,9 +2914,13 @@ def _spawn_anomaly_scan(st, rec, nicks: list[str], day_iso: str, *, include_cove
     def _run():
         try:
             res = scan_anomalies_sync(st, rec, nicks, day_iso, include_covers=include_covers, deps=deps)
+            now_bj = bj_now()
+            nxt_bj = now_bj + timedelta(seconds=ANOMALY_AUTO_INTERVAL_SEC)
             with _LOCK:
                 _ANOMALY_SCAN["last_ts"] = time.monotonic()
                 _ANOMALY_SCAN["last_day"] = day_iso
+                _ANOMALY_SCAN["last_time"] = now_bj.strftime("%H:%M")
+                _ANOMALY_SCAN["next_time"] = nxt_bj.strftime("%H:%M")
                 _ANOMALY_SCAN["detail"] = f"已查完：超 2 小时加工/审核中 {res['pending_stale']} 条"
             aplog.write(
                 "看板异常查询",
@@ -2924,6 +2937,106 @@ def _spawn_anomaly_scan(st, rec, nicks: list[str], day_iso: str, *, include_cove
     t = threading.Thread(target=_run, daemon=True, name="board_anom_scan")
     t.start()
     return t
+
+
+def start_anomaly_scheduler(
+    st,
+    rec,
+    *,
+    interval_sec: float = ANOMALY_AUTO_INTERVAL_SEC,
+    initial_delay: float = 20.0,
+    force_in_test: bool = False,
+    deps: dict | None = None,
+):
+    """每 2 小时自动静默巡检一次后台异常（黑/模糊封面 + 发布超 2 小时加工/审核中），结果自动同步组长端与成员端。"""
+    global _ANOMALY_SCHED_THREAD
+    if os.environ.get("QE_NO_WINFIX") == "1" and not force_in_test:
+        return None
+    stop_anomaly_scheduler()
+    _ANOMALY_SCHED_STOP.clear()
+    iv = max(0.05, float(interval_sec))
+
+    def _tick_once() -> bool:
+        day_iso = bj_now().strftime("%Y-%m-%d")
+        with _LOCK:
+            if _ANOMALY_SCAN.get("running"):
+                return False
+            last_ts = float(_ANOMALY_SCAN.get("last_ts") or 0.0)
+            last_day = str(_ANOMALY_SCAN.get("last_day") or "")
+            if last_day == day_iso and last_ts and (time.monotonic() - last_ts) < (iv - 2.0):
+                return False
+        # 只查今天有发文记录的账号（没发过视频的早晨不空转接口）
+        if deps and deps.get("nicks") is not None:
+            nicks = list(deps["nicks"])
+        else:
+            try:
+                s = plan.summary(rec, st, day_iso)
+                nicks = [nick for _cat, nick, _q, sent in (s.get("accounts") or []) if int(sent or 0) > 0]
+            except Exception:
+                nicks = []
+            if not nicks:
+                # 兜底：若今天有已发记录或缓存的后台异常仍需复查，也补扫
+                if load_pending_anomalies(day_iso) or blackcover.load(day_iso):
+                    nicks = [a["nick"] for a in remote_manage.all_accounts(st, rec)]
+        if not nicks:
+            nxt = (bj_now() + timedelta(seconds=iv)).strftime("%H:%M")
+            with _LOCK:
+                _ANOMALY_SCAN["next_time"] = nxt
+            return False
+
+        with _LOCK:
+            _ANOMALY_SCAN.update({
+                "running": True, "done": 0, "total": len(nicks),
+                "detail": f"每 2 小时自动巡检中（{len(nicks)} 个已发文账号）…",
+            })
+        try:
+            res = scan_anomalies_sync(st, rec, nicks, day_iso, include_covers=True, deps=deps)
+            now_bj = bj_now()
+            nxt_bj = now_bj + timedelta(seconds=iv)
+            with _LOCK:
+                _ANOMALY_SCAN["last_ts"] = time.monotonic()
+                _ANOMALY_SCAN["last_day"] = day_iso
+                _ANOMALY_SCAN["last_time"] = now_bj.strftime("%H:%M")
+                _ANOMALY_SCAN["next_time"] = nxt_bj.strftime("%H:%M")
+                _ANOMALY_SCAN["detail"] = f"自动巡检完成：超 2 小时卡住 {res['pending_stale']} 条"
+            aplog.write(
+                "定时巡检后台异常",
+                f"每 2 小时自动巡检完成（查 {len(nicks)} 个号）：超 2 小时卡住 {res['pending_stale']} 条，黑/模糊封面 {res['bad_covers']} 条",
+                level="OK", day_iso=day_iso,
+            )
+            return True
+        except Exception as e:
+            aplog.write("定时巡检后台异常", f"自动巡检异常：{e}", level="WARN", day_iso=day_iso)
+            return False
+        finally:
+            with _LOCK:
+                _ANOMALY_SCAN["running"] = False
+            _notify_mutated()
+
+    def _loop():
+        if initial_delay > 0 and _ANOMALY_SCHED_STOP.wait(initial_delay):
+            return
+        while not _ANOMALY_SCHED_STOP.is_set():
+            _tick_once()
+            # 正常 2 小时周期按 60 秒步进等待，便于跨天或退出时及时响应
+            step_s = min(60.0, iv)
+            deadline = time.monotonic() + iv
+            while not _ANOMALY_SCHED_STOP.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                _ANOMALY_SCHED_STOP.wait(min(step_s, rem))
+
+    t = threading.Thread(target=_loop, daemon=True, name="board_anom_auto")
+    _ANOMALY_SCHED_THREAD = t
+    t.start()
+    return t
+
+
+def stop_anomaly_scheduler():
+    global _ANOMALY_SCHED_THREAD
+    _ANOMALY_SCHED_STOP.set()
+    _ANOMALY_SCHED_THREAD = None
 
 
 def fix_anomaly_sync(
@@ -4001,10 +4114,15 @@ function render(){
     </div>`;
   }).join('');
 
-  // 后台异常板块（组长端看全部号，成员端只看自己负责的号）
+  // 后台异常板块（组长端看全部号，成员端只看自己负责的号；每 2 小时自动巡检）
   const anoms = STATE.anomalies || [];
   const ascan = STATE.anomaly_scan || {};
+  const autoHours = ascan.auto_hours || 2;
+  const autoMeta = ascan.last_time
+    ? `每 ${autoHours} 小时自动查 · 上次 ${ascan.last_time}` + (ascan.next_time ? ` · 下次 ${ascan.next_time}` : '')
+    : `每 ${autoHours} 小时自动查一次`;
   $('btnScanAnom').disabled = !!ascan.running;
+  $('btnScanAnom').title = autoMeta + '（也可随时手动点此立即查）';
   $('btnScanAnom').textContent = ascan.running ? '正在查后台异常…' : (anoms.length ? `查后台异常 (${anoms.length})` : '查后台异常');
   const showAnomSec = anoms.length > 0 || !!ascan.running || FLT === 'anomalies';
   $('anomSec').hidden = !showAnomSec;
@@ -4061,8 +4179,9 @@ function render(){
     $('anomSec').innerHTML = `
       <div class="anom-hdr">
         <div class="anom-title">⚠ 后台异常（${anoms.length} 条） ${sumPills}</div>
+        <span class="pill" style="font-weight:500">${esc(autoMeta)}</span>
         <div class="spacer"></div>
-        <button class="btn-sm" ${ascan.running?'disabled':''} onclick="scanAnomalies(true)">${ascan.running?'查询中…':'重新查询'}</button>
+        <button class="btn-sm" ${ascan.running?'disabled':''} onclick="scanAnomalies(true)">${ascan.running?'查询中…':'立即重查'}</button>
       </div>
       <div class="anom-sub">已发布视频若出现黑封面、模糊封面，或发布超过 2 小时仍处于加工中/审核中，点右侧「通知发布」即可自动安排处理</div>
       ${bodyHtml}
