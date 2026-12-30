@@ -39,6 +39,7 @@ from . import (
     redo,
     remote_manage,
     sharedsync,
+    titleclean,
     topic,
     vertical,
     wmstore,
@@ -121,12 +122,17 @@ def list_members(st) -> list[dict[str, Any]]:
         if not name or len(pin) < 4:
             continue
         accs = [str(x).strip() for x in (it.get("accounts") or []) if str(x).strip()]
-        tools = [str(x).strip() for x in (it.get("tools") or ["vertical", "outro"]) if str(x).strip()]
+        tools = [str(x).strip() for x in (it.get("tools") or ["vertical", "outro", "cover", "title"]) if str(x).strip()]
+        if not it.get("tools_v2"):
+            for extra_t in ("cover", "title"):
+                if extra_t not in tools:
+                    tools.append(extra_t)
         out.append({
             "name": name,
             "pin": pin,
             "accounts": accs,
-            "tools": tools or ["vertical", "outro"],
+            "tools": tools or ["vertical", "outro", "cover", "title"],
+            "tools_v2": bool(it.get("tools_v2")),
             "enabled": bool(it.get("enabled", True)),
         })
     return out
@@ -579,6 +585,8 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
     unprobed_cnt = 0
     landscape_cnt = 0
     outro_unchecked_cnt = 0
+    title_dirty_cnt = 0
+    pwords = st.get("api_platform_words") if st is not None else None
     has_vision_key = bool(aiconf.vision(st).key)
     bg_need_dur: list[str] = []
 
@@ -718,6 +726,10 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
             "day_iso": day_iso,
         }
         badge_str = " / ".join(dict.fromkeys(x["badge"] for x in v_issues)) if v_issues else ""
+        t_dirty, _t_rsns = _title_needs_clean(v.title, pwords)
+        t_ads = titleclean.ad_words(v.title) if not bad_read else []
+        if not bad_read and t_dirty:
+            title_dirty_cnt += 1
         all_videos_out.append({
             "id": vid,
             "account": nick,
@@ -726,6 +738,8 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
             "res": res_txt,
             "needs_vertical": is_land,
             "outro_hit": any(x["kind"] == "outro" for x in v_issues),
+            "title_dirty": (not bad_read) and t_dirty,
+            "title_ad_words": t_ads[:3],
             "checked": v_checked,
             "badge": badge_str,
             "tone": ("bad" if any(x["kind"] == "corrupt" for x in v_issues) else ("warn" if v_issues else ("ok" if v_checked else ""))),
@@ -768,6 +782,7 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
         "unprobed_count": unprobed_cnt,
         "landscape_count": landscape_cnt,
         "outro_unchecked_count": outro_unchecked_cnt,
+        "title_dirty_count": title_dirty_cnt,
         "has_wait_dir": has_wait_dir,
         "wait_labels": wait_labels,
         "media": new_media,
@@ -834,7 +849,8 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
     all_videos_out: list[dict[str, Any]] = []
     outro_items: list[dict[str, Any]] = []
     new_media: dict[str, dict[str, Any]] = {}
-    unchecked_cnt = unprobed_cnt = landscape_cnt = outro_unchecked_cnt = 0
+    unchecked_cnt = unprobed_cnt = landscape_cnt = outro_unchecked_cnt = title_dirty_cnt = 0
+    pwords = st.get("api_platform_words") if st is not None else None
     has_vision_key = bool(aiconf.vision(st).key)
     edu_bg_need_dur: list[str] = []
 
@@ -960,10 +976,16 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
             "png": cm.get("png", ""), "vpng": cm.get("vpng", ""), "jpg": cm.get("jpg", ""),
         }
         badge_str = " / ".join(dict.fromkeys(x["badge"] for x in v_issues)) if v_issues else ""
+        t_dirty, _t_rsns = _title_needs_clean(v.title, pwords)
+        t_ads = titleclean.ad_words(v.title) if not bad_read else []
+        if not bad_read and t_dirty:
+            title_dirty_cnt += 1
         all_videos_out.append({
             "id": vid, "account": nick, "title": v.title, "dur": round(dur_f, 1),
             "res": res_txt, "needs_vertical": is_land,
             "outro_hit": any(x["kind"] == "outro" for x in v_issues),
+            "title_dirty": (not bad_read) and t_dirty,
+            "title_ad_words": t_ads[:3],
             "has_cover": has_cov, "cover_adjusted": cov_adj,
             "checked": v_checked, "badge": badge_str,
             "tone": ("bad" if any(x["kind"] == "corrupt" for x in v_issues) else ("warn" if v_issues else ("ok" if v_checked else ""))),
@@ -992,6 +1014,7 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
         "issues": issues, "outro_items": outro_items,
         "unchecked_count": unchecked_cnt, "unprobed_count": unprobed_cnt,
         "landscape_count": landscape_cnt, "outro_unchecked_count": outro_unchecked_cnt,
+        "title_dirty_count": title_dirty_cnt,
         "cover_count": cover_cnt, "cover_adjusted_count": cover_adj_cnt, "cover_missing_count": cover_miss_cnt,
         "has_wait_dir": False, "wait_labels": [], "media": new_media, "date_label": used_date,
     }
@@ -1106,13 +1129,16 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
         can_outro_cut = False
         can_trim = False
         can_cover = False
+        can_title = False
         can_notify = False
         chk_prog = None
+        title_dirty_cnt = int(sc.get("title_dirty_count") or 0) if (is_api_acc or is_edu_acc) else 0
+        undo_batch = _board_ledger_last(nick) if (is_api_acc or is_edu_acc) else None
 
         allow_vert = ("all" in user_tools) or ("vertical" in user_tools)
         allow_outro = ("all" in user_tools) or ("outro" in user_tools)
-        # 教育号成员默认开放看/调封面（9:16 和 2.35:1），即使旧成员配置只勾了 vertical+outro 也自动兼容
-        allow_cover = is_edu_acc and (("all" in user_tools) or ("cover" in user_tools) or (role == "member"))
+        allow_cover = is_edu_acc and (("all" in user_tools) or ("cover" in user_tools))
+        allow_title = ("all" in user_tools) or ("title" in user_tools)
 
         if run_info:
             state = "running"
@@ -1154,6 +1180,7 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
                 can_outro_cut = allow_outro and len(outro_items) > 0
                 can_trim = allow_outro and total_local > 0
                 can_cover = allow_cover and cover_cnt > 0
+                can_title = allow_title and total_local > 0
                 can_notify = True
                 parts = [f"共 {total_local} 条视频"]
                 if landscape_cnt:
@@ -1294,6 +1321,10 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
             "can_outro_cut": can_outro_cut,
             "can_trim": can_trim or (role == "leader" and total_local > 0 and not run_info and not chk_info),
             "can_cover": can_cover or (role == "leader" and is_edu_acc and cover_cnt > 0 and not run_info and not chk_info),
+            "can_title": can_title or (role == "leader" and total_local > 0 and not run_info and not chk_info),
+            "title_dirty_count": title_dirty_cnt,
+            "can_undo_title": bool(undo_batch) and (allow_title or role == "leader") and not run_info and not chk_info,
+            "undo_title_label": str(undo_batch.get("label") or "") if undo_batch else "",
             "cover_count": cover_cnt,
             "cover_adjusted_count": cover_adj_cnt,
             "cover_missing_count": cover_miss_cnt,
@@ -1368,7 +1399,7 @@ def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> di
     actor = str((auth or {}).get("name") or ("组长" if role == "leader" else "成员"))
 
     # 仅组长可执行的操作（严禁普通成员绕过前端直调）
-    if role != "leader" and action in ("approve_item", "rename_item", "trash_item", "check_account", "release_account", "dismiss_notice"):
+    if role != "leader" and action in ("approve_item", "trash_item", "check_account", "release_account", "dismiss_notice"):
         return {"ok": False, "err": "此操作仅组长口令可用，请先提交给组长复核"}
 
     if action == "dismiss_notice":
@@ -1646,20 +1677,81 @@ def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> di
         if not new_title or len(new_title) < 2:
             return {"ok": False, "err": "新标题太短，请重新输入"}
         path, nick, old_title = ent["path"], ent["account"], ent["title"]
+        deny = _auth_check_nick(auth, nick, "title")
+        if deny:
+            return {"ok": False, "err": deny}
         if nick in _all_running(st):
             return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能改名"}
         if _is_checking(nick):
             return {"ok": False, "err": f"「{nick}」正在检查中，请等几秒查完再改名"}
         if new_title == old_title:
             return {"ok": False, "err": "新标题和原标题一样，请修改几个字"}
-        from . import autopilot as AP
-        new_path, err = AP._safe_rename_video_and_sidecars(path, new_title)
-        if not new_path:
-            return {"ok": False, "err": f"改名失败：{err or '文件被占用或重名'}"}
-        aplog.write("组长看板", f"组长改名：《{old_title}》→《{new_title}》", level="INFO", account=nick, day_iso=day_iso)
+        try:
+            moves = topic.rename_with_sidecars(path, new_title)
+        except OSError as e:
+            return {"ok": False, "err": f"改名失败：{e}"}
+        if moves:
+            _migrate_path_caches(moves[0][0], moves[0][1])
+            _board_ledger_add(nick, f"单条改名《{old_title[:14]}》", [moves])
+        aplog.write("成员看板" if role != "leader" else "组长看板", f"「{actor}」改名：《{old_title}》→《{new_title}》", level="INFO", account=nick, day_iso=day_iso)
         invalidate_cache()
         _notify_mutated()
         return {"ok": True, "msg": f"已改名为《{new_title[:24]}》"}
+
+    if action == "preview_clean_titles":
+        nick = str(body.get("nick") or "").strip()
+        if not nick:
+            return {"ok": False, "err": "缺少账号名"}
+        deny = _auth_check_nick(auth, nick, "title")
+        if deny:
+            return {"ok": False, "err": deny}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能整理标题"}
+        if _is_checking(nick):
+            return {"ok": False, "err": f"「{nick}」正在处理中，请等几秒完成再整理标题"}
+        return preview_clean_titles(st, rec, nick, md, day_iso)
+
+    if action == "apply_title_renames":
+        nick = str(body.get("nick") or "").strip()
+        items_in = body.get("items") or []
+        label = str(body.get("label") or "一键整理标题").strip()[:30]
+        if not nick:
+            return {"ok": False, "err": "缺少账号名"}
+        deny = _auth_check_nick(auth, nick, "title")
+        if deny:
+            return {"ok": False, "err": deny}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能改名"}
+        if _is_checking(nick):
+            return {"ok": False, "err": f"「{nick}」正在处理中，请等几秒完成再改名"}
+        return apply_title_renames(st, rec, nick, items_in, label, actor, day_iso)
+
+    if action == "batch_set_topic":
+        nick = str(body.get("nick") or "").strip()
+        tag = str(body.get("tag") or "").strip()
+        if not nick:
+            return {"ok": False, "err": "缺少账号名"}
+        deny = _auth_check_nick(auth, nick, "title")
+        if deny:
+            return {"ok": False, "err": deny}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能换话题"}
+        if _is_checking(nick):
+            return {"ok": False, "err": f"「{nick}」正在处理中，请等几秒完成再换话题"}
+        return batch_set_topic(st, rec, nick, tag, md, day_iso, actor)
+
+    if action == "undo_title_rename":
+        nick = str(body.get("nick") or "").strip()
+        if not nick:
+            return {"ok": False, "err": "缺少账号名"}
+        deny = _auth_check_nick(auth, nick, "title")
+        if deny:
+            return {"ok": False, "err": deny}
+        if nick in _all_running(st):
+            return {"ok": False, "err": f"「{nick}」发布人员正在发布中，暂时不能撤销改名"}
+        if _is_checking(nick):
+            return {"ok": False, "err": f"「{nick}」正在处理中，请等几秒完成再撤销"}
+        return undo_title_rename(st, rec, nick, day_iso, actor)
 
     if action == "trash_item":
         vid_id = str(body.get("id") or "").strip()
@@ -2954,6 +3046,339 @@ def _spawn_fix_anomaly(st, rec, anom: dict[str, Any], day_iso: str, md: str, act
     return t
 
 
+# ---------------- 标题处理：一键整理预览 / 批量改名 / 批量换话题 / 按号撤销 ----------------
+
+def _title_needs_clean(title: str, pwords=None) -> tuple[bool, list[str]]:
+    """判断一条标题是否需要整理，返回 (需要与否, 中文原因列表)。"""
+    s0 = str(title or "")
+    reasons: list[str] = []
+    c1 = titleclean.clean(s0)
+    s1 = c1 if c1 is not None else s0
+    if s1 != s0:
+        reasons.append("清乱码/@/备注/引流")
+    s2, rm_tags = titleclean.strip_platform_tags(s1, pwords)
+    if rm_tags:
+        reasons.append("删外站话题")
+    if titleclean.body_platform_hits(s2, pwords):
+        reasons.append("去正文平台词")
+    tags = topic.split_topics(s2)["tags"]
+    if len(tags) > 1:
+        reasons.append(f"多话题留1个({len(tags)}→1)")
+    elif topic.bad_format(s2):
+        reasons.append("规范话题格式")
+    return bool(reasons), reasons
+
+
+def _board_ledger_path():
+    return data_dir() / "看板改名记录.json"
+
+
+def _board_ledger_load() -> dict[str, list[dict[str, Any]]]:
+    try:
+        d = json.loads(_board_ledger_path().read_text("utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _board_ledger_save(data: dict[str, list[dict[str, Any]]]) -> None:
+    p = _board_ledger_path()
+    tmp = p.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def _board_ledger_last(nick: str) -> dict[str, Any] | None:
+    with _LOCK:
+        arr = _board_ledger_load().get(str(nick or "")) or []
+        return dict(arr[-1]) if arr else None
+
+
+def _board_ledger_add(nick: str, label: str, groups: list[list[tuple[str, str]]]) -> None:
+    if not nick or not groups:
+        return
+    with _LOCK:
+        data = _board_ledger_load()
+        arr = list(data.get(nick) or [])
+        arr.append({
+            "at": bj_now().strftime("%m-%d %H:%M"),
+            "label": str(label or "整理标题"),
+            "groups": [[[a, b] for a, b in g] for g in groups if g],
+        })
+        data[nick] = arr[-20:]
+        _board_ledger_save(data)
+
+
+def _migrate_path_caches(old_path: str, new_path: str) -> None:
+    """视频改名后同步迁移分辨率/时长、声音、片尾缓存，避免刚查完的视频改完名又变未查。"""
+    if not old_path or not new_path or old_path == new_path:
+        return
+    try:
+        wh = dimcache.get(old_path)
+        dur = dimcache.get_dur(old_path)
+        if wh:
+            dimcache.put(new_path, wh[0], wh[1], dur=float(dur or 0.0))
+    except Exception:
+        pass
+    for store in (audiocheck.STORE, wmstore.OUTRO):
+        try:
+            val = store.get(old_path)
+            if val is not None:
+                store.put(new_path, val)
+        except Exception:
+            pass
+
+
+def preview_clean_titles(
+    st,
+    rec,
+    nick: str,
+    md: str,
+    day_iso: str,
+    *,
+    deps: dict | None = None,
+) -> dict[str, Any]:
+    """为指定账号生成「整理标题」改前→改后预览清单（只计算不落盘，支持确认后再改）。"""
+    deps = deps or {}
+    _is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
+    vids = sc.get("videos") or []
+    with _LOCK:
+        _MEDIA_MAP.update(sc.get("media") or {})
+    if not vids:
+        return {"ok": True, "nick": nick, "items": [], "total": 0, "skipped_no_key": 0, "msg": f"「{nick}」暂无待处理的视频"}
+
+    pwords = st.get("api_platform_words") if st is not None else None
+    model = str((st.get("topic_model") if st is not None else "") or "qwen-plus")
+    ai_key = deps.get("ai_key") or aiconf.text(st, model)
+    has_key = bool(getattr(ai_key, "key", ""))
+    rewrite_fn = deps.get("rewrite_platform_fn") or titleclean.ai_rewrite_platform_body
+    ask_topic_fn = deps.get("ask_topic_fn") or (lambda b, t: topic.ask_ai(b, t, ai_key, model))
+
+    def _compute_one(v: apisrc.ApiVideo) -> dict[str, Any] | None:
+        old = v.title
+        vid_id = _vid_id(v.path)
+        ads = titleclean.ad_words(old)
+        s0 = titleclean.clean(old) or old
+        s0, rm_tags = titleclean.strip_platform_tags(s0, pwords)
+        reasons: list[str] = []
+        if s0 != old:
+            if rm_tags:
+                reasons.append("删外站话题")
+            if (titleclean.clean(old) or old) != old:
+                reasons.append("清乱码/@/备注/引流")
+
+        skipped_key = False
+        body_hits = titleclean.body_platform_hits(s0, pwords)
+        if body_hits:
+            if has_key or ("rewrite_platform_fn" in deps):
+                try:
+                    rew, _h = rewrite_fn(s0, ai_key, words=pwords)
+                    if rew and rew != s0:
+                        s0 = rew
+                        reasons.append("去正文平台词")
+                except Exception:
+                    pass
+            else:
+                skipped_key = True
+
+        tags = topic.split_topics(s0)["tags"]
+        new_t: str | None = None
+        if len(tags) > 1:
+            if has_key or ("ask_topic_fn" in deps):
+                try:
+                    new_t = topic.new_name(s0, ask_topic_fn, platform_words=pwords)
+                    if new_t:
+                        reasons.append(f"多话题留1个")
+                except Exception:
+                    new_t = None
+            else:
+                skipped_key = True
+        else:
+            td = topic.tidy(s0)
+            if td:
+                new_t = td
+                reasons.append("规范话题格式")
+
+        final = topic.sanitize(new_t or s0)
+        if not final or final == old:
+            if ads:
+                return {"id": vid_id, "old": old, "new": old, "changed": False, "reason": "含疑似广告词（请核对视频）", "ad_words": ads[:3], "skipped_key": skipped_key}
+            if skipped_key:
+                return {"id": vid_id, "old": old, "new": old, "changed": False, "reason": "", "ad_words": [], "skipped_key": True}
+            return None
+        return {
+            "id": vid_id,
+            "old": old,
+            "new": final,
+            "changed": True,
+            "reason": " · ".join(dict.fromkeys(reasons)) or "规范标题",
+            "ad_words": ads[:3],
+            "skipped_key": False,
+        }
+
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(vids)))) as ex:
+        raw_res = list(ex.map(_compute_one, vids))
+
+    items = [r for r in raw_res if r and (r.get("changed") or r.get("ad_words"))]
+    skipped_no_key = sum(1 for r in raw_res if r and r.get("skipped_key") and not r.get("changed"))
+    changed_n = sum(1 for r in items if r.get("changed"))
+    return {
+        "ok": True,
+        "nick": nick,
+        "total": len(vids),
+        "changed_count": changed_n,
+        "skipped_no_key": skipped_no_key,
+        "items": items,
+        "msg": (f"找出 {changed_n} 条可整理的标题" if changed_n else "全部标题都很规范，无需整理"),
+    }
+
+
+def apply_title_renames(
+    st,
+    rec,
+    nick: str,
+    items_in: list[dict[str, Any]],
+    label: str,
+    actor: str,
+    day_iso: str,
+) -> dict[str, Any]:
+    """按确认清单批量执行改名（同步改视频、同名封面图、教育封面夹与竖屏配对件），并记入按号撤销台账。"""
+    if not isinstance(items_in, list) or not items_in:
+        return {"ok": False, "err": "没有要改名的视频"}
+    groups: list[list[tuple[str, str]]] = []
+    ok_n = 0
+    fail_n = 0
+    for it in items_in:
+        if not isinstance(it, dict):
+            continue
+        vid_id = str(it.get("id") or "").strip()
+        new_title = topic.sanitize(str(it.get("new_title") or it.get("new") or "").strip())
+        if not vid_id or not new_title or len(new_title) < 2:
+            continue
+        ent = get_media_entry(vid_id)
+        if not ent or ent.get("account") != nick:
+            fail_n += 1
+            continue
+        path = str(ent.get("path") or "")
+        old_title = str(ent.get("title") or "")
+        if not path or not os.path.isfile(path) or new_title == old_title:
+            continue
+        try:
+            moves = topic.rename_with_sidecars(path, new_title)
+            if moves:
+                _migrate_path_caches(moves[0][0], moves[0][1])
+                groups.append(moves)
+                ok_n += 1
+        except OSError:
+            fail_n += 1
+    if groups:
+        dimcache.save()
+        _board_ledger_add(nick, f"{label} ({ok_n}条)", groups)
+        aplog.write("看板标题处理", f"「{actor}」{label}：「{nick}」改名 {ok_n} 条" + (f"（失败 {fail_n} 条）" if fail_n else ""), level="OK", account=nick, day_iso=day_iso)
+        invalidate_cache()
+        _notify_mutated()
+    if not ok_n:
+        return {"ok": False, "err": "没有成功改名（标题未变或文件被占用）"}
+    return {"ok": True, "renamed": ok_n, "failed": fail_n, "msg": f"已改好 {ok_n} 条标题（同名封面已同步改名，可随时撤销）"}
+
+
+def batch_set_topic(
+    st,
+    rec,
+    nick: str,
+    tag: str,
+    md: str,
+    day_iso: str,
+    actor: str,
+) -> dict[str, Any]:
+    """把指定账号当前待处理视频的结尾话题统一换成 #tag（连同名封面与封面夹一起改，支持撤销）。"""
+    clean_t = topic.clean_tag(tag)
+    if not clean_t:
+        return {"ok": False, "err": "请输入有效的话题词（不要只输 # 或空格）"}
+    _is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
+    vids = sc.get("videos") or []
+    if not vids:
+        return {"ok": False, "err": f"「{nick}」当前没有可换话题的视频"}
+    groups: list[list[tuple[str, str]]] = []
+    ok_n = 0
+    for v in vids:
+        if not os.path.isfile(v.path):
+            continue
+        nt = topic.with_topic(v.title, clean_t)
+        if not nt or nt == v.title:
+            continue
+        try:
+            moves = topic.rename_with_sidecars(v.path, nt)
+            if moves:
+                _migrate_path_caches(moves[0][0], moves[0][1])
+                groups.append(moves)
+                ok_n += 1
+        except OSError:
+            pass
+    if not ok_n:
+        return {"ok": True, "renamed": 0, "msg": f"「{nick}」的视频已经都是 #{clean_t} 了，无需修改"}
+    dimcache.save()
+    _board_ledger_add(nick, f"统一换成 #{clean_t} ({ok_n}条)", groups)
+    aplog.write("看板标题处理", f"「{actor}」批量换话题：「{nick}」{ok_n} 条统一换成 #{clean_t}", level="OK", account=nick, day_iso=day_iso)
+    invalidate_cache()
+    _notify_mutated()
+    return {"ok": True, "renamed": ok_n, "msg": f"已将 {ok_n} 条视频统一换成 #{clean_t}（可随时撤销）"}
+
+
+def undo_title_rename(st, rec, nick: str, day_iso: str, actor: str) -> dict[str, Any]:
+    """撤销该账号最近一次看板改名（已发布的视频自动跳过，防止重发重复）。"""
+    with _LOCK:
+        data = _board_ledger_load()
+        arr = list(data.get(nick) or [])
+        if not arr:
+            return {"ok": False, "err": f"「{nick}」没有可撤销的改名记录"}
+        batch = arr.pop()
+        ok_f = bad_f = skip_v = 0
+        left_groups = []
+        for g in reversed(batch.get("groups") or []):
+            if not g:
+                continue
+            vold, vnew = g[0][0], g[0][1]
+            if rec is not None and rec.blocked(vnew):
+                skip_v += 1
+                continue
+            try:
+                if not os.path.exists(vnew) or os.path.exists(vold):
+                    raise OSError("文件不在了或原名被占")
+                os.rename(vnew, vold)
+                _migrate_path_caches(vnew, vold)
+                ok_f += 1
+            except OSError:
+                bad_f += 1
+                left_groups.append(g)
+                continue
+            for old_s, new_s in g[1:]:
+                try:
+                    if os.path.exists(new_s) and not os.path.exists(old_s):
+                        os.rename(new_s, old_s)
+                        ok_f += 1
+                    else:
+                        bad_f += 1
+                except OSError:
+                    bad_f += 1
+        if left_groups:
+            arr.append({"at": batch.get("at", ""), "label": batch.get("label", ""), "groups": list(reversed(left_groups))})
+        if arr:
+            data[nick] = arr
+        else:
+            data.pop(nick, None)
+        _board_ledger_save(data)
+    dimcache.save()
+    aplog.write("看板标题处理", f"「{actor}」撤销改名「{batch.get('label','')}」：改回 {ok_f} 个文件" + (f"，跳过已发 {skip_v} 条" if skip_v else ""), level="OK", account=nick, day_iso=day_iso)
+    invalidate_cache()
+    _notify_mutated()
+    extra = f"（已发布的 {skip_v} 条保持不变）" if skip_v else ""
+    return {"ok": True, "restored": ok_f, "failed": bad_f, "skipped": skip_v, "msg": f"已撤销「{batch.get('label','上次改名')}」，恢复 {ok_f} 个文件/封面{extra}"}
+
+
 # ---------------- 截帧与 MP4 预览流 ----------------
 
 def get_shot_bytes(vid_id: str) -> bytes | None:
@@ -3215,6 +3640,14 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 @media(max-width:640px){.anom-cmp{grid-template-columns:1fr}}
 .anom-imgbox{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px;align-items:center}
 .anom-imgbox img{max-width:100%;max-height:320px;border-radius:8px;background:#000}
+/* 整理标题预览确认弹窗 */
+.dlg-title{width:840px}
+.title-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 11px;background:var(--card2);border:1px solid var(--line);border-radius:10px;margin:8px 0}
+.title-list{display:flex;flex-direction:column;gap:8px;max-height:48vh;overflow:auto;margin:8px 0}
+.title-row{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:9px 11px;display:flex;flex-direction:column;gap:6px}
+.title-old{font-size:12px;color:var(--mu);text-decoration:line-through;word-break:break-all}
+.title-in{width:100%;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--tx);font-size:13px;font-weight:600}
+.title-in:focus{border-color:var(--acc);outline:none}
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#111827;color:#fff;padding:9px 18px;border-radius:999px;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.35);z-index:99;opacity:0;pointer-events:none;transition:opacity .25s}
 .toast.show{opacity:1}
 </style>
@@ -3352,6 +3785,25 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
   <div class="dlg-row" id="anomImgActs"></div>
 </dialog>
 
+<dialog id="titleDlg" class="dlg-title">
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <strong id="titleDlgHdr" style="font-size:15px;flex:1">整理标题</strong>
+    <button class="btn-sm" id="btnTitleUndo" hidden onclick="undoTitleFromDlg()">↶ 撤销上次改名</button>
+  </div>
+  <div id="titleDlgSub" style="font-size:12px;color:var(--mu);margin-top:4px"></div>
+  <div class="title-bar">
+    <span style="font-size:12px;font-weight:600;color:var(--mu)">批量统一换话题：</span>
+    <input class="search" id="batchTagIn" placeholder="输入话题名（不用打 #，如 家庭教育）" style="flex:1;min-width:180px">
+    <button class="btn-sm" onclick="doBatchSetTopic()">全号统一换此话题</button>
+  </div>
+  <div class="title-list" id="titleList"></div>
+  <div class="dlg-row">
+    <span id="titleSelTip" style="font-size:12px;color:var(--mu);margin-right:auto"></span>
+    <button class="btn" onclick="$('titleDlg').close()">先不改</button>
+    <button class="btn-primary" id="btnApplyTitles" onclick="applyTitles()">确认改名</button>
+  </div>
+</dialog>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -3471,7 +3923,7 @@ function startPoll(){
   clearInterval(POLL_TIMER);
   const ms = (STATE?.any_checking || STATE?.any_running) ? 2500 : 6000;
   POLL_TIMER = setInterval(()=>{
-    if(!$('prevDlg').open && !$('trimDlg').open && !$('covDlg').open && !$('anomImgDlg').open) loadState(false);
+    if(!$('prevDlg').open && !$('trimDlg').open && !$('covDlg').open && !$('anomImgDlg').open && !$('titleDlg').open) loadState(false);
   }, ms);
 }
 
@@ -3675,6 +4127,15 @@ function render(){
       const cTxt = `🖼 看/调封面 (${a.cover_adjusted_count||0}/${a.cover_count||0})`;
       acts.push(`<button class="btn" style="padding:6px 12px;font-size:12px" onclick="openAccountCovers('${esc(a.nick)}')">${cTxt}</button>`);
     }
+    if(a.can_title){
+      const tTxt = a.title_dirty_count > 0 ? `✨ 整理标题 (${a.title_dirty_count}条)` : `✨ 整理标题`;
+      const tCls = a.title_dirty_count > 0 ? 'btn-warn' : 'btn';
+      const tSty = a.title_dirty_count > 0 ? '' : 'style="padding:6px 12px;font-size:12px"';
+      acts.push(`<button class="${tCls}" ${tSty} onclick="openTitleClean('${esc(a.nick)}')">${tTxt}</button>`);
+    }
+    if(a.can_undo_title){
+      acts.push(`<button class="btn-sm" title="${esc(a.undo_title_label||'撤销上次改名')}" onclick="undoTitleRename('${esc(a.nick)}','${esc(a.undo_title_label||'')}')">↶ 撤销改名</button>`);
+    }
     if(a.can_notify){
       acts.push(`<button class="btn-ok" onclick="notifyLeader('${esc(a.nick)}',${a.local_count})">${a.submitted ? '✓ 再次通知组长' : '✓ 弄好了，通知组长'}</button>`);
     }
@@ -3784,10 +4245,13 @@ function render(){
           const covTag = (a.is_edu && v.has_cover)
             ? `<button class="btn-sm" style="${v.cover_adjusted?'border-color:var(--ok);color:var(--ok)':''}" onclick="openCoverById('${esc(a.nick)}','${v.id}')">${v.cover_adjusted?'🖼 已调封面':'🖼 调封面'}</button>`
             : (a.is_edu ? `<span class="pill bad">无封面</span>` : '');
+          const adTag = (v.title_ad_words && v.title_ad_words.length) ? `<span class="pill warn" title="标题含疑似广告词：${esc(v.title_ad_words.join('、'))}">含广告词</span>` : '';
+          const renBtn = a.can_title
+            ? `<button class="btn-sm" onclick="renameVideo('${v.id}')">✏ 改标题</button>` : '';
           const trimBtn = (a.can_trim && v.can_preview)
             ? `<button class="btn-sm" onclick="openTrim('${v.id}',0,0)">✂ 剪辑</button>` : '';
           const pb = v.can_preview ? `<button class="btn-sm" onclick="openAnyPreview('${v.id}')">▶ 预览</button>` : '';
-          return `<div class="vrow"><span style="color:var(--dim);min-width:22px">${idx+1}.</span>${tag}<span class="vrow-t" title="${esc(v.title)}">${esc(v.title)}</span>${dEl}${covTag}${trimBtn}${pb}</div>`;
+          return `<div class="vrow"><span style="color:var(--dim);min-width:22px">${idx+1}.</span>${tag}${adTag}<span class="vrow-t" title="${esc(v.title)}">${esc(v.title)}</span>${dEl}${covTag}${renBtn}${trimBtn}${pb}</div>`;
         }).join('') + `</div>`;
       }
       vidsHtml = toggleBtn + listBox;
@@ -3961,14 +4425,138 @@ async function approveItem(id, forceDup){
 }
 
 async function renameItem(id){
-  const it = findItem(id); if(!it) return;
-  const nt = await askInput({title:'改个标题发', text:'修改下面标题（建议保留结尾 #话题），确认后自动连封面一起改名：', val:it.title});
+  const it = findItem(id) || findVideo(id); if(!it) return;
+  const nt = await askInput({title:'修改视频标题', text:'修改下面标题（建议保留结尾 #话题），确认后自动连同名封面一起改名：', val:it.title});
   if(!nt || nt===it.title) return;
   const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'rename_item',id,new_title:nt,day_iso:STATE?.day_iso})});
   if(!j.ok){toast(j.err||'改名失败'); return;}
   toast(j.msg||'改名成功');
   if($('prevDlg').open) closePreview();
   await loadState(false);
+}
+function renameVideo(id){ return renameItem(id); }
+
+/* ---------------- 一键整理标题预览 / 批量换话题 / 撤销改名 ---------------- */
+let TITLE_CTX = null;
+async function openTitleClean(nick){
+  const a = (STATE?.accounts||[]).find(x=>x.nick===nick);
+  TITLE_CTX = {nick, items:[]};
+  $('titleDlgHdr').textContent = `✨ 整理标题 · ${nick}`;
+  $('titleDlgSub').textContent = '正在扫描标题（清理乱码/@/剪辑备注/外站平台词、规范并精简多余话题）…';
+  $('batchTagIn').value = '';
+  $('btnTitleUndo').hidden = !(a && a.can_undo_title);
+  $('titleList').innerHTML = '<div style="padding:26px;text-align:center;color:var(--mu)">⏳ 正在分析本号所有标题，请稍候…</div>';
+  $('btnApplyTitles').disabled = true;
+  $('titleSelTip').textContent = '';
+  $('titleDlg').showModal();
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'preview_clean_titles',nick,day_iso:STATE?.day_iso})});
+  if(!j.ok){
+    $('titleDlgSub').textContent = '⚠ ' + (j.err || '扫描失败');
+    $('titleList').innerHTML = '';
+    return;
+  }
+  TITLE_CTX.items = j.items || [];
+  const chN = j.changed_count || 0;
+  $('titleDlgSub').textContent = (chN > 0
+    ? `共找到 ${chN} 条可整理标题（支持下方逐条微调；改名时同名封面图和封面文件夹自动跟着改，支持随时撤销）`
+    : '✓ 当前所有标题都很规范，没有乱码、@、外站词或多余话题（你也可以直接在上方批量统一换话题）');
+  renderTitleList();
+}
+function renderTitleList(){
+  const items = TITLE_CTX?.items || [];
+  if(!items.length){
+    $('titleList').innerHTML = '<div style="padding:22px;text-align:center;color:var(--ok)">✓ 暂无需要自动整理的标题</div>';
+    $('btnApplyTitles').disabled = true;
+    $('titleSelTip').textContent = '';
+    return;
+  }
+  $('titleList').innerHTML = items.map((it, idx)=>{
+    const chk = it.changed ? 'checked' : '';
+    const adPill = (it.ad_words && it.ad_words.length) ? `<span class="pill bad">含广告词：${esc(it.ad_words.join('、'))}</span>` : '';
+    return `<div class="title-row">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;cursor:pointer">
+          <input type="checkbox" class="t-chk" data-idx="${idx}" ${chk} onchange="syncTitleCount()"> 勾选改名
+        </label>
+        <span class="pill acc">${esc(it.reason||'整理')}</span>
+        ${adPill}
+      </div>
+      <div class="title-old">原：${esc(it.old)}</div>
+      <input class="title-in" data-idx="${idx}" value="${esc(it.new)}" oninput="onTitleEdit(${idx},this.value)">
+    </div>`;
+  }).join('');
+  syncTitleCount();
+}
+function onTitleEdit(idx, val){
+  if(!TITLE_CTX || !TITLE_CTX.items[idx]) return;
+  TITLE_CTX.items[idx].new = val;
+  const cb = document.querySelector(`.t-chk[data-idx="${idx}"]`);
+  if(cb && val.trim() && val.trim() !== TITLE_CTX.items[idx].old) cb.checked = true;
+  syncTitleCount();
+}
+function syncTitleCount(){
+  const items = TITLE_CTX?.items || [];
+  let n = 0;
+  document.querySelectorAll('.t-chk').forEach(cb=>{
+    const idx = Number(cb.dataset.idx);
+    const it = items[idx];
+    if(cb.checked && it && (it.new||'').trim() && (it.new||'').trim() !== it.old) n++;
+  });
+  $('btnApplyTitles').disabled = (n === 0);
+  $('btnApplyTitles').textContent = n > 0 ? `确认改名 (${n} 条)` : '确认改名';
+  $('titleSelTip').textContent = n > 0 ? `已选 ${n} 条，改完同名封面同步更新` : '未勾选需要修改的条目';
+}
+async function applyTitles(){
+  if(!TITLE_CTX) return;
+  const send = [];
+  document.querySelectorAll('.t-chk').forEach(cb=>{
+    const idx = Number(cb.dataset.idx);
+    const it = TITLE_CTX.items[idx];
+    if(cb.checked && it && (it.new||'').trim() && (it.new||'').trim() !== it.old){
+      send.push({id: it.id, new_title: it.new.trim()});
+    }
+  });
+  if(!send.length) return;
+  $('btnApplyTitles').disabled = true;
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'apply_title_renames',nick:TITLE_CTX.nick,items:send,label:'一键整理标题',day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'改名失败'); $('btnApplyTitles').disabled=false; return;}
+  toast(j.msg||'已整理好标题');
+  $('titleDlg').close();
+  await loadState(false);
+}
+async function doBatchSetTopic(){
+  if(!TITLE_CTX) return;
+  const tag = ($('batchTagIn').value||'').trim().replace(/^[#＃]+/,'');
+  if(!tag){toast('请先输入要统一换上的话题词'); $('batchTagIn').focus(); return;}
+  const ok = await ask({
+    title:`批量换话题 · ${TITLE_CTX.nick}`,
+    text:`要把「${TITLE_CTX.nick}」所有未发视频的结尾话题统一换成 #${tag} 吗？（同时清理乱码和 @，同名封面跟着改，改错了可以撤销）`,
+    yes:`全部换成 #${tag}`, no:'先不'
+  });
+  if(!ok) return;
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'batch_set_topic',nick:TITLE_CTX.nick,tag,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'换话题失败'); return;}
+  toast(j.msg||'换话题完成');
+  $('titleDlg').close();
+  await loadState(false);
+}
+async function undoTitleRename(nick, lbl){
+  const ok = await ask({
+    title:`撤销改名 · ${nick}`,
+    text:`确认撤销「${lbl || '上次改名'}」，把视频和跟着改名的封面都改回原名吗？（已经发出去的不会动）`,
+    yes:'确认撤销', no:'先不'
+  });
+  if(!ok) return;
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'undo_title_rename',nick,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'撤销失败'); return;}
+  toast(j.msg||'已撤销改名');
+  if($('titleDlg').open) $('titleDlg').close();
+  await loadState(false);
+}
+function undoTitleFromDlg(){
+  if(!TITLE_CTX) return;
+  const a = (STATE?.accounts||[]).find(x=>x.nick===TITLE_CTX.nick);
+  undoTitleRename(TITLE_CTX.nick, a?.undo_title_label||'');
 }
 
 async function trashItem(id){

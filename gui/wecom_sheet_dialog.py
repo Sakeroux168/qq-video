@@ -26,12 +26,15 @@ class _LoginWorker(QThread):
         self._stop = True
 
     def run(self):
-        ok, msg = WS.open_login(
-            self.st,
-            on_progress=lambda m: self.prog.emit(m),
-            stopped=lambda: self._stop,
-        )
-        self.done.emit(bool(ok), str(msg or ""))
+        try:
+            ok, msg = WS.open_login(
+                self.st,
+                on_progress=lambda m: self.prog.emit(m),
+                stopped=lambda: self._stop,
+            )
+            self.done.emit(bool(ok), str(msg or ""))
+        except Exception as e:
+            self.done.emit(False, f"打开登录窗口失败：{str(e)[:120]}")
 
 
 class _FillWorker(QThread):

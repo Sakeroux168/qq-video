@@ -231,6 +231,14 @@ def rename_with_sidecars(path: str, new_stem: str) -> list[tuple[str, str]]:
                     moves.append((src, dst))
                 except OSError:
                     pass                              # 封面被占着:视频已经改了,封面先不跟(撤销照样能撤视频)
+        elif n == stem and n not in ("竖屏", "结尾原片", "重复删除", "水印原片", "原片"):
+            src, dst = os.path.join(d, n), os.path.join(d, final_stem)
+            if os.path.isdir(src) and not os.path.exists(dst):
+                try:
+                    os.rename(src, dst)
+                    moves.append((src, dst))
+                except OSError:
+                    pass
     # 2026-12-10:若改名的是「竖屏\」里的转好版，上一级目录里配对的横屏原片(及封面)同步改名，保持配对不断链
     from .vertical import VERT_DIR, paired_orig
     if os.path.basename(d) == VERT_DIR:

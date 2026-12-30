@@ -13822,6 +13822,138 @@ def test_board_anomalies_and_inplace_cover(tmp: Path):
         rec.close()
 
 
+def test_board_title_processing_and_wecom_login_fix(tmp: Path):
+    print("[看板标题处理（一键整理预览/同步改封面夹/批量换话题/撤销/权限隔离）+ 企业微信登录修复]")
+    import json
+    import socket as _sk
+    import urllib.request
+    from qe import apiacc, lansync, leader_board as LB, omlogin, wecom_sheet as WS
+    from qe.config import Settings, bj_now
+    from qe.records import Records
+
+    # 0. 确认 wecom_sheet 用的是存在的 omlogin.browser_path（不再报 edge_exe AttributeError）
+    real_bp = omlogin.browser_path
+    try:
+        omlogin.browser_path = lambda: ""
+        ok_w, msg_w = WS.open_login(st=None, timeout_sec=1.0)
+        check((not ok_w) and "没找到" in msg_w and "edge_exe" not in msg_w,
+              f"企业微信登录缺浏览器时友好报错不抛 AttributeError -> ok={ok_w}, msg={msg_w}")
+    finally:
+        omlogin.browser_path = real_bp
+
+    now_dt = bj_now()
+    day_iso = now_dt.strftime("%Y-%m-%d")
+    md = f"{now_dt.month}.{now_dt.day}"
+
+    edu_root = tmp / "title_edu"
+    ed_dir = edu_root / md / "家长小天地"
+    ed_dir.mkdir(parents=True)
+    raw_stem = "(1分20s)孩子写作业磨蹭 @某老师 #抖音热门 #家庭教育"
+    v_f = ed_dir / f"{raw_stem}.mp4"
+    v_f.write_bytes(b"v" * 2048)
+    _img(ed_dir / f"{raw_stem}.png", 720, 1280)
+    cov_sub = ed_dir / raw_stem
+    cov_sub.mkdir()
+    _img(cov_sub / "图片修改需求 (1).png", 720, 1280)
+
+    api_root = tmp / "title_api"
+    cs_dir = api_root / "CSGO--CSGO战神君" / md
+    cs_dir.mkdir(parents=True)
+    cs_v = cs_dir / "别人号视频 @abc.mp4"
+    cs_v.write_bytes(b"c" * 2048)
+
+    apiacc.save([{"nick": "CSGO战神君", "source_name": "CSGO", "client_id": "c1", "secret": apiacc.seal("s1"), "category": 1604, "enabled": True}])
+    st = Settings(tmp / "st_title_b.json")
+    st["material_root"] = str(edu_root)
+    st["api_roots"] = [str(api_root)]
+    st["board_enabled"] = True
+    st["board_pin"] = "9999"
+    st["board_members"] = [
+        {"name": "教育小王", "pin": "3311", "accounts": ["家长小天地"], "tools": ["vertical", "outro", "cover", "title"], "tools_v2": True, "enabled": True},
+        {"name": "无标题权成员", "pin": "3322", "accounts": ["家长小天地"], "tools": ["vertical", "outro"], "tools_v2": True, "enabled": True},
+    ]
+    st.save()
+    rec = Records(tmp / "rec_title_b.sqlite")
+
+    _s = _sk.socket()
+    _s.bind(("127.0.0.1", 0))
+    port = _s.getsockname()[1]
+    _s.close()
+    LB.invalidate_cache()
+    srv = lansync.HostServer(st, rec, port=port, token="title-test")
+    srv.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        def _post(path, payload, tok=""):
+            hdrs = {"Content-Type": "application/json"}
+            if tok:
+                hdrs["X-Board-Token"] = tok
+            req = urllib.request.Request(f"{base}{path}", data=json.dumps(payload).encode("utf-8"), headers=hdrs, method="POST")
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        def _get(path, tok=""):
+            req = urllib.request.Request(f"{base}{path}", headers={"X-Board-Token": tok} if tok else {})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        mtok = _post("/board/api/login", {"pin": "3311"})["token"]
+        notitle_tok = _post("/board/api/login", {"pin": "3322"})["token"]
+
+        # 1. 状态识别：有待整理标题计数 + 权限精准隔离
+        m_st = _get("/board/api/state", mtok)
+        nt_st = _get("/board/api/state", notitle_tok)
+        check(m_st["accounts"][0]["can_title"] is True and m_st["accounts"][0]["title_dirty_count"] == 1
+              and nt_st["accounts"][0]["can_title"] is False,
+              f"识别待整理标题且严格按成员权限开关控制 -> ok={m_st['accounts'][0]['can_title']}, dirty={m_st['accounts'][0]['title_dirty_count']}, no={nt_st['accounts'][0]['can_title']}")
+
+        # 无 title 权限成员调接口被拒绝；越权整理别人账号也被拒绝
+        r_no1 = _post("/board/api/action", {"action": "preview_clean_titles", "nick": "家长小天地"}, notitle_tok)
+        r_no2 = _post("/board/api/action", {"action": "preview_clean_titles", "nick": "CSGO战神君"}, mtok)
+        check((not r_no1["ok"]) and (not r_no2["ok"]), f"权限与账号越权拦截 -> no_tool={r_no1}, other_acc={r_no2}")
+
+        # 2. 预览整理标题（自动清掉 (1分20s) / @某老师 / #抖音热门，保留 #家庭教育，不落盘）
+        prev = _post("/board/api/action", {"action": "preview_clean_titles", "nick": "家长小天地"}, mtok)
+        check(prev["ok"] and prev["changed_count"] == 1
+              and prev["items"][0]["new"] == "孩子写作业磨蹭 #家庭教育"
+              and v_f.is_file(),
+              f"预览整理标题准确且未落盘 -> {prev.get('items')}")
+
+        # 3. 确认改名：视频 + 同名 .png + 同名封面文件夹 全部同步改名
+        new_stem = prev["items"][0]["new"]
+        ap_res = _post("/board/api/action", {
+            "action": "apply_title_renames", "nick": "家长小天地",
+            "items": [{"id": prev["items"][0]["id"], "new_title": new_stem}],
+            "label": "一键整理标题",
+        }, mtok)
+        check(ap_res["ok"] and ap_res["renamed"] == 1
+              and (ed_dir / f"{new_stem}.mp4").is_file()
+              and (ed_dir / f"{new_stem}.png").is_file()
+              and (ed_dir / new_stem / "图片修改需求 (1).png").is_file()
+              and not v_f.exists(),
+              f"确认改名后视频、同名 png、同名封面夹全部同步改名 -> {ap_res}")
+
+        # 4. 撤销上次改名：视频 + png + 封面夹全部精准还原
+        m_st2 = _get("/board/api/state", mtok)
+        check(m_st2["accounts"][0]["can_undo_title"] is True, "改名后显示可撤销")
+        un_res = _post("/board/api/action", {"action": "undo_title_rename", "nick": "家长小天地"}, mtok)
+        check(un_res["ok"] and v_f.is_file() and (ed_dir / f"{raw_stem}.png").is_file()
+              and (ed_dir / raw_stem / "图片修改需求 (1).png").is_file(),
+              f"撤销改名后视频与封面夹完整还原 -> {un_res}")
+
+        # 5. 批量统一换话题 + 再次撤销
+        bt_res = _post("/board/api/action", {"action": "batch_set_topic", "nick": "家长小天地", "tag": "亲子教育"}, mtok)
+        check(bt_res["ok"] and bt_res["renamed"] == 1
+              and (ed_dir / "孩子写作业磨蹭 #亲子教育.mp4").is_file()
+              and (ed_dir / "孩子写作业磨蹭 #亲子教育" / "图片修改需求 (1).png").is_file(),
+              f"批量统一换话题同步清杂并改封面夹 -> {bt_res}")
+        _post("/board/api/action", {"action": "undo_title_rename", "nick": "家长小天地"}, mtok)
+        check(v_f.is_file(), "批量换话题后撤销成功")
+    finally:
+        srv.stop()
+        rec.close()
+
+
 if __name__ == "__main__":
     tmp = Path(tempfile.mkdtemp(prefix="qe_test_"))
     _no_dialogs()
@@ -13968,6 +14100,7 @@ if __name__ == "__main__":
     test_wecom_sheet_autofill(tmp)
     test_board_members_and_edu_pilot(tmp)
     test_board_anomalies_and_inplace_cover(tmp)
+    test_board_title_processing_and_wecom_login_fix(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项:\n  - " + "\n  - ".join(fails)))
     sys.exit(1 if fails else 0)

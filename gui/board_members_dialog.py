@@ -69,17 +69,20 @@ class _MemberEditDialog(QDialog):
         fm.addRow("专属口令:", w_pin)
         v.addLayout(fm)
 
-        v.addWidget(QLabel("开放功能（教育试点默认勾选以下 3 项）："))
-        tools = set((member or {}).get("tools") or ["vertical", "outro", "cover"])
+        v.addWidget(QLabel("开放功能（默认勾选以下 4 项，可按需增减）："))
+        tools = set((member or {}).get("tools") or ["vertical", "outro", "cover", "title"])
         self.k_vert = QCheckBox("一键转竖屏（自动调动主机与子端加速）")
         self.k_vert.setChecked("vertical" in tools)
         self.k_outro = QCheckBox("查片尾 + 自由剪辑起止区间（原片自动留底备份）")
         self.k_outro.setChecked("outro" in tools)
         self.k_cov = QCheckBox("看/调教育封面（仅显示 9:16 和 2.35:1，调完自动同步发布端）")
         self.k_cov.setChecked(("cover" in tools) or (member is None))
+        self.k_title = QCheckBox("处理标题（一键整理标题 / 单条改名 / 批量换话题 / 撤销改名）")
+        self.k_title.setChecked(("title" in tools) or (member is None) or (not (member or {}).get("tools_v2")))
         v.addWidget(self.k_vert)
         v.addWidget(self.k_outro)
         v.addWidget(self.k_cov)
+        v.addWidget(self.k_title)
 
         v.addWidget(QLabel("允许查看和处理的账号（成员只看得到勾选的）："))
         self.lst_acc = QListWidget()
@@ -139,7 +142,13 @@ class _MemberEditDialog(QDialog):
             tools.append("outro")
         if self.k_cov.isChecked():
             tools.append("cover")
-        self.member_out = {"name": name, "pin": pin, "accounts": accs, "tools": tools or ["vertical", "outro", "cover"], "enabled": True}
+        if self.k_title.isChecked():
+            tools.append("title")
+        self.member_out = {
+            "name": name, "pin": pin, "accounts": accs,
+            "tools": tools or ["vertical", "outro", "cover", "title"],
+            "tools_v2": True, "enabled": True,
+        }
         self.accept()
 
 
@@ -194,7 +203,7 @@ class BoardMembersDialog(QDialog):
 
     def _reload(self):
         self.lst.clear()
-        tool_cn = {"vertical": "转竖屏", "outro": "剪片尾/剪辑", "cover": "调封面(9:16/2.35:1)"}
+        tool_cn = {"vertical": "转竖屏", "outro": "剪片尾/剪辑", "cover": "调封面(9:16/2.35:1)", "title": "处理标题"}
         for m in self.members:
             accs = "、".join(m.get("accounts") or [])
             tls = " + ".join(tool_cn.get(t, t) for t in (m.get("tools") or []))

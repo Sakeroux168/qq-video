@@ -270,9 +270,9 @@ def status_text() -> str:
 
 def _ensure_browser(headless: bool, start_url: str) -> int:
     """确保专属企业微信表格 Edge 已启动并返回 CDP 端口。"""
-    edge = omlogin.edge_exe()
+    edge = omlogin.browser_path()
     if not edge:
-        raise SheetError("这台电脑没找到 Edge 浏览器，无法打开企业微信表格")
+        raise SheetError("这台电脑没找到 Edge / Chrome 浏览器，无法打开企业微信表格")
 
     with _POOL_LOCK:
         ent = dict(_POOL)
@@ -347,15 +347,20 @@ def open_login(st=None, timeout_sec: float = 180.0, on_progress: Callable[[str],
     url = str((st.get("wecom_sheet1_url") if st else "") or DEFAULT_SHEET1_URL).strip()
     if on_progress:
         on_progress("正在打开企业微信表格登录窗口，请用企业微信扫码登录…")
-    port = _ensure_browser(headless=False, start_url=url)
-    tabs = _cdp_tabs(port, timeout=3.0)
-    if not tabs:
-        return False, "未能打开浏览器标签页"
-    pg = Page(tabs[0], timeout=20)
+    pg = None
     try:
+        port = _ensure_browser(headless=False, start_url=url)
+        tabs = _cdp_tabs(port, timeout=3.0)
+        if not tabs:
+            return False, "未能打开浏览器标签页"
+        pg = Page(tabs[0], timeout=20)
         _inject_cookies(pg)
         pg.cmd("Page.enable", timeout=5)
         pg.cmd("Page.navigate", {"url": url}, timeout=15)
+        try:
+            pg.cmd("Page.bringToFront", timeout=5)
+        except Exception:
+            pass
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout_sec:
             if stopped and stopped():
@@ -386,7 +391,7 @@ def open_login(st=None, timeout_sec: float = 180.0, on_progress: Callable[[str],
             time.sleep(1.0)
         return False, "等待扫码超时（3 分钟），请重新点击登录"
     except Exception as e:
-        return False, f"登录过程出错：{str(e)[:80]}"
+        return False, f"打开登录窗口失败：{str(e)[:120]}"
     finally:
         if pg is not None:
             try:
