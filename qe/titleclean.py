@@ -719,6 +719,124 @@ def ai_rewrite_platform_body(
     return (full if full != orig else None), rem_tags + body_hits
 
 
+def strip_platform_words_direct(title: str, words=None) -> tuple[str, list[str]]:
+    """兜底硬删：先删含平台词的 #话题，再把正文里命中的平台词直接删掉并收拾空格/标点。绝不留平台词。"""
+    from . import checks, topic
+    orig = str(title or "").strip()
+    if not orig:
+        return orig, []
+    t1, rem_tags = strip_platform_tags(orig, words)
+    p = topic.split_topics(t1)
+    body = p["body"]
+    hits = checks.platform_hits(body, words)
+    if not hits:
+        return (topic.sanitize(t1) or orig), rem_tags
+    # 按词长从长到短删，避免先删短词留残片（如先删「抖音号」再删「抖音」）
+    out_body = body
+    for w in sorted(hits, key=len, reverse=True):
+        wl = w.lower()
+        if wl in checks._SHORT:
+            out_body = re.sub(rf"(?<![A-Za-z]){re.escape(w)}(?![A-Za-z])", "", out_body, flags=re.I)
+        else:
+            out_body = re.sub(re.escape(w), "", out_body, flags=re.I)
+    out_body = re.sub(r"[ \t]{2,}", " ", out_body)
+    out_body = re.sub(r"([（(\[【])\s*([）)\]】])", "", out_body)
+    out_body = re.sub(r"^[，,、；;：:\s]+|[，,、；;：:\s]+$", "", out_body).strip()
+    clean_tags = [tg for tg in p["tags"] if not checks.platform_hits(tg, words)]
+    if clean_tags:
+        sep = p["sep"] if p["sep"] else " "
+        full = topic.sanitize(f"{out_body}{sep}" + " ".join(f"#{tg}" for tg in clean_tags))
+    else:
+        full = topic.sanitize(out_body)
+    return (full or topic.sanitize(t1) or orig), rem_tags + hits
+
+
+def resolve_platform_title(
+    title: str,
+    ai=None,
+    *,
+    words=None,
+    cache_path: str | None = None,
+    post=None,
+) -> tuple[str, list[str], bool]:
+    """全自动处理标题里的外站平台词（绝不拦停视频）：
+    1. 含平台词的 #话题（如 #我在抖音看动漫）：直接删掉该话题；
+    2. 正文命中平台词表（如 抖音 / 快手 / 虎牙 / 斗鱼 / 皮皮虾 / 西瓜视频）：
+       - 有 AI 时先判别是不是真的在指站外视频/直播平台：
+         * 若只是普通词/游戏物品/外貌（如「小虎牙」「虎牙武器」「斗鱼观赏鱼」「皮皮虾海鲜」「快手菜」）→ 保留原词不动，直接放行；
+         * 若确实指站外平台（如「抖音热梗」「虎牙直播」「B站UP主」）→ 照原意改写去掉平台名；
+       - 若没配 AI 或 AI 没改干净 → 直接删掉命中的平台词兜底，照常发布不停下来。
+    返回 (最终标题, 去掉的词/话题列表, 是否识别为非平台普通词而保留)。"""
+    from . import aiconf, checks, topic
+    orig = str(title or "").strip()
+    if not orig:
+        return orig, [], False
+    t1, rem_tags = strip_platform_tags(orig, words)
+    p = topic.split_topics(t1)
+    body = p["body"].strip()
+    body_hits = checks.platform_hits(body, words)
+    if not body_hits:
+        return (topic.sanitize(t1) or orig), rem_tags, False
+
+    ai_obj = aiconf.as_ai(ai, aiconf.TEXT_MODEL) if ai is not None else aiconf.as_ai("", aiconf.TEXT_MODEL)
+    has_ai = (post is not None) or bool(ai_obj.key)
+    if has_ai:
+        cache, cpath = _load_plat_cache(cache_path)
+        ckey = f"v2|{body}|{'/'.join(sorted(body_hits))}"
+        with _PLAT_CACHE_LOCK:
+            hit = cache.get(ckey)
+
+        if isinstance(hit, dict):
+            if hit.get("is_platform") is False:
+                return (topic.sanitize(t1) or orig), rem_tags, True
+            cand = str(hit.get("clean_body") or "").strip()
+            if cand and not checks.platform_hits(cand, words) and len(re.sub(r"[\s\W_]", "", cand)) >= 2:
+                clean_tags = [tg for tg in p["tags"] if not checks.platform_hits(tg, words)]
+                sep = p["sep"] if p["sep"] else " "
+                full = topic.sanitize(f"{cand}{sep}" + " ".join(f"#{tg}" for tg in clean_tags)) if clean_tags else topic.sanitize(cand)
+                if full and not checks.platform_hits(full, words):
+                    return full, rem_tags + body_hits, False
+
+        prompt = (
+            f"你是短视频标题审核与编辑。下面这条视频标题的正文里出现了敏感词「{'、'.join(body_hits)}」。\n"
+            "请先判断它在当前语境里【到底是不是指站外视频/直播/社交平台】：\n"
+            "- 如果不是指平台，而是普通词汇、外貌特征、食物、动植物或游戏里的道具/技能/名词"
+            "（例如：「小虎牙/露出虎牙/游戏里的虎牙」「观赏斗鱼」「吃皮皮虾」「做快手菜」「吃西瓜」），"
+            "请返回：{\"is_platform\": false, \"clean_body\": \"\"}\n"
+            "- 如果确实是在指站外平台（例如：「抖音热梗」「快手主播」「虎牙直播」「B站UP主」「小红书爆款」「在抖音刷到」），"
+            "请照原意自然改写去掉平台名，不要加 #话题、不要加书名号或引号，返回：{\"is_platform\": true, \"clean_body\": \"改写后的正文\"}\n"
+            "只返回一行合法 JSON。\n\n"
+            f"原正文：{body}"
+        )
+        try:
+            fn = post or aiconf._post
+            raw = str(fn(ai_obj, prompt, 200, 25) or "").strip()
+            m = re.search(r"\{.*\}", raw, re.S)
+            if m:
+                obj = json.loads(m.group(0)) or {}
+                if obj.get("is_platform") is False:
+                    with _PLAT_CACHE_LOCK:
+                        cache[ckey] = {"is_platform": False, "hits": body_hits}
+                    _save_plat_cache(cache, cpath)
+                    return (topic.sanitize(t1) or orig), rem_tags, True
+                cand = topic.sanitize(re.sub(r"[#＃][^\s#＃]+", "", str(obj.get("clean_body") or "").strip()).strip())
+                if cand and not checks.platform_hits(cand, words) and len(re.sub(r"[\s\W_]", "", cand)) >= 2:
+                    with _PLAT_CACHE_LOCK:
+                        cache[ckey] = {"is_platform": True, "clean_body": cand, "hits": body_hits}
+                    _save_plat_cache(cache, cpath)
+                    clean_tags = [tg for tg in p["tags"] if not checks.platform_hits(tg, words)]
+                    sep = p["sep"] if p["sep"] else " "
+                    full = topic.sanitize(f"{cand}{sep}" + " ".join(f"#{tg}" for tg in clean_tags)) if clean_tags else topic.sanitize(cand)
+                    if full and not checks.platform_hits(full, words):
+                        return full, rem_tags + body_hits, False
+        except Exception:
+            pass
+
+    # 兜底：没配 AI 或 AI 未能改写干净时，直接删掉平台词照常发布，绝不拦截停发
+    direct_t, direct_hits = strip_platform_words_direct(t1, words)
+    return direct_t, direct_hits, False
+
+
 # ---------------- 教育号专用标题规范（不能带 #话题，标题严格 ≤ 44 字） ----------------
 EDU_TITLE_MAX_LEN = 44
 _EDU_SHORT_CACHE_LOCK = threading.Lock()
@@ -851,20 +969,21 @@ def clean_edu_title(
         s = s_notopic
         reasons.append("去掉#话题")
 
-    # 3) 正文含站外平台词 -> AI 改写去掉平台名
+    # 3) 正文含站外平台词 -> AI 区分真平台与普通词（如虎牙），真平台改写或直接删除，绝不拦截
     if body_platform_hits(s, words):
-        has_key = bool(getattr(ai, "key", "")) if ai is not None else False
-        if rewrite_fn is not None or post is not None or has_key:
+        if rewrite_fn is not None:
             try:
-                if rewrite_fn is not None:
-                    rew, _h = rewrite_fn(s, ai, words=words)
-                else:
-                    rew, _h = ai_rewrite_platform_body(s, ai, words=words, post=post)
+                rew, _h = rewrite_fn(s, ai, words=words)
                 if rew:
                     s = strip_all_topics(rew)
                     reasons.append("去正文平台词")
             except Exception:
                 pass
+        else:
+            res_t, rm_h, kept_non_plat = resolve_platform_title(s, ai, words=words, post=post)
+            if not kept_non_plat and res_t and res_t != s:
+                s = strip_all_topics(res_t)
+                reasons.append("去正文平台词")
 
     # 4) 超过 44 字 -> 优先 AI 自然精简到 44 字以内，无 Key 或失败保底自然断句截断
     if len(s) > max_len:

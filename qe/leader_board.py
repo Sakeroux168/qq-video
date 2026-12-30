@@ -3330,7 +3330,7 @@ def preview_clean_titles(
         skipped_key = False
         body_hits = titleclean.body_platform_hits(s0, pwords)
         if body_hits:
-            if has_key or ("rewrite_platform_fn" in deps):
+            if "rewrite_platform_fn" in deps:
                 try:
                     rew, _h = rewrite_fn(s0, ai_key, words=pwords)
                     if rew and rew != s0:
@@ -3339,7 +3339,10 @@ def preview_clean_titles(
                 except Exception:
                     pass
             else:
-                skipped_key = True
+                res_p, _ph, kept_np = titleclean.resolve_platform_title(s0, ai_key, words=pwords)
+                if not kept_np and res_p and res_p != s0:
+                    s0 = res_p
+                    reasons.append("去正文平台词")
 
         tags = topic.split_topics(s0)["tags"]
         new_t: str | None = None

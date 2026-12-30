@@ -4224,10 +4224,10 @@ class ApiTab(QWidget):
                 b0 = base(v)
                 plat_note = ""
                 if titleclean.body_platform_hits(b0, pwords):
-                    rew, hits = titleclean.ai_rewrite_platform_body(b0, key, words=pwords)
-                    if rew:
-                        b0 = rew
-                        plat_note = f"AI 去掉平台词({'/'.join(hits[:2])})"
+                    res_p, hits, kept_np = titleclean.resolve_platform_title(b0, key, words=pwords)
+                    if not kept_np and res_p and res_p != b0:
+                        b0 = res_p
+                        plat_note = f"去掉平台词({'/'.join(hits[:2])})"
                 is_multi = len(topic.split_topics(b0)["tags"]) > 1
                 if not is_multi:
                     name = topic.tidy(b0)                # 只是写法不对:固定规矩改,不问 AI

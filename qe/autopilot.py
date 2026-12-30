@@ -975,20 +975,20 @@ def _check_video_issues(
         return c, reasons, False, None
 
     if c.get("platform") and not (words is not None and len(words) == 0):
-        # 2026-12-29: #话题 里含平台词（如 #我在抖音看动漫）自动删话题，不拦；
-        # 标题正文含平台词时自动用 AI 照原意改写去掉平台名（改写失败或没配 AI 才拦下来）。
+        # 2026-12-30: 含平台词的 #话题 或正文平台词一律在③步自动处理（AI 区分真平台与「虎牙」类普通词，
+        # 真平台改写或直接删掉），绝不因平台词把视频拦停！
         body_hits = titleclean.body_platform_hits(v.title, words)
         if body_hits:
             ai_cfg = aiconf.text(st, str(st.get("topic_model") or aiconf.TEXT_MODEL))
-            rew, _hits = titleclean.ai_rewrite_platform_body(
+            res_t, _hits, kept_non_plat = titleclean.resolve_platform_title(
                 v.title, ai_cfg, words=words,
                 cache_path=deps.get("platform_cache_path"),
                 post=deps.get("platform_ai_post"),
             )
-            if rew:
-                c["_platform_fixed"] = rew
-            else:
-                reasons.append("标题含别的平台名(" + "/".join(body_hits) + ")")
+            if kept_non_plat:
+                c["_platform_kept"] = True
+            elif res_t:
+                c["_platform_fixed"] = res_t
 
     wr = titleclean.warn_remark_problem(v.title)
     if wr:
@@ -2565,20 +2565,18 @@ def _run_impl(
             cur_title = v.title
             promo_note = ""
             try:
-                # 0) 去掉含站外平台词的 #话题（0ms）与正文平台词 AI 改写（命中缓存 0ms）
-                c0, rem_pt = titleclean.strip_platform_tags(cur_title, words)
-                if rem_pt and c0 != cur_title:
-                    promo_note = f"去掉含平台词话题「{' '.join(rem_pt[:2])}」"
-                    cur_title = c0
-                if not (words is not None and len(words) == 0) and titleclean.body_platform_hits(cur_title, words):
-                    rew_p, p_hits = titleclean.ai_rewrite_platform_body(
+                # 0) 自动处理含平台词的 #话题与正文平台词（AI 区分真平台与「虎牙」类普通词；真平台改写或直接删，绝不停发）
+                if not (words is not None and len(words) == 0):
+                    res_p, p_hits, kept_non_plat = titleclean.resolve_platform_title(
                         cur_title, ai_cfg, words=words,
                         cache_path=deps.get("platform_cache_path"),
                         post=deps.get("platform_ai_post"),
                     )
-                    if rew_p and rew_p != cur_title:
-                        promo_note = (f"{promo_note} + " if promo_note else "") + f"AI 改写去掉平台名「{'/'.join(p_hits[:2])}」"
-                        cur_title = rew_p
+                    if res_p and res_p != cur_title:
+                        promo_note = f"自动去平台词「{'/'.join(p_hits[:2])}」" if p_hits else "自动去平台词"
+                        cur_title = res_p
+                    elif kept_non_plat:
+                        aplog.write("③改标题", f"《{v.title}》中的词非站外平台，已自动保留原样直发", level="INFO", account=v.account, day_iso=day_iso)
                 # 1) Layer 1 精准去引流/乱码（0ms）；若删完后仍含疑似引流触发词（约 0.03%），再问一次文本 AI 兜底
                 c1 = titleclean.clean(cur_title) or cur_title
                 p1 = titleclean.promo_runs(cur_title)

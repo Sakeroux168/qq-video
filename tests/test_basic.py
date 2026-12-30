@@ -12969,6 +12969,40 @@ def test_platform_title_auto_clean_and_ui_boot(tmp: Path):
     bad_rew, _ = titleclean.ai_rewrite_platform_body("B站百万播放绝活 #三角洲行动", "k", cache_path=str(tmp / "plat_bad.json"), post=bad_post)
     check(bad_rew is None, f"AI 输出仍带平台词时严格拦截 -> {bad_rew!r}")
 
+    # 4. 2026-12-30 新规：resolve_platform_title 自动识别「虎牙」等非平台普通词保留直发，真平台自动删改绝不拦停
+    hy_cache = str(tmp / "plat_v2_cache.json")
+    t_huya = "新英雄自带小虎牙特效也太帅了 #英雄联盟"
+    res_hy, rm_hy, kept_hy = titleclean.resolve_platform_title(
+        t_huya, "k", cache_path=hy_cache,
+        post=lambda _a, _p, _m, _t: json.dumps({"is_platform": False, "clean_body": ""}, ensure_ascii=False),
+    )
+    check(res_hy == t_huya and kept_hy is True and rm_hy == [],
+          f"游戏里的「虎牙」被 AI 识别为非平台词后原样保留不拦 -> {res_hy!r}, kept={kept_hy}")
+
+    # 无 AI Key 时兜底直接删掉平台词与平台话题，照常通过绝不停发
+    t_noai = "我在抖音学的新连招太狠了 #快手热门 #DNF"
+    res_noai, rm_noai, kept_noai = titleclean.resolve_platform_title(t_noai, "")
+    check(checks.platform_hits(res_noai) == [] and "#快手热门" not in res_noai and "#DNF" in res_noai and not kept_noai,
+          f"无 AI 兜底直接删平台词和平台话题不停发 -> {res_noai!r}, rm={rm_noai}")
+
+    # autopilot._inspect_one 遇到平台词（哪怕没配 AI）绝不放进 blocking_reasons
+    from qe import autopilot as AP, apisrc
+    v_plat = tmp / "我在抖音学的新连招太狠了 #快手热门 #DNF.mp4"
+    v_plat.write_bytes(b"p" * 2048)
+    v_obj = apisrc.ApiVideo(path=str(v_plat), title="我在抖音学的新连招太狠了 #快手热门 #DNF", account="DNF连招档案馆", date="12.30", folder=str(tmp))
+    _c, blk_reasons, _nv, _oc = AP._check_video_issues(
+        v_obj, st, {"long_check": False, "sharp_check": False, "audio_check": False, "outro_check": False, "wm_check": False, "ad_check": False},
+        "", None,
+        {
+            "check_one_fn": lambda vv, w, f: {"w": 1080, "h": 1920, "dur": 20.0, "landscape": False, "squarish": False, "bad_read": False, "platform": checks.platform_hits(vv.title, w), "tags": ["快手热门", "DNF"]},
+            "platform_ai_post": lambda *a, **k: "",
+            "platform_cache_path": str(tmp / "plat_ap_cache.json"),
+        },
+        None,
+    )
+    check(blk_reasons == [] and _c.get("_platform_fixed") and checks.platform_hits(_c["_platform_fixed"]) == [],
+          f"autopilot 检查阶段遇平台词绝不拦截停发 -> reasons={blk_reasons}, fixed={_c.get('_platform_fixed')!r}")
+
 
 def test_verify_pending_pullback_deletes_remote(tmp: Path):
     print("[核对拎回加工中/审核中(2026-12-29):自动删后台再拎回;取消/删失败绝不拎回防重发]")
