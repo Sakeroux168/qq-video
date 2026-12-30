@@ -1074,16 +1074,30 @@ class AssistantHub(QObject):
         now = time.monotonic()
         if "__batch__" in ev:
             items = list(ev.get("__batch__") or [])
-            self._acc_map = {}
-            self._acc_order = []
+            incoming_nicks = {str(it.get("account") or "") for it in items if it.get("account")}
+            # 局部单号/子集批次（如组长放行单号或卡住重发）只合并更新，绝不把其余已显示的账号卡片清空
+            full_replace = (not self._acc_map) or (len(incoming_nicks) >= len(self._acc_map) and self._ext_runs == 0)
+            if full_replace:
+                self._acc_map = {}
+                self._acc_order = []
             for it in items:
                 nk = str(it.get("account") or "")
-                if nk:
-                    d = dict(it)
-                    if d.get("status") == "running":
+                if not nk:
+                    continue
+                prev = self._acc_map.get(nk) or {}
+                d = dict(it)
+                if d.get("status") == "running":
+                    p_stg = str(prev.get("stage") or "").split("·")[0]
+                    c_stg = str(d.get("stage") or "").split("·")[0]
+                    if prev.get("status") == "running" and p_stg == c_stg and prev.get("stage_started_at"):
+                        d["stage_started_at"] = prev["stage_started_at"]
+                    else:
                         d.setdefault("stage_started_at", now)
-                    self._acc_map[nk] = d
+                else:
+                    d.pop("stage_started_at", None)
+                if nk not in self._acc_map:
                     self._acc_order.append(nk)
+                self._acc_map[nk] = d
         else:
             nk = str(ev.get("account") or "")
             if nk:
@@ -1356,6 +1370,8 @@ class AssistantHub(QObject):
     def _on_ext_start(self, nick: str, count: int):
         self._ext_runs += 1
         self._append("assistant", f"📢 组长在看板放行了「{nick}」（{count} 条），已自动开始发布，右侧可实时查看进度…")
+        if not self._acc_map:
+            self.refresh_board()
         if not self._live_active:
             self._live_active = True
             self._live_stage = 1
