@@ -417,7 +417,8 @@ class CdpSheetDriver:
                 st_info = self.pg.ev(
                     "(() => {"
                     "  const hasTab = !!document.querySelector('.tab-bar-item');"
-                    "  const hasBar = !!document.querySelector('input.bar-label');"
+                    "  const bar = document.querySelector('input.bar-label');"
+                    "  const hasBar = !!(bar && /^[A-Z]+\\d+/i.test((bar.value || '').trim()));"
                     "  const hasEd = !!document.querySelector('#alloy-simple-text-editor, .formula-input');"
                     "  const href = location.href || '';"
                     "  const needLogin = /login|qrconnect|wwopen/i.test(href) || !!document.querySelector('[class*=login_qrcode], [class*=ww_login]');"
@@ -488,35 +489,42 @@ class CdpSheetDriver:
         }, timeout=5)
 
     def goto(self, addr: str, *, allow_merged: bool = False) -> str:
-        """定位到目标单元格并返回实际坐标框文字。allow_merged=True 时仅用于只读，容忍合并单元格落到主格。"""
+        """定位到目标单元格并返回实际坐标框文字。
+        全程仅在 input.bar-label 元素内部通过 DOM setter + 目标元素 Enter 导航，绝不向页面全局发送 Backspace/insertText，
+        从根源上杜绝焦点漂移到画布时把坐标名（如 D56 / A80）误写进表格单元格！"""
         target = str(addr or "").strip().upper()
         cur = ""
-        for attempt in range(3):
-            box = None
+        for attempt in range(4):
+            res = None
             t_wait = time.monotonic()
             while time.monotonic() - t_wait < 2.0:
-                box = self.pg.ev(
-                    "(() => {"
-                    "  const el = document.querySelector('input.bar-label');"
-                    "  if (!el) return null;"
-                    "  el.focus(); el.select();"
-                    "  const r = el.getBoundingClientRect();"
-                    "  return r.width > 0 ? {x: r.left + r.width / 2, y: r.top + r.height / 2} : null;"
-                    "})()",
+                res = self.pg.ev(
+                    f"(() => {{"
+                    f"  const el = document.querySelector('input.bar-label');"
+                    f"  if (!el) return null;"
+                    f"  const r = el.getBoundingClientRect();"
+                    f"  if (r.width <= 0) return null;"
+                    f"  const cur0 = (el.value || '').trim().toUpperCase();"
+                    f"  if (cur0 === {json.dumps(target)}) return {{already: true, cur: cur0}};"
+                    f"  el.focus();"
+                    f"  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;"
+                    f"  setter.call(el, {json.dumps(target)});"
+                    f"  el.dispatchEvent(new Event('input', {{bubbles: true}}));"
+                    f"  el.dispatchEvent(new KeyboardEvent('keydown', {{key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true}}));"
+                    f"  el.dispatchEvent(new KeyboardEvent('keypress', {{key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true}}));"
+                    f"  el.dispatchEvent(new KeyboardEvent('keyup', {{key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true}}));"
+                    f"  return {{already: false, focused: document.activeElement === el}};"
+                    f"}})()",
                     timeout=5,
                 )
-                if isinstance(box, dict):
+                if isinstance(res, dict):
                     break
                 time.sleep(0.15)
-            if not isinstance(box, dict):
+            if not isinstance(res, dict):
                 raise SheetError("找不到表格左上角坐标框，页面可能未加载完成")
-            self.pg.cmd("Input.dispatchMouseEvent", {"type": "mousePressed", "x": box["x"], "y": box["y"], "button": "left", "clickCount": 1}, timeout=5)
-            self.pg.cmd("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": box["x"], "y": box["y"], "button": "left", "clickCount": 1}, timeout=5)
-            self._send_key("a", "KeyA", 65, modifiers=2)     # Ctrl+A
-            self._send_key("Backspace", "Backspace", 8)
-            self.pg.cmd("Input.insertText", {"text": target}, timeout=5)
-            self._send_key("Enter", "Enter", 13)
-            time.sleep(0.12 if attempt == 0 else 0.25)
+            if res.get("already"):
+                return str(res.get("cur") or target)
+            time.sleep(0.10 if attempt == 0 else 0.22)
             cur = str(self.pg.ev("(() => (document.querySelector('input.bar-label')?.value || '').trim().toUpperCase())()", timeout=5) or "")
             if cur == target or cur.startswith(target + ":"):
                 return cur
@@ -537,23 +545,49 @@ class CdpSheetDriver:
         return str(txt or "").strip()
 
     def write_cell(self, addr: str, value: str):
-        self.goto(addr)
+        target = str(addr or "").strip().upper()
+        self.goto(target)
         val_s = str(value if value is not None else "")
-        box = self.pg.ev(
-            "(() => {"
-            "  const el = document.querySelector('#alloy-simple-text-editor, .formula-input');"
-            "  if (!el) return null;"
-            "  el.focus();"
-            "  const r = el.getBoundingClientRect();"
-            "  return {x: r.left + Math.min(24, r.width / 2), y: r.top + r.height / 2};"
-            "})()",
-            timeout=5,
-        )
-        if not isinstance(box, dict):
-            raise SheetError("找不到表格内容输入栏，无法写入")
-        self.pg.cmd("Input.dispatchMouseEvent", {"type": "mousePressed", "x": box["x"], "y": box["y"], "button": "left", "clickCount": 1}, timeout=5)
-        self.pg.cmd("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": box["x"], "y": box["y"], "button": "left", "clickCount": 1}, timeout=5)
-        time.sleep(0.05)
+        focused = False
+        for _ in range(3):
+            box = self.pg.ev(
+                f"(() => {{"
+                f"  const bar = document.querySelector('input.bar-label');"
+                f"  const cur = (bar?.value || '').trim().toUpperCase();"
+                f"  if (cur !== {json.dumps(target)} && !cur.startsWith({json.dumps(target + ':')})) return {{wrong: cur}};"
+                f"  const el = document.querySelector('#alloy-simple-text-editor, .formula-input');"
+                f"  if (!el) return null;"
+                f"  el.focus();"
+                f"  const r = el.getBoundingClientRect();"
+                f"  return {{x: r.left + Math.min(24, r.width / 2), y: r.top + r.height / 2}};"
+                f"}})()",
+                timeout=5,
+            )
+            if isinstance(box, dict) and box.get("wrong"):
+                self.goto(target)
+                continue
+            if not isinstance(box, dict):
+                raise SheetError("找不到表格内容输入栏，无法写入")
+            self.pg.cmd("Input.dispatchMouseEvent", {"type": "mousePressed", "x": box["x"], "y": box["y"], "button": "left", "clickCount": 1}, timeout=5)
+            self.pg.cmd("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": box["x"], "y": box["y"], "button": "left", "clickCount": 1}, timeout=5)
+            time.sleep(0.06)
+            ok_focus = self.pg.ev(
+                f"(() => {{"
+                f"  const bar = document.querySelector('input.bar-label');"
+                f"  const cur = (bar?.value || '').trim().toUpperCase();"
+                f"  if (cur !== {json.dumps(target)} && !cur.startsWith({json.dumps(target + ':')})) return false;"
+                f"  const ed = document.querySelector('#alloy-simple-text-editor, .formula-input');"
+                f"  const ae = document.activeElement;"
+                f"  return !!(ed && ae && (ae === ed || ed.contains(ae)));"
+                f"}})()",
+                timeout=5,
+            )
+            if ok_focus:
+                focused = True
+                break
+            time.sleep(0.12)
+        if not focused:
+            raise SheetError(f"无法将输入焦点锁定到 {target} 的公式栏，为防误写其他单元格已安全中止")
         self._send_key("a", "KeyA", 65, modifiers=2)         # Ctrl+A
         self._send_key("Backspace", "Backspace", 8)
         if val_s:
@@ -798,9 +832,9 @@ def fill_sheet1_with_driver(
             drv.write_cell(f"{date_col}{grand_row}", str(int(payload["grand_total"])))
         written += 1
 
-    # 定位到标题格方便截清晰图
+    # 定位到当天总发布量格方便截清晰图（不停留在日期表头格）
     try:
-        drv.goto(f"{date_col}{header_row}")
+        drv.goto(f"{date_col}{grand_row or (header_row + 1)}")
     except Exception:
         pass
     return {
