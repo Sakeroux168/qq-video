@@ -3192,9 +3192,9 @@ class MainWindow(QMainWindow):
         return [v for v in todo if v.account not in full]
 
     def _ask(self, title: str, text: str, yes: str, no: str, default_no: bool = False, head: str = "",
-             danger: bool = False) -> bool:
+             danger: bool = False, slide: bool = False) -> bool:
         import gui.api_tab as A                       # 中文动词按钮的确认框(和接口页同一个);head = 第一行红字
-        return A.ask(self, title, text, yes, no, default_no=default_no, head=head, danger=danger)
+        return A.ask(self, title, text, yes, no, default_no=default_no, head=head, danger=danger, slide=slide)
 
     def _ask_yellow(self, n: int, how: dict) -> bool:
         """A:勾了「摆好后自动点发布」、勾上的员工里有标黄的封面 → 问一次。True = 都看过了(去黄,一路自动发);
@@ -3346,7 +3346,7 @@ class MainWindow(QMainWindow):
                 "\n\n软件只摆好,不点发布。") + "摆的时候别在罐头里切到别的号。开始吗?"
         if not chained and not self._ask("摆下一批", msg, "开始摆,并自动发布" if auto else "开始摆", "先不",
                                          head="这次会自动点发布:摆好就马上发出去(不是定时)" if auto else "",
-                                         default_no=auto, danger=auto):   # 自动点发布 = 真发:回车 = 先不(新员工试用 2026-10-21)
+                                         default_no=auto, danger=auto, slide=auto):   # 自动点发布 = 真发:回车 = 先不(新员工试用 2026-10-21)
             return
         if chained:
             if (self.c_date.currentData(), sorted(self.checked_dirs())) != getattr(self, "_chain_key", None):

@@ -49,6 +49,7 @@ def _asset(name: str) -> str:
 
 def qss(t: dict) -> str:
     down, up, chk = _asset("down.svg"), _asset("up.svg"), _asset("check.svg")
+    is_dark = QColor(t["bg"]).lightness() < 128
     return f"""
 QWidget {{ font-family:{FONT}; font-size:13px; color:{t['tx']}; }}
 QMainWindow, QDialog, QWidget#page, QStackedWidget, QScrollArea, QScrollArea > QWidget > QWidget {{ background:{t['bg']}; }}
@@ -109,11 +110,11 @@ QLabel#statVal[tone="good"] {{ color:{t['ok']}; }}
 QLabel#statVal[tone="warn"] {{ color:{t['warn']}; }}
 QLabel#statSub {{ color:{t['mu']}; font-size:12px; }}
 
-/* 「全部 / 要处理 / 能发 / 已发」 */
-QFrame#seg {{ background:{t['soft']}; border-radius:10px; }}
-QPushButton#segBtn {{ background:transparent; border:none; border-radius:8px; padding:5px 12px; color:{t['tx2']}; }}
-QPushButton#segBtn:hover {{ background:{t['soft_h']}; }}
-QPushButton#segBtn:checked {{ background:{t['card']}; color:{t['tx']}; font-weight:bold; }}
+/* 「全部 / 要处理 / 能发 / 已发」（配合 Segmented 液态玻璃弹簧滑块胶囊） */
+QFrame#seg {{ background:{t['soft']}; border:1px solid {t['line']}; border-radius:12px; }}
+QPushButton#segBtn {{ background:transparent; border:none; border-radius:9px; padding:5px 13px; color:{t['tx2']}; }}
+QPushButton#segBtn:hover {{ color:{t['tx']}; }}
+QPushButton#segBtn:checked {{ background:transparent; color:{'#ffffff' if is_dark else t['tx']}; font-weight:bold; }}
 
 /* 按钮:主按钮(蓝)/ 普通 / 危险(红)/ 像链接的 */
 QPushButton {{ background:{t['card']}; border:1px solid {t['line']}; border-radius:8px; padding:7px 14px; color:{t['tx']}; }}

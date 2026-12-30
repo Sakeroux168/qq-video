@@ -572,7 +572,19 @@ def delete_pending_row(st, row: dict, *, deps: dict | None = None) -> tuple[bool
             aplog.write("后台删稿", f"[{nick}] 拎回重发前自动删除后台《{title[:40]}》({flag}, aid={aid}) -> {msg}")
         except Exception:
             pass
-    return ok, msg
+    if not ok:
+        return False, msg
+    try:
+        from . import leader_board
+        leader_board.clear_deleted_anomaly(
+            str(row.get("published_at") or "")[:10],
+            aid=aid,
+            nick=nick,
+            title=title,
+        )
+    except Exception:
+        pass
+    return True, msg
 
 
 def delete_row_for_redo(st, row: dict, *, deps: dict | None = None) -> tuple[bool, str]:
@@ -696,6 +708,16 @@ def delete_remote_items(
             else:
                 local_action = "本地无关联记录"
 
+            try:
+                from . import leader_board
+                leader_board.clear_deleted_anomaly(
+                    str(item.get("time") or "")[:10],
+                    aid=aid,
+                    nick=nick,
+                    title=title,
+                )
+            except Exception:
+                pass
             try:
                 aplog.write(
                     "后台删稿",

@@ -4,10 +4,10 @@
 列表里的彩色状态胶囊 PillDelegate、左边导航(图标 + 文字 + 红点数字)、开场动画 Splash。
 颜色在 gui/theme.py(QSS 按 objectName 配;自己画的用 theme.cur()),这里只管摆和动。"""
 from PySide6.QtCore import (QEasingCurve, QEvent, QObject, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal)
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QButtonGroup, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QMenu,
-                               QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout,
-                               QWidget)
+from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (QButtonGroup, QDialog, QFrame, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QMenu,
+                               QPlainTextEdit, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+                               QVBoxLayout, QWidget)
 
 # Windows 自带的图标字体(Segoe MDL2 Assets)里的图标
 GLYPH = {"today": "", "school": "", "game": "", "chart": "", "table": "", "bulb": "",
@@ -466,26 +466,112 @@ class ProbCard(QFrame):
 
 # ---------------- 全部 / 要处理 / 能发 / 已发 ----------------
 class Segmented(QFrame):
+    """分段筛选条（Liquid Glass 液态玻璃弹簧滑块胶囊）。"""
     changed = Signal(str)
 
     def __init__(self, items: list[tuple[str, str]], parent=None):
         super().__init__(parent)
         self.setObjectName("seg")
         h = QHBoxLayout(self)
-        h.setContentsMargins(3, 3, 3, 3)
+        h.setContentsMargins(4, 4, 4, 4)
         h.setSpacing(2)
         self.group = QButtonGroup(self)
         self.btns: dict[str, QPushButton] = {}
+        self._glider = QRectF()
+        self._anim: QVariantAnimation | None = None
         for k, label in items:
             b = QPushButton(label)
             b.setObjectName("segBtn")
             b.setCheckable(True)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.clicked.connect(lambda _c=False, k=k: self.changed.emit(k))
+            b.clicked.connect(lambda _c=False, k=k: (self._move_glider(True), self.changed.emit(k)))
             self.group.addButton(b)
             h.addWidget(b)
             self.btns[k] = b
         self.btns[items[0][0]].setChecked(True)
+        QTimer.singleShot(0, lambda: self._move_glider(False))
+
+    def _active_rect(self) -> QRectF:
+        b = next((x for x in self.btns.values() if x.isChecked() and not x.isHidden()), None)
+        if b is None or b.width() <= 0 or b.height() <= 0:
+            return QRectF()
+        g = b.geometry()
+        return QRectF(float(g.x()), float(g.y()), float(g.width()), float(g.height()))
+
+    def _move_glider(self, animate_: bool = True):
+        tgt = self._active_rect()
+        if tgt.isEmpty():
+            return
+        if not animate_ or self._glider.isEmpty() or not self.isVisible():
+            self._glider = tgt
+            self.update()
+            return
+        if self._anim is not None:
+            self._anim.stop()
+        start = QRectF(self._glider)
+        a = QVariantAnimation(self)
+        a.setDuration(320)
+        a.setStartValue(0.0)
+        a.setEndValue(1.0)
+        a.setEasingCurve(QEasingCurve.Type.OutBack)
+
+        def _step(v):
+            t = float(v)
+            self._glider = QRectF(
+                start.x() + (tgt.x() - start.x()) * t,
+                start.y() + (tgt.y() - start.y()) * t,
+                start.width() + (tgt.width() - start.width()) * t,
+                start.height() + (tgt.height() - start.height()) * t,
+            )
+            self.update()
+
+        a.valueChanged.connect(_step)
+        a.finished.connect(lambda: (setattr(self, "_glider", self._active_rect()), self.update()))
+        self._anim = a
+        a.start()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._move_glider(False)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, lambda: self._move_glider(False))
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        r = self._glider if not self._glider.isEmpty() else self._active_rect()
+        if r.isEmpty():
+            return
+        t = tok()
+        is_dark = QColor(t["bg"]).lightness() < 128
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rad = min(9.0, r.height() / 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(r, rad, rad)
+        # 液态玻璃高亮胶囊底色 + 顶部高光折射边
+        g = QLinearGradient(r.left(), r.top(), r.left(), r.bottom())
+        if is_dark:
+            g.setColorAt(0.0, QColor(96, 165, 250, 230))
+            g.setColorAt(1.0, QColor(37, 99, 235, 240))
+            rim = QColor(255, 255, 255, 95)
+        else:
+            g.setColorAt(0.0, QColor(255, 255, 255, 250))
+            g.setColorAt(1.0, QColor(241, 245, 255, 245))
+            rim = QColor(37, 99, 235, 70)
+        p.fillPath(path, g)
+        # 顶部高光折射弧
+        spec = QRectF(r.left() + 2, r.top() + 1, max(1.0, r.width() - 4), r.height() * 0.44)
+        sg = QLinearGradient(spec.left(), spec.top(), spec.left(), spec.bottom())
+        sg.setColorAt(0.0, QColor(255, 255, 255, 95 if is_dark else 160))
+        sg.setColorAt(1.0, QColor(255, 255, 255, 0))
+        sp = QPainterPath()
+        sp.addRoundedRect(spec, max(2.0, rad - 1.5), max(2.0, rad - 1.5))
+        p.fillPath(sp, sg)
+        p.setPen(QPen(rim, 1.0))
+        p.drawPath(path)
+        p.end()
 
     def key(self) -> str:
         return next((k for k, b in self.btns.items() if b.isChecked()), "")
@@ -493,10 +579,316 @@ class Segmented(QFrame):
     def select(self, k: str):
         if k in self.btns:
             self.btns[k].setChecked(True)
+            self._move_glider(True)
 
     def set_text(self, k: str, text: str):
         if k in self.btns and self.btns[k].text() != text:
             self.btns[k].setText(text)
+            QTimer.singleShot(0, lambda: self._move_glider(False))
+
+
+# ---------------- Liquid Glass 滑动确认条（防手滑高危操作专用） ----------------
+class SlideToConfirm(QWidget):
+    """液态玻璃向右滑动确认条：按住滑块拖到底才触发 confirmed；中途松手带弹簧阻尼弹回，彻底防误点/回车误触。"""
+    confirmed = Signal()
+
+    def __init__(self, label: str = "确认执行", tone: str = "danger", parent=None):
+        super().__init__(parent)
+        self._label = str(label or "确认执行")
+        self._tone = tone
+        self._pos = 0.0                                  # 0.0 ~ 1.0
+        self._dragging = False
+        self._drag_dx = 0.0
+        self._done = False
+        self._shimmer = 0.0
+        self._spring_anim: QVariantAnimation | None = None
+        self.setFixedHeight(52)
+        self.setMinimumWidth(280)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setMouseTracking(True)
+        self._shimmer_timer = QTimer(self)
+        self._shimmer_timer.setInterval(33)
+        self._shimmer_timer.timeout.connect(self._tick_shimmer)
+
+    def _tick_shimmer(self):
+        self._shimmer = (self._shimmer + 0.024) % 1.6
+        self.update()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self._done:
+            self._shimmer_timer.start()
+
+    def hideEvent(self, e):
+        self._shimmer_timer.stop()
+        super().hideEvent(e)
+
+    def _thumb_geom(self) -> tuple[float, float, float]:
+        pad = 4.0
+        d = max(32.0, float(self.height()) - pad * 2.0)
+        travel = max(1.0, float(self.width()) - pad * 2.0 - d)
+        x = pad + travel * self._pos
+        return x, d, travel
+
+    def _colors(self) -> tuple[QColor, QColor, QColor]:
+        if self._tone == "ok":
+            return QColor("#4ade80"), QColor("#16a34a"), QColor(22, 163, 74, 115)
+        if self._tone == "acc":
+            return QColor("#60a5fa"), QColor("#2563eb"), QColor(37, 99, 235, 115)
+        return QColor("#f87171"), QColor("#dc2626"), QColor(220, 38, 38, 120)
+
+    def set_progress(self, p: float, *, trigger: bool = True):
+        self._pos = max(0.0, min(1.0, float(p)))
+        self.update()
+        if trigger and not self._done and self._pos >= 0.90:
+            self._complete()
+
+    def _spring_to(self, target: float):
+        if self._spring_anim is not None:
+            self._spring_anim.stop()
+        a = QVariantAnimation(self)
+        a.setDuration(380)
+        a.setStartValue(self._pos)
+        a.setEndValue(float(target))
+        a.setEasingCurve(QEasingCurve.Type.OutBack if target <= 0.01 else QEasingCurve.Type.OutCubic)
+        a.valueChanged.connect(lambda v: (setattr(self, "_pos", max(0.0, min(1.0, float(v)))), self.update()))
+        self._spring_anim = a
+        a.start()
+
+    def _complete(self):
+        if self._done:
+            return
+        self._done = True
+        self._dragging = False
+        self._shimmer_timer.stop()
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._pos = 1.0
+        self.update()
+        QTimer.singleShot(210, self.confirmed.emit)
+
+    def mousePressEvent(self, e):
+        if self._done or e.button() != Qt.MouseButton.LeftButton:
+            return
+        tx, d, _travel = self._thumb_geom()
+        px = float(e.position().x())
+        if tx - 10 <= px <= tx + d + 10:
+            if self._spring_anim is not None:
+                self._spring_anim.stop()
+            self._dragging = True
+            self._drag_dx = px - tx
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.update()
+
+    def mouseMoveEvent(self, e):
+        if not self._dragging or self._done:
+            return
+        pad = 4.0
+        _tx, _d, travel = self._thumb_geom()
+        px = float(e.position().x())
+        raw = (px - self._drag_dx - pad) / travel
+        self._pos = max(0.0, min(1.0, raw))
+        self.update()
+        if self._pos >= 0.90:
+            self._complete()
+
+    def mouseReleaseEvent(self, e):
+        if not self._dragging or self._done:
+            return
+        self._dragging = False
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        if self._pos >= 0.84:
+            self._complete()
+        else:
+            self._spring_to(0.0)
+        self.update()
+
+    def paintEvent(self, e):
+        t = tok()
+        is_dark = QColor(t["bg"]).lightness() < 128
+        c_hi, c_lo, c_fill = self._colors()
+        w, h = float(self.width()), float(self.height())
+        r = h / 2.0
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        # 1) 液态玻璃半透明轨道
+        track = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        tp = QPainterPath()
+        tp.addRoundedRect(track, r, r)
+        tg = QLinearGradient(0, 0, 0, h)
+        if is_dark:
+            tg.setColorAt(0.0, QColor(255, 255, 255, 22))
+            tg.setColorAt(1.0, QColor(255, 255, 255, 10))
+            border_c = QColor(148, 163, 184, 72)
+        else:
+            tg.setColorAt(0.0, QColor(15, 23, 42, 18))
+            tg.setColorAt(1.0, QColor(15, 23, 42, 8))
+            border_c = QColor(100, 116, 139, 75)
+        p.fillPath(tp, tg)
+
+        # 2) 拖尾液态流光填充
+        tx, d, _travel = self._thumb_geom()
+        fw = w if self._done else min(w, tx + d + 4.0)
+        fp = QPainterPath()
+        fp.addRoundedRect(QRectF(1.0, 1.0, max(h - 2.0, fw - 2.0), h - 2.0), r - 1.0, r - 1.0)
+        fg = QLinearGradient(0, 0, fw, 0)
+        c_f0 = QColor(c_fill)
+        c_f0.setAlpha(75 if not self._done else 165)
+        fg.setColorAt(0.0, c_f0)
+        fg.setColorAt(1.0, c_fill if not self._done else c_lo)
+        p.fillPath(fp, fg)
+
+        # 轨道外框与顶部高光
+        p.setPen(QPen(border_c, 1.0))
+        p.drawPath(tp)
+
+        # 3) 提示文字 + 扫光感
+        f = QFont(self.font())
+        f.setPixelSize(13)
+        f.setBold(True)
+        p.setFont(f)
+        if self._done:
+            p.setPen(QColor("#ffffff"))
+            p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, "已确认 ✓")
+        else:
+            alpha = int(max(45, min(255, (1.0 - self._pos * 1.15) * 255)))
+            txt_c = QColor(t["tx"])
+            txt_c.setAlpha(alpha)
+            p.setPen(txt_c)
+            p.drawText(QRectF(d + 10, 0, max(10.0, w - d - 24), h),
+                       Qt.AlignmentFlag.AlignCenter, f"向右滑动，{self._label}  ››")
+            # 轻扫光条（不遮字，给玻璃呼吸感）
+            sx = (self._shimmer - 0.3) * w
+            sw = 54.0
+            sh_g = QLinearGradient(sx, 0, sx + sw, 0)
+            sh_g.setColorAt(0.0, QColor(255, 255, 255, 0))
+            sh_g.setColorAt(0.5, QColor(255, 255, 255, 36 if is_dark else 70))
+            sh_g.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.save()
+            p.setClipPath(tp)
+            p.fillRect(QRectF(sx, 1, sw, h - 2), sh_g)
+            p.restore()
+
+        # 4) 液态玻璃圆形滑块（双层渐变 + 上半弧形高光反射）
+        grow = 1.5 if self._dragging else 0.0
+        tr = QRectF(tx - grow, 4.0 - grow, d + grow * 2.0, d + grow * 2.0)
+        # 柔光晕
+        glow = QColor(c_lo)
+        glow.setAlpha(65 if self._dragging else 42)
+        p.setBrush(glow)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(tr.adjusted(-2.5, -1.5, 2.5, 3.0))
+
+        # 玻璃主体
+        bg = QLinearGradient(tr.left(), tr.top(), tr.right(), tr.bottom())
+        bg.setColorAt(0.0, c_hi)
+        bg.setColorAt(1.0, c_lo)
+        p.setBrush(bg)
+        p.setPen(QPen(QColor(255, 255, 255, 165), 1.2))
+        p.drawEllipse(tr)
+
+        # 上半液态高光反射弧
+        spec = QRectF(tr.left() + tr.width() * 0.16, tr.top() + 2.5, tr.width() * 0.68, tr.height() * 0.40)
+        sg = QLinearGradient(spec.left(), spec.top(), spec.left(), spec.bottom())
+        sg.setColorAt(0.0, QColor(255, 255, 255, 155))
+        sg.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setBrush(sg)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(spec)
+
+        # 滑块箭头 / 勾
+        af = QFont(self.font())
+        af.setPixelSize(18)
+        af.setBold(True)
+        p.setFont(af)
+        p.setPen(QColor("#ffffff"))
+        p.drawText(tr, Qt.AlignmentFlag.AlignCenter, "✓" if self._done else "›")
+        p.end()
+
+
+class SlideConfirmDialog(QDialog):
+    """驾驶舱风 + Liquid Glass 滑动确认弹窗：高危真发/真删专用，回车/点空白绝不误触发，向右滑到底执行。"""
+
+    def __init__(self, parent, title: str, text: str, yes: str = "确认", no: str = "先不",
+                 detail: str = "", head: str = "", extra: str = "", on_extra=None, danger: bool = True):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(460)
+        self.setMaximumWidth(580)
+        self._accepted_slide = False
+        self._on_extra = on_extra
+        t = tok()
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(22, 20, 22, 18)
+        v.setSpacing(12)
+
+        if head:
+            lh = QLabel(head)
+            lh.setWordWrap(True)
+            lh.setStyleSheet(f"color:{t['danger']}; font-size:15px; font-weight:bold;")
+            v.addWidget(lh)
+
+        lt = QLabel(text)
+        lt.setWordWrap(True)
+        lt.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lt.setStyleSheet(f"color:{t['tx']}; font-size:13px; line-height:1.5;")
+        v.addWidget(lt)
+
+        if detail:
+            b_det = QPushButton("查看详细信息 ▾")
+            b_det.setObjectName("link")
+            b_det.setCursor(Qt.CursorShape.PointingHandCursor)
+            box_det = QPlainTextEdit(detail)
+            box_det.setReadOnly(True)
+            box_det.setFixedHeight(140)
+            box_det.hide()
+
+            def _toggle():
+                on = not box_det.isVisible()
+                box_det.setVisible(on)
+                b_det.setText("收起详细信息 ▴" if on else "查看详细信息 ▾")
+                self.adjustSize()
+
+            b_det.clicked.connect(_toggle)
+            v.addWidget(b_det, alignment=Qt.AlignmentFlag.AlignLeft)
+            v.addWidget(box_det)
+
+        self.slider = SlideToConfirm(yes, tone="danger" if danger else "acc", parent=self)
+        self.slider.confirmed.connect(self._on_slide_ok)
+        v.addWidget(self.slider)
+
+        tip = QLabel("拖动滑块到底立即执行；中途松手自动弹回，按 Esc 或点下方按钮取消")
+        tip.setStyleSheet(f"color:{t['mu']}; font-size:11px;")
+        v.addWidget(tip)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        if extra:
+            b_ex = QPushButton(extra)
+            b_ex.setObjectName("pill")
+            b_ex.clicked.connect(self._on_extra_click)
+            row.addWidget(b_ex)
+        row.addStretch(1)
+        self.b_no = QPushButton(no)
+        self.b_no.setObjectName("pill")
+        self.b_no.setDefault(True)
+        self.b_no.setAutoDefault(True)
+        self.b_no.clicked.connect(self.reject)
+        row.addWidget(self.b_no)
+        v.addLayout(row)
+
+    def _on_slide_ok(self):
+        self._accepted_slide = True
+        self.accept()
+
+    def _on_extra_click(self):
+        self.reject()
+        if self._on_extra:
+            self._on_extra()
+
+    def confirmed_by_slide(self) -> bool:
+        return self._accepted_slide
 
 
 # ---------------- 进度圆环 ----------------

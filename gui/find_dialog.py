@@ -99,6 +99,8 @@ class FindDialog(QDialog):
         for r in self.rows:
             where = redo.locate(self.st, r)
             st = {"已发": "已发", "摆好": "摆好没确认", "结果不明": "不确定发没发", "发布中": "不确定发没发", "没发成": "没发成"}.get(r["status"], r["status"])
+            if self._already_deleted_remote(r):
+                st = f"{st}(后台已删)"
             when = str(r.get("published_at") or r.get("prepared_at") or "")[5:16]
             it = QListWidgetItem(f"{r['title']}\n    {r['account']} · {r.get('date') or ''} 文件夹 · {st} {when}\n    "
                                  + ("现在在:" + os.path.dirname(where) if where else "视频文件找不到了"))
@@ -179,6 +181,7 @@ class FindDialog(QDialog):
                 "先不",
                 default_no=True,
                 danger=True,
+                slide=True,
             ):
                 return
             self.lab.setText("正在企鹅号后台删除原视频…")
@@ -227,19 +230,49 @@ class FindDialog(QDialog):
         when = str(r.get("published_at") or "")[5:16] or "?"
         # 审查 2026-10-26:同一个位置发过两次时容易删错 —— 写清楚是哪天发的、文章编号多少
         if not ask(self, "在企鹅号上删掉", f"「{r['title'][:40]}」({r['account']})\n发布时间 {when} · 文章编号 {m.group(1) if m else '?'}\n\n"
-                   "在企鹅号上删掉这条?删了找不回来。\n(同一个视频发过好几次的,先去后台对一下是不是这一条)",
-                   "删掉", "先不", default_no=True, danger=True):
+                   "在企鹅号上删掉这条，并同步清掉软件里的已发记录与看板异常提示？\n删了找不回来。（同一个视频发过好几次的，先去后台对一下是不是这一条）",
+                   "删掉", "先不", default_no=True, danger=True, slide=True):
             return
-        if redo.is_api(r):
-            why = redo.delete_on_platform(r)
-            if why:
-                QMessageBox.warning(self, "在企鹅号上删掉", why)
-                return
-        else:
-            ok, dmsg = remote_manage.delete_row_for_redo(self.st, r)
-            if not ok:
-                QMessageBox.warning(self, "在企鹅号上删掉", dmsg)
-                return
-        self.rec.note_once(r["id"], "(找视频重发:在企鹅号上删掉了)")
-        self.lab.setText("企鹅号上删掉了。要重发就再点「挪回去重发」")
+        self.lab.setText("正在企鹅号后台删除原视频…")
+        self.b_del.setEnabled(False)
+        QApplication.processEvents()
+        try:
+            if redo.is_api(r):
+                why = redo.delete_on_platform(r)
+                if why:
+                    self.lab.setText(f"后台没删成：{why}")
+                    QMessageBox.warning(self, "在企鹅号上删掉", why)
+                    return
+            else:
+                ok, dmsg = remote_manage.delete_row_for_redo(self.st, r)
+                if not ok:
+                    self.lab.setText(f"后台没删成：{dmsg}")
+                    QMessageBox.warning(self, "在企鹅号上删掉", dmsg)
+                    return
+        finally:
+            self.b_del.setEnabled(True)
+        n_void = 0
+        if hasattr(self.rec, "void_sent_by_id"):
+            try:
+                n_void = int(self.rec.void_sent_by_id(r["id"], "(找视频重发:已在企鹅号删除并释放额度)") or 0)
+            except Exception:
+                n_void = 0
+        if not n_void:
+            self.rec.note_once(r["id"], "(找视频重发:在企鹅号上删掉了)")
+        try:
+            from qe import leader_board
+            leader_board.clear_deleted_anomaly(
+                str(r.get("published_at") or "")[:10],
+                aid=(m.group(1) if m else ""),
+                nick=str(r.get("account") or ""),
+                title=str(r.get("title") or ""),
+            )
+        except Exception:
+            pass
         self.find()
+        self.lab.setText("✓ 已在企鹅号删掉，软件已发记录、今日额度及组长端异常提示已同步清除。")
+        if self.after:
+            try:
+                self.after()
+            except Exception:
+                pass

@@ -2646,20 +2646,73 @@ def save_pending_anomalies(day_iso: str, items: list[dict[str, Any]]) -> None:
 
 
 def remove_pending_anomaly(day_iso: str, *, aid: str = "", nick: str = "", title: str = "") -> bool:
+    from .folders import norm_name
     cur = load_pending_anomalies(day_iso)
     if not cur:
         return False
+    aid_s = str(aid or "").strip()
+    nt_want = norm_name(title or "")
     keep = []
     removed = False
     for it in cur:
-        same_aid = bool(aid and str(it.get("aid") or "").strip() == aid)
-        same_nt = bool(not aid and nick and title and it.get("nick") == nick and it.get("title") == title)
+        it_aid = str(it.get("aid") or "").strip()
+        same_aid = bool(aid_s and it_aid and it_aid == aid_s)
+        same_nt = bool(
+            nick and it.get("nick") == nick
+            and ((title and it.get("title") == title) or (nt_want and norm_name(it.get("title") or "") == nt_want))
+        )
         if same_aid or same_nt:
             removed = True
             continue
         keep.append(it)
     if removed:
         save_pending_anomalies(day_iso, keep)
+    return removed
+
+
+def clear_deleted_anomaly(day_iso: str = "", *, aid: str = "", nick: str = "", title: str = "") -> bool:
+    """在企鹅号后台删掉某条视频后，立即从看板缓存（加工中/审核中 + 黑/模糊封面）里移除，
+    防止组长端继续显示已删视频的「加工中」/封面异常提示。"""
+    from . import blackcover
+    from .folders import norm_name
+    aid_s = str(aid or "").strip()
+    nick_s = str(nick or "").strip()
+    title_s = str(title or "").strip()
+    nt_want = norm_name(title_s)
+    today_iso = bj_now().strftime("%Y-%m-%d")
+    days: list[str] = []
+    for d in (str(day_iso or "").strip()[:10], today_iso):
+        if d and d not in days:
+            days.append(d)
+    removed = False
+    for d in days:
+        try:
+            if remove_pending_anomaly(d, aid=aid_s, nick=nick_s, title=title_s):
+                removed = True
+        except Exception:
+            pass
+        try:
+            if blackcover.remove_item(d, aid=aid_s, nick=nick_s, title=title_s):
+                removed = True
+            elif nick_s and title_s and blackcover.remove_item(d, aid="", nick=nick_s, title=title_s):
+                removed = True
+        except Exception:
+            pass
+    with _LOCK:
+        drop_ids: list[str] = []
+        for k, it in list(_ANOMALY_MAP.items()):
+            it_aid = str(it.get("aid") or "").strip()
+            same_aid = bool(aid_s and it_aid and it_aid == aid_s)
+            same_nt = bool(
+                nick_s and it.get("nick") == nick_s
+                and ((title_s and it.get("title") == title_s) or (nt_want and norm_name(it.get("title") or "") == nt_want))
+            )
+            if same_aid or same_nt:
+                drop_ids.append(k)
+        for k in drop_ids:
+            _ANOMALY_MAP.pop(k, None)
+            _ANOMALY_JOB.pop(k, None)
+            removed = True
     return removed
 
 
@@ -3846,7 +3899,8 @@ body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 -apple-system,B
 button{font:inherit;cursor:pointer;border:none;outline:none;transition:all .18s cubic-bezier(.2,.7,.2,1)}
 button:disabled{opacity:.45;cursor:not-allowed}
 .wrap{max-width:1240px;margin:0 auto;padding:18px 20px 40px}
-.topbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+.topbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px;position:sticky;top:10px;z-index:20;padding:11px 16px;border-radius:16px;background:rgba(255,255,255,.76);backdrop-filter:blur(18px) saturate(165%);-webkit-backdrop-filter:blur(18px) saturate(165%);border:1px solid rgba(255,255,255,.7);box-shadow:0 8px 28px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.85)}
+[data-theme="dark"] .topbar{background:rgba(19,27,46,.74);border:1px solid rgba(148,163,184,.2);box-shadow:0 10px 30px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.14)}
 .title{font-size:20px;font-weight:700;letter-spacing:.2px}
 .meta{font-size:12px;color:var(--mu)}
 .spacer{flex:1}
@@ -3873,11 +3927,15 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .ring-val.ok{color:var(--ok)}.ring-val.warn{color:var(--warn)}
 .ring-sub{font-size:12px;color:var(--mu);margin-top:3px}
 
-/* 筛选条 */
+/* 筛选条（Liquid Glass 液态玻璃弹簧滑块胶囊） */
 .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px}
-.seg{display:inline-flex;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:3px;gap:2px}
-.seg button{padding:5px 12px;border-radius:7px;background:transparent;color:var(--mu);font-size:12px;font-weight:600}
-.seg button.on{background:var(--acc-btn);color:#fff}
+.seg{position:relative;display:inline-flex;align-items:center;background:rgba(255,255,255,.75);backdrop-filter:blur(14px) saturate(150%);-webkit-backdrop-filter:blur(14px) saturate(150%);border:1px solid var(--line);border-radius:13px;padding:4px;gap:2px;box-shadow:inset 0 1px 2px rgba(15,23,42,.06),0 2px 10px rgba(15,23,42,.04)}
+[data-theme="dark"] .seg{background:rgba(19,27,46,.78);border-color:rgba(148,163,184,.22);box-shadow:inset 0 1px 2px rgba(0,0,0,.35),0 4px 14px rgba(0,0,0,.22)}
+.seg-glider{position:absolute;top:4px;bottom:4px;left:4px;width:0;border-radius:9px;pointer-events:none;z-index:0;background:linear-gradient(180deg,rgba(59,130,246,.95),rgba(37,99,235,.98));box-shadow:0 4px 14px rgba(37,99,235,.38),inset 0 1.5px 1px rgba(255,255,255,.48),inset 0 -1px 2px rgba(15,23,42,.22);transition:transform .38s cubic-bezier(.34,1.38,.64,1),width .38s cubic-bezier(.34,1.38,.64,1),opacity .2s}
+.seg button{position:relative;z-index:1;padding:6px 13px;border-radius:9px;background:transparent;color:var(--mu);font-size:12px;font-weight:600;transition:color .22s ease,transform .15s ease}
+.seg button:hover:not(.on){color:var(--tx)}
+.seg button.on{background:transparent;color:#fff;text-shadow:0 1px 2px rgba(15,23,42,.25)}
+.seg.no-glider button.on{background:var(--acc-btn);color:#fff}
 .search{padding:7px 12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--tx);font-size:13px;min-width:190px}
 .search:focus{border-color:var(--acc);outline:none}
 .pill{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;background:var(--card2);color:var(--mu)}
@@ -3946,12 +4004,32 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .pin-in:focus{border-color:var(--acc);outline:none}
 .err-txt{color:var(--bad);font-size:12px;min-height:18px;margin-bottom:8px}
 
-/* 弹窗 & 预览 */
-dialog{border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--tx);padding:18px 20px;max-width:92vw;box-shadow:var(--shadow)}
-dialog::backdrop{background:rgba(0,0,0,.6)}
-.dlg-confirm{width:420px}
+/* 弹窗 & 预览（Liquid Glass 毛玻璃弹窗 + 滑动确认条） */
+dialog{border:1px solid rgba(148,163,184,.28);border-radius:18px;background:rgba(255,255,255,.92);backdrop-filter:blur(22px) saturate(165%);-webkit-backdrop-filter:blur(22px) saturate(165%);color:var(--tx);padding:20px 22px;max-width:92vw;box-shadow:0 20px 56px rgba(15,23,42,.22),inset 0 1px 0 rgba(255,255,255,.9)}
+[data-theme="dark"] dialog{background:rgba(19,27,46,.9);border-color:rgba(148,163,184,.24);box-shadow:0 24px 64px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.14)}
+dialog::backdrop{background:rgba(8,13,26,.55);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.dlg-confirm{width:440px}
 .dlg-head{color:var(--bad);font-weight:700;margin:6px 0 8px;font-size:13px}
 .dlg-row{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.lg-slide-wrap{margin-top:16px;display:flex;flex-direction:column;gap:8px}
+.lg-slide{position:relative;height:52px;border-radius:999px;user-select:none;touch-action:none;overflow:hidden;background:linear-gradient(180deg,rgba(148,163,184,.16),rgba(148,163,184,.08));border:1px solid rgba(148,163,184,.34);box-shadow:inset 0 2px 6px rgba(15,23,42,.12),inset 0 1px 0 rgba(255,255,255,.25)}
+[data-theme="dark"] .lg-slide{background:linear-gradient(180deg,rgba(255,255,255,.07),rgba(255,255,255,.03));border-color:rgba(148,163,184,.26);box-shadow:inset 0 2px 8px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.1)}
+.lg-slide-fill{position:absolute;inset:0 auto 0 0;width:50px;border-radius:999px;background:linear-gradient(90deg,rgba(37,99,235,.28),rgba(59,130,246,.52));pointer-events:none}
+.lg-slide.danger .lg-slide-fill{background:linear-gradient(90deg,rgba(220,38,38,.28),rgba(239,68,68,.55))}
+.lg-slide.ok .lg-slide-fill{background:linear-gradient(90deg,rgba(22,163,74,.28),rgba(34,197,94,.52))}
+.lg-slide.done .lg-slide-fill{width:100%!important;transition:width .24s ease}
+.lg-slide-label{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:0 54px;font-size:13px;font-weight:700;letter-spacing:.3px;pointer-events:none;color:var(--tx);transition:opacity .15s}
+.lg-slide-shimmer{background:linear-gradient(110deg,var(--tx) 25%,var(--acc) 48%,var(--tx) 72%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:lgShimmer 2.4s linear infinite}
+.lg-slide.danger .lg-slide-shimmer{background:linear-gradient(110deg,var(--tx) 25%,#f87171 48%,var(--tx) 72%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+.lg-slide.ok .lg-slide-shimmer{background:linear-gradient(110deg,var(--tx) 25%,#4ade80 48%,var(--tx) 72%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+@keyframes lgShimmer{0%{background-position:120% 0}100%{background-position:-100% 0}}
+.lg-slide-thumb{position:absolute;top:4px;left:4px;width:44px;height:44px;border-radius:999px;cursor:grab;display:flex;align-items:center;justify-content:center;font-size:17px;font-weight:800;color:#fff;background:linear-gradient(145deg,rgba(96,165,250,.96),rgba(37,99,235,.95));border:1px solid rgba(255,255,255,.55);box-shadow:0 6px 18px rgba(37,99,235,.45),inset 0 2px 3px rgba(255,255,255,.65),inset 0 -2px 4px rgba(15,23,42,.25);transition:transform .16s ease,box-shadow .16s ease}
+.lg-slide.danger .lg-slide-thumb{background:linear-gradient(145deg,rgba(248,113,113,.96),rgba(220,38,38,.96));box-shadow:0 6px 18px rgba(220,38,38,.45),inset 0 2px 3px rgba(255,255,255,.6),inset 0 -2px 4px rgba(15,23,42,.25)}
+.lg-slide.ok .lg-slide-thumb{background:linear-gradient(145deg,rgba(74,222,128,.96),rgba(22,163,74,.96));box-shadow:0 6px 18px rgba(22,163,74,.45),inset 0 2px 3px rgba(255,255,255,.6),inset 0 -2px 4px rgba(15,23,42,.25)}
+.lg-slide-thumb.dragging{cursor:grabbing;transform:scale(1.07)}
+.lg-slide-thumb.spring{transition:left .42s cubic-bezier(.22,1.35,.36,1),transform .18s ease}
+.lg-slide-fill.spring{transition:width .42s cubic-bezier(.22,1.35,.36,1)}
+.lg-slide-hint{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--mu)}
 .dlg-prev{width:760px}
 .prev-tabs{display:flex;gap:8px;margin:10px 0}
 .prev-media{background:#000;border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:320px;max-height:62vh}
@@ -4050,6 +4128,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 
   <div class="toolbar" id="toolbar">
     <div class="seg" id="segBar">
+      <div class="seg-glider" id="segGlider"></div>
       <button class="on" data-f="all">全部</button>
       <button data-f="anomalies" id="segAnom" hidden>后台异常</button>
       <button data-f="submitted" id="segSub" hidden>待复核</button>
@@ -4232,9 +4311,79 @@ function fallbackCopy(txt, tip){
   try{document.execCommand('copy'); toast(tip||'已复制');}catch(e){toast('复制失败，请手动选中');}
   ta.remove();
 }
-function ask({title, head, text, yes, no='先不', danger=false}){
+function ask({title, head, text, yes, no='先不', danger=false, slide=false, tone=''}){
   return new Promise(ok=>{
     const d=document.createElement('dialog'); d.className='dlg-confirm';
+    const done = val => { if(!d.isConnected) return; d.close(); d.remove(); ok(val); };
+    if(slide){
+      const cls = danger ? 'danger' : (tone === 'ok' ? 'ok' : '');
+      d.innerHTML=`<h3 style="margin:0 0 6px;font-size:16px">${esc(title)}</h3>`
+        + (head?`<div class="dlg-head">${esc(head)}</div>`:'')
+        + `<div style="white-space:pre-line;font-size:13px;color:var(--mu)">${esc(text)}</div>`
+        + `<div class="lg-slide-wrap">`
+        +   `<div class="lg-slide ${cls}" id="_lgTrack" role="slider" tabindex="0" aria-label="${esc(yes)}">`
+        +     `<div class="lg-slide-fill" id="_lgFill"></div>`
+        +     `<div class="lg-slide-label"><span class="lg-slide-shimmer" id="_lgLbl">向右滑动，${esc(yes)} ››</span></div>`
+        +     `<div class="lg-slide-thumb" id="_lgThumb">›</div>`
+        +   `</div>`
+        +   `<div class="lg-slide-hint"><span>拖到底立即执行，中途松手自动弹回防误触</span><button class="btn-sm" data-v="0">${esc(no)}</button></div>`
+        + `</div>`;
+      document.body.appendChild(d);
+      const track = d.querySelector('#_lgTrack');
+      const thumb = d.querySelector('#_lgThumb');
+      const fill = d.querySelector('#_lgFill');
+      const lbl = d.querySelector('#_lgLbl');
+      d.querySelector('[data-v="0"]').onclick = () => done(false);
+      let dragging = false, startX = 0, curX = 0, maxX = 1, locked = false;
+      const setPos = (x, spring=false) => {
+        thumb.classList.toggle('spring', spring);
+        fill.classList.toggle('spring', spring);
+        curX = Math.max(0, Math.min(maxX, x));
+        thumb.style.left = (4 + curX) + 'px';
+        fill.style.width = (48 + curX) + 'px';
+        const pct = maxX > 0 ? curX / maxX : 0;
+        lbl.style.opacity = String(Math.max(0.18, 1 - pct * 1.15));
+      };
+      const finishSlide = () => {
+        if(locked) return;
+        locked = true;
+        setPos(maxX, true);
+        track.classList.add('done');
+        thumb.textContent = '✓';
+        lbl.style.opacity = '1';
+        lbl.classList.remove('lg-slide-shimmer');
+        lbl.textContent = '已确认 ✓';
+        setTimeout(()=>done(true), 240);
+      };
+      thumb.addEventListener('pointerdown', e=>{
+        if(locked) return;
+        e.preventDefault();
+        dragging = true;
+        maxX = Math.max(10, track.clientWidth - 52);
+        startX = e.clientX - curX;
+        thumb.classList.remove('spring');
+        fill.classList.remove('spring');
+        thumb.classList.add('dragging');
+        try{ thumb.setPointerCapture(e.pointerId); }catch(err){}
+      });
+      thumb.addEventListener('pointermove', e=>{
+        if(!dragging || locked) return;
+        setPos(e.clientX - startX, false);
+        if(curX >= maxX * 0.90) finishSlide();
+      });
+      const onUp = () => {
+        if(!dragging || locked) return;
+        dragging = false;
+        thumb.classList.remove('dragging');
+        if(curX >= maxX * 0.84) finishSlide();
+        else setPos(0, true);
+      };
+      thumb.addEventListener('pointerup', onUp);
+      thumb.addEventListener('pointercancel', onUp);
+      d.addEventListener('cancel', ()=>{ d.remove(); ok(false); });
+      d.showModal();
+      return;
+    }
     d.innerHTML=`<h3 style="margin:0 0 6px;font-size:16px">${esc(title)}</h3>`
       + (head?`<div class="dlg-head">${esc(head)}</div>`:'')
       + `<div style="white-space:pre-line;font-size:13px;color:var(--mu)">${esc(text)}</div>`
@@ -4242,7 +4391,7 @@ function ask({title, head, text, yes, no='先不', danger=false}){
       + `<button class="${danger?'btn-danger':'btn-primary'}" data-v="1">${esc(yes)}</button></div>`;
     document.body.appendChild(d);
     d.querySelector('[data-v="0"]').autofocus=true;
-    d.addEventListener('click',e=>{const v=e.target.dataset?.v; if(v){d.close(); d.remove(); ok(v==='1');}});
+    d.addEventListener('click',e=>{const v=e.target.dataset?.v; if(v) done(v==='1');});
     d.addEventListener('cancel',()=>{d.remove(); ok(false);});
     d.showModal();
   });
@@ -4478,6 +4627,7 @@ function render(){
   $('segBar').querySelectorAll('button').forEach(b=>{
     const k=b.dataset.f; b.textContent=mapLbl[k]||k; b.classList.toggle('on', FLT===k);
   });
+  requestAnimationFrame(updateSegGlider);
 
   const kw = ($('searchBox').value||'').trim().toLowerCase();
   const undoneOnly = $('chkUndone').checked;
@@ -4816,7 +4966,7 @@ function copyIssues(nick){
 async function approveItem(id, forceDup){
   const it = findItem(id); if(!it) return;
   if(forceDup){
-    const ok = await ask({title:'确认按原名放行', head:'这条视频与已发作品重名，强行按原名发可能会重复', text:`《${it.title}》\n\n确定不是同一条视频、仍按原名放行吗？`, yes:'仍按原名放行', danger:true});
+    const ok = await ask({title:'确认按原名放行', head:'这条视频与已发作品重名，强行按原名发可能会重复', text:`《${it.title}》\n\n确定不是同一条视频、仍按原名放行吗？`, yes:'按原名放行', danger:true, slide:true});
     if(!ok) return;
   }
   const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'approve_item',id,force_dup:!!forceDup,day_iso:STATE?.day_iso})});
@@ -4987,7 +5137,7 @@ function undoTitleFromDlg(){
 
 async function trashItem(id){
   const it = findItem(id); if(!it) return;
-  const ok = await ask({title:'移走不发', text:`将《${it.title}》移入旁边的「重复删除」文件夹（不真删原片，可随时找回）？`, yes:'移走不发'});
+  const ok = await ask({title:'移走不发', text:`将《${it.title}》移入旁边的「重复删除」文件夹（不真删原片，可随时找回）？`, yes:'移入重复删除', danger:true, slide:true});
   if(!ok) return;
   const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'trash_item',id,day_iso:STATE?.day_iso})});
   if(!j.ok){toast(j.err||'移走失败'); return;}
@@ -4997,12 +5147,12 @@ async function trashItem(id){
 }
 
 async function releaseAccount(nick, cnt, unchecked){
-  const tipUn = unchecked > 0 ? `\n注意：还有 ${unchecked} 条未跑声音/片尾检查，点继续发布后软件会在发布前顺手把关。` : '';
+  const tipUn = unchecked > 0 ? `\n注意：还有 ${unchecked} 条未跑声音/片尾检查，放行后软件会在发布前顺手把关。` : '';
   const ok = await ask({
     title:`放行发布 · ${nick}`,
     head:`确认「${nick}」已检查完毕，现在马上发布这 ${cnt} 条无问题视频？`,
-    text:`确认后这边马上安排发布，几秒内就能在本页看到进度。还没处理完的问题视频不会发出。${tipUn}`,
-    yes:`开始发布 (${cnt} 条)`, no:'先不发'
+    text:`滑动确认后这边马上安排发布，几秒内就能在本页看到进度。还没处理完的问题视频不会发出。${tipUn}`,
+    yes:`开始发布 (${cnt} 条)`, no:'先不发', slide:true, tone:'ok'
   });
   if(!ok) return;
   const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'release_account',nick,day_iso:STATE?.day_iso})});
@@ -5460,7 +5610,7 @@ async function notifyAnomaly(id){
     text: isCov
       ? '确认通知发布人员为这条视频更换清晰封面吗？'
       : '这条视频发布已超过 2 小时仍未完成，确认通知发布人员处理吗？',
-    yes: '通知发布', no: '先不'
+    yes: '通知发布处理', no: '先不', slide: true, tone: isCov ? '' : 'ok'
   });
   if(!ok) return;
   const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'notify_anomaly',id,day_iso:STATE?.day_iso})});
@@ -5506,6 +5656,19 @@ $('btnLogout').onclick = ()=>{
   $('pinInput').value = '';
   showLogin('请输入其他角色访问口令');
 };
+function updateSegGlider(){
+  const bar = $('segBar'), glider = $('segGlider');
+  if(!bar || !glider) return;
+  const on = bar.querySelector('button.on');
+  if(!on || on.hidden || !on.offsetWidth){
+    glider.style.opacity = '0';
+    return;
+  }
+  glider.style.opacity = '1';
+  glider.style.width = on.offsetWidth + 'px';
+  glider.style.transform = `translateX(${on.offsetLeft - 4}px)`;
+}
+window.addEventListener('resize', ()=>requestAnimationFrame(updateSegGlider));
 $('segBar').onclick = e=>{const f=e.target.dataset?.f; if(f){FLT=f; render();}};
 $('chkUndone').onchange = render;
 $('searchBox').oninput = render;

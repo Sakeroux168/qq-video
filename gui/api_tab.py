@@ -162,10 +162,19 @@ def _retry(fn, n: int = 3):
 
 
 def ask(parent, title: str, text: str, yes: str = "好", no: str = "先不", detail: str = "", default_no: bool = False,
-        head: str = "", extra: str = "", on_extra=None, danger: bool = False) -> bool:
+        head: str = "", extra: str = "", on_extra=None, danger: bool = False, slide: bool = False) -> bool:
     """中文按钮的确认框(审查:Yes / No 是英文)。detail = 点「显示详细信息」才看得到的细节(确认框别太长)。
     head = 第一行红字加粗(要人一眼看到的:「现在马上发出去」「这次会自动点发布」);
-    extra = 第三个按钮(比如「改成定时…」),点了调 on_extra(),返回 False;danger = 「好」那个按钮画红(会真发出去的)。"""
+    extra = 第三个按钮(比如「改成定时…」),点了调 on_extra(),返回 False;danger = 「好」那个按钮画红(会真发出去的);
+    slide = True 时使用液态玻璃向右滑动确认弹窗(彻底防手滑/回车误触)。"""
+    if slide:
+        from gui.widgets import SlideConfirmDialog
+        dlg = SlideConfirmDialog(
+            parent, title, text, yes=yes, no=no, detail=detail,
+            head=head, extra=extra, on_extra=on_extra, danger=danger,
+        )
+        dlg.exec()
+        return dlg.confirmed_by_slide()
     box = QMessageBox(QMessageBox.Icon.Question, title, text, QMessageBox.StandardButton.NoButton, parent)
     if head:
         import html
@@ -4673,7 +4682,7 @@ class ApiTab(QWidget):
             self.say("⏰ 定时发布:" + msg.replace("\n", " ").replace("发吗?", "").strip())
         elif not ask(self, "现在发布", msg, "现在发出去", "先不发", detail=detail, default_no=True,   # 默认永远「先不发」
                      head="现在马上发出去(不是定时),发了只能去后台删",
-                     extra="改成定时…", on_extra=self.schedule_clicked, danger=True):
+                     extra="改成定时…", on_extra=self.schedule_clicked, danger=True, slide=True):
             return
         by_acc_vs = {n: [self.videos[i] for i in idx] for n, idx in by_acc.items()}
         gate = {"last": 0.0}
