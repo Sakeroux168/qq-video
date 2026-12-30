@@ -2656,8 +2656,10 @@ def _sanitize_web_err(msg: str) -> str:
     s = str(msg or "").strip()
     if not s:
         return "暂时处理失败，请稍后重试或联系发布人员"
-    if "登录" in s or "过期" in s or "10403" in s:
+    if "过期" in s or "10403" in s or "401" in s:
         return "发布端该账号登录已过期，请联系发布人员重新登录后重试"
+    if "没找到" in s and ("页面" in s or "罐头" in s or "网页" in s):
+        return "发布端暂未打开该账号后台，请提醒发布人员打开后重试"
     if "不允许修改" in s or "上限" in s:
         return "平台当前暂不允许修改这条视频封面，请联系发布人员核查"
     if "找不到" in s and ("原视频" in s or "封面" in s):
