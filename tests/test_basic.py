@@ -13849,9 +13849,15 @@ def test_board_anomalies_and_inplace_cover(tmp: Path):
               and all(x["aid"] != "P_STALE_CS" for x in LB.load_pending_anomalies(day_iso)),
               f"卡住超2小时删后台成功后自动挪回并触发重发 -> ok={ok_pok}, pull={pulled_calls}, repub={repub_calls}")
 
-        # 5. 前端页面话术安全检查：包含「通知发布」，绝不泄露底层删稿/罐头/OpenAPI字眼
+        # 5. 前端页面话术安全检查：包含「通知发布」，绝不泄露底层删稿/罐头/OpenAPI字眼；支持更新自动刷新
         check("通知发布" in LB.BOARD_HTML and "创作罐头" not in LB.BOARD_HTML and "OpenAPI" not in LB.BOARD_HTML and "deleteV2" not in LB.BOARD_HTML,
               "看板网页只用大白话「通知发布」，不暴露底层实现")
+        with urllib.request.urlopen(f"{base}/board", timeout=5) as r_html:
+            html_body = r_html.read().decode("utf-8")
+            cc_hdr = str(r_html.headers.get("Cache-Control") or "")
+        bv = LB.board_version()
+        check(bv and f"'{bv}'" in html_body and l_st.get("board_ver") == bv and "no-store" in cc_hdr,
+              f"看板页注入版本号且禁止缓存，服务端更新后自动刷新 -> ver={bv}, cc={cc_hdr}")
     finally:
         srv.stop()
         rec.close()

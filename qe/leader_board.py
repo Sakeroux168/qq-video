@@ -1349,6 +1349,7 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
 
     return {
         "ok": True,
+        "board_ver": board_version(),
         "role": role,
         "user_name": user_name,
         "tools": user_tools,
@@ -3972,7 +3973,8 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 
 <script>
 const $ = id => document.getElementById(id);
-let STATE = null, FLT = 'all', TOKEN = localStorage.getItem('lb_tok') || '', POLL_TIMER = null;
+const PAGE_VER = '__BOARD_VER__';
+let STATE = null, FLT = 'all', TOKEN = localStorage.getItem('lb_tok') || '', POLL_TIMER = null, PENDING_RELOAD = false;
 const OPEN_VLIST = new Set();
 const SEEN_NOTICES = new Set();
 const savedTheme = localStorage.getItem('lb_theme') || 'dark';
@@ -4083,11 +4085,23 @@ async function doLogin(){
   finally{$('btnLogin').disabled = false;}
 }
 
+function anyModalOpen(){
+  return !!($('prevDlg')?.open || $('trimDlg')?.open || $('covDlg')?.open || $('anomImgDlg')?.open || $('titleDlg')?.open);
+}
+
+function maybeAutoReload(){
+  if(!PENDING_RELOAD || anyModalOpen()) return;
+  PENDING_RELOAD = false;
+  toast('看板已更新，正在自动刷新…');
+  setTimeout(()=>{ try{ location.reload(); }catch(e){} }, 500);
+}
+
 function startPoll(){
   clearInterval(POLL_TIMER);
   const ms = (STATE?.any_checking || STATE?.any_running) ? 2500 : 6000;
   POLL_TIMER = setInterval(()=>{
-    if(!$('prevDlg').open && !$('trimDlg').open && !$('covDlg').open && !$('anomImgDlg').open && !$('titleDlg').open) loadState(false);
+    if(PENDING_RELOAD && !anyModalOpen()){ maybeAutoReload(); return; }
+    if(!anyModalOpen()) loadState(false);
   }, ms);
 }
 
@@ -4096,6 +4110,11 @@ async function loadState(force=false){
     const wasFast = !!(STATE?.any_checking || STATE?.any_running);
     const j = await api('/board/api/state' + (force ? '?force=1' : ''));
     if(!j.ok){toast(j.err||'加载失败'); return;}
+    if(j.board_ver && PAGE_VER && !PAGE_VER.startsWith('__') && j.board_ver !== PAGE_VER){
+      PENDING_RELOAD = true;
+      if(!anyModalOpen()){ maybeAutoReload(); return; }
+      toast('看板有更新，关闭当前弹窗后将自动刷新');
+    }
     STATE = j;
     render();
     if(wasFast !== !!(STATE.any_checking || STATE.any_running)) startPoll();
@@ -5190,6 +5209,9 @@ $('tabShot').onclick = ()=>showPrevTab('shot');
 $('btnSeekEnd').onclick = ()=>{const v=$('prevVid'); if(v && v.duration>8) v.currentTime=Math.max(0,v.duration-8);};
 $('prevDlg').addEventListener('cancel', ()=>{$('prevMedia').innerHTML='';});
 $('trimDlg').addEventListener('cancel', ()=>{$('trimMedia').innerHTML=''; TRIM_CTX=null;});
+['prevDlg','trimDlg','covDlg','anomImgDlg','titleDlg'].forEach(id=>{
+  $(id)?.addEventListener('close', ()=>setTimeout(maybeAutoReload, 150));
+});
 $('trimStart').addEventListener('change', ()=>{if(TRIM_CTX){TRIM_CTX.start=parseTimeDec($('trimStart').value, TRIM_CTX.start); updateTrimUI();}});
 $('trimEnd').addEventListener('change', ()=>{if(TRIM_CTX){TRIM_CTX.end=parseTimeDec($('trimEnd').value, TRIM_CTX.end); updateTrimUI();}});
 
@@ -5205,3 +5227,13 @@ $('trimEnd').addEventListener('change', ()=>{if(TRIM_CTX){TRIM_CTX.end=parseTime
 </body>
 </html>
 """
+
+
+def board_version() -> str:
+    """返回当前看板网页内容指纹，服务端更新重启后浏览器轮询到版本号变化会自动无感刷新。"""
+    return hashlib.sha256(BOARD_HTML.encode("utf-8")).hexdigest()[:12]
+
+
+def rendered_board_html() -> str:
+    """注入当前页面版本号，供 /board 响应输出。"""
+    return BOARD_HTML.replace("__BOARD_VER__", board_version(), 1)

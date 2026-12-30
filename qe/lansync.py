@@ -531,7 +531,15 @@ class HostServer:
                                 self._send_json(403, {"ok": False, "err": "主机已关闭组长看板"})
                             return
                         if u0.path in ("/board", "/board/"):
-                            self._send(200, _lb.BOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                            raw_html = _lb.rendered_board_html().encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/html; charset=utf-8")
+                            self.send_header("Content-Length", str(len(raw_html)))
+                            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                            self.send_header("Pragma", "no-cache")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(raw_html)
                             return
                         qs0 = parse_qs(u0.query)
                         tok = _lb.extract_token_from_headers(self.headers, qs0)
