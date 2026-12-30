@@ -1834,15 +1834,32 @@ def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> di
                     it["read"] = True
 
         if not is_api_acc:
-            # 教育号：标记组长已放行并通知发布人员软件端（避免绕过教育封面检查）
-            now_hm = bj_now().strftime("%H:%M")
+            # 教育号：组长点「已检查，可发」后也直接走教育号极速直发（创作罐头/独立网页，自动补齐漏做的转竖屏/剪片尾/标题整理/封面调框）
+            left_n = plan.left_today(rec, st, nick, day=day_iso)
+            if left_n is not None and left_n <= 0:
+                return {"ok": False, "err": f"「{nick}」今天规定条数已发满，不再继续发"}
+            if left_n is not None and left_n > 0:
+                ready_vs = ready_vs[:left_n]
+            edu_vs, no_cov_n = _prepare_edu_release_videos(st, nick, ready_vs, md)
+            if not edu_vs:
+                return {"ok": False, "err": f"「{nick}」当前待发视频缺少无字封面(.png)，暂不能自动发布（请先补齐封面）"}
+            aplog.write(
+                "组长看板",
+                f"组长点「已检查，可发」：立即自动发布教育号「{nick}」（{len(edu_vs)} 条"
+                + (f"，另有 {no_cov_n} 条缺封面暂不发" if no_cov_n else "") + "）",
+                level="INFO", account=nick, day_iso=day_iso,
+            )
             with _LOCK:
-                _EDU_RELEASED[nick] = {"day_iso": day_iso, "time": now_hm, "count": len(ready_vs)}
-            aplog.write("组长看板", f"组长点「已检查，可发」：教育号「{nick}」（{len(ready_vs)} 条已放行，已通知发布人员）", level="OK", account=nick, day_iso=day_iso)
-            _emit_release_event("edu_ready", nick, {"count": len(ready_vs), "day_iso": day_iso})
+                trig = _RUNTIME_HOOKS.get("trigger_publish")
+            if trig is not None:
+                ok, msg = trig(nick, edu_vs, day_iso)
+                invalidate_cache()
+                return {"ok": bool(ok), "msg": msg}
+            _spawn_edu_release(st, rec, nick, edu_vs, day_iso)
             invalidate_cache()
             _notify_mutated()
-            return {"ok": True, "msg": f"已放行教育号「{nick}」（{len(ready_vs)} 条），已通知发布人员安排发布"}
+            extra = f"（另有 {no_cov_n} 条缺无字封面已跳过）" if no_cov_n else ""
+            return {"ok": True, "msg": f"已启动自动发布教育号「{nick}」（{len(edu_vs)} 条）{extra}"}
 
         aplog.write("组长看板", f"组长点「已检查，可发」：立即触发发布「{nick}」（{len(ready_vs)} 条无硬伤视频）", level="INFO", account=nick, day_iso=day_iso)
 
@@ -2557,6 +2574,144 @@ def _spawn_cluster_check(st, nick: str, vids: list[apisrc.ApiVideo], day_iso: st
             _notify_mutated()
 
     t = threading.Thread(target=_run, daemon=True, name=f"board_chk_{nick}")
+    t.start()
+    return t
+
+
+def _prepare_edu_release_videos(st, nick: str, ready_vs: list, md: str) -> tuple[list, int]:
+    """把看板扫描到的教育号待发路径还原成带封面方案（含封面调整.json）的 folders.Video 列表。
+    返回 (可自动发的 Video 列表, 缺无字封面被跳过的条数)。"""
+    from . import cover as C
+    from .adjust import Adjustments
+    mr = str((st.get("material_root") if st is not None else "") or "").strip()
+    want_order = [os.path.normcase(os.path.normpath(str(getattr(v, "path", "") or ""))) for v in ready_vs]
+    want_set = set(want_order)
+    found: dict[str, Any] = {}
+    dates_try = [str(getattr(v, "date", "") or md) for v in ready_vs] + [md]
+    seen_d: set[str] = set()
+    if mr and os.path.isdir(mr):
+        for d in dates_try:
+            if not d or d in seen_d:
+                continue
+            seen_d.add(d)
+            for ad in (folders.account_dirs(mr, d, st).get(nick) or []):
+                try:
+                    fvs = folders.scan_account(ad, nick, d)
+                except Exception:
+                    fvs = []
+                for fv in fvs:
+                    pk = os.path.normcase(os.path.normpath(fv.path))
+                    if pk in want_set and pk not in found:
+                        found[pk] = fv
+    adj = Adjustments()
+    out: list[Any] = []
+    no_cov = 0
+    for pk in want_order:
+        fv = found.get(pk)
+        if fv is None:
+            continue
+        try:
+            C.decide(fv)
+            adj.apply_to(fv)
+        except Exception:
+            pass
+        if getattr(fv, "cover", "") and os.path.isfile(fv.cover):
+            out.append(fv)
+        else:
+            no_cov += 1
+    return out, no_cov
+
+
+def _spawn_edu_release(st, rec, nick: str, edu_vs: list, day_iso: str, *, deps: dict | None = None):
+    """后台线程自动发布组长放行的教育号视频（走 edu_direct.run_batch，自动补齐漏做的转竖屏/剪片尾/标题整理/封面调框）。"""
+    from . import edu_direct, wecom_sheet
+    total = len(edu_vs)
+    with _LOCK:
+        _EDU_RELEASED.pop(nick, None)
+        _BOARD_RUNNING[nick] = {
+            "stage": "发布中",
+            "detail": f"组长放行，正在自动发布教育号 {total} 条…",
+            "started_at": time.time(),
+        }
+    _emit_release_event("start", nick, {"count": total, "day_iso": day_iso})
+
+    def _run():
+        ok_n = 0
+        fail_n = 0
+        first_err = ""
+        err_s = ""
+        try:
+            def _log(msg: str):
+                s = str(msg or "").strip()
+                if not s:
+                    return
+                with _LOCK:
+                    if nick in _BOARD_RUNNING:
+                        _BOARD_RUNNING[nick]["detail"] = s[:64]
+
+            def _on_one(v, ok: bool, aid_or_err: str, vid: str):
+                nonlocal ok_n, fail_n, first_err
+                if ok:
+                    ok_n += 1
+                    note = f"极速直发 article_id={aid_or_err} vid={vid}(组长看板放行)"
+                    try:
+                        rec.manual_published(v, note=note)
+                    except Exception:
+                        pass
+                    aplog.write("组长看板", f"教育号发布成功：《{v.title[:30]}》({aid_or_err})", level="OK", account=nick, day_iso=day_iso)
+                    with _LOCK:
+                        if nick in _BOARD_RUNNING:
+                            _BOARD_RUNNING[nick]["detail"] = f"已发布 {ok_n}/{total} 条…"
+                    invalidate_cache()
+                    _notify_mutated()
+                else:
+                    fail_n += 1
+                    if not first_err:
+                        first_err = str(aid_or_err or "")
+                    aplog.write("组长看板", f"教育号发布失败：《{v.title[:30]}》—— {aid_or_err}", level="WARN", account=nick, day_iso=day_iso)
+
+            run_fn = (deps or {}).get("run_batch_fn") or edu_direct.run_batch
+            run_fn(
+                nick,
+                edu_vs,
+                mode="publish",
+                max_workers=2,
+                on_one=_on_one,
+                log=_log,
+                st=st,
+            )
+            if ok_n == 0 and first_err:
+                err_s = first_err
+            aplog.write(
+                "组长看板",
+                f"教育号「{nick}」本批自动发布结束：成功 {ok_n} 条" + (f"，失败 {fail_n} 条（{first_err[:60]}）" if fail_n else ""),
+                level=("OK" if ok_n > 0 and fail_n == 0 else "WARN"),
+                account=nick,
+                day_iso=day_iso,
+            )
+            if ok_n > 0:
+                try:
+                    wecom_sheet.schedule_auto_fill(st, rec, day_iso)
+                except Exception:
+                    pass
+        except Exception as e:
+            err_s = str(e)
+            aplog.write("组长看板", f"教育号「{nick}」自动发布异常：{e}", level="ERROR", account=nick, day_iso=day_iso)
+        finally:
+            with _LOCK:
+                _BOARD_RUNNING.pop(nick, None)
+            invalidate_cache()
+            rep = {
+                "published_count": ok_n,
+                "failed_count": fail_n,
+                "blocked_count": 0,
+                "skipped_count": 0,
+                "issues": [],
+            }
+            _emit_release_event("done", nick, {"report": rep, "error": err_s, "day_iso": day_iso})
+            _notify_mutated()
+
+    t = threading.Thread(target=_run, daemon=True, name=f"board_edu_pub_{nick}")
     t.start()
     return t
 

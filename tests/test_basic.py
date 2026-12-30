@@ -13663,12 +13663,37 @@ def test_board_members_and_edu_pilot(tmp: Path):
               and l_st["accounts"][0]["nick"] == "家长小天地" and l_st["accounts"][0]["state"] == "submitted",
               f"组长收到右下角未读通知且家长小天地置顶待复核 -> notices={l_st['notices']}, top={l_st['accounts'][0]['nick']}/{l_st['accounts'][0]['state']}")
 
-        # 5. 组长点「已检查，可发」放行教育号 -> 通知清零 + 触发 edu_ready 回调
-        r_ed_rel = _post("/board/api/action", {"action": "release_account", "nick": "家长小天地"}, ltok)
+        # 5. 组长点「已检查，可发」放行教育号 -> 通知清零 + 自动调用 edu_direct.run_batch 极速直发并记已发
+        from qe import edu_direct as _ed
+        real_ed_run = _ed.run_batch
+        ed_calls = []
+
+        def _fake_ed_run(account, videos, mode="publish", on_one=None, **kw):
+            ed_calls.append((account, [v.title for v in videos], mode))
+            out = []
+            for idx, v in enumerate(videos, 1):
+                aid, vid = f"EDU_AID_{idx}", f"EDU_VID_{idx}"
+                if on_one:
+                    on_one(v, True, aid, vid)
+                out.append((v, True, aid, vid))
+            return out
+
+        _ed.run_batch = _fake_ed_run
+        try:
+            r_ed_rel = _post("/board/api/action", {"action": "release_account", "nick": "家长小天地"}, ltok)
+            t_wait = time.time()
+            while time.time() - t_wait < 4.0:
+                if any(k == "done" and nk == "家长小天地" for k, nk, _p in rel_events):
+                    break
+                time.sleep(0.05)
+        finally:
+            _ed.run_batch = real_ed_run
         l_st2 = _get("/board/api/state", ltok)
         check(r_ed_rel["ok"] and l_st2["notices"] == []
-              and any(k == "edu_ready" and nk == "家长小天地" for k, nk, _p in rel_events),
-              f"组长放行教育号成功并通知发布端 -> res={r_ed_rel}, events={rel_events}")
+              and len(ed_calls) == 1 and ed_calls[0][0] == "家长小天地" and ed_calls[0][2] == "publish"
+              and any(k == "done" and nk == "家长小天地" and (p.get("report") or {}).get("published_count") == 1 for k, nk, p in rel_events)
+              and rec.sent_on(day_iso).get("家长小天地", 0) == 1,
+              f"组长放行教育号自动触发直发并记已发 -> res={r_ed_rel}, ed_calls={ed_calls}, events={rel_events}")
 
         # 6. 设置页成员管理弹窗冒烟
         mdlg = BoardMembersDialog(st, f"{base}/board")
