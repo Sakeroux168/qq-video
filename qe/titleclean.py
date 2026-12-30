@@ -717,3 +717,173 @@ def ai_rewrite_platform_body(
     if not full or checks.platform_hits(full, words):
         return None, []
     return (full if full != orig else None), rem_tags + body_hits
+
+
+# ---------------- 教育号专用标题规范（不能带 #话题，标题严格 ≤ 44 字） ----------------
+EDU_TITLE_MAX_LEN = 44
+_EDU_SHORT_CACHE_LOCK = threading.Lock()
+
+
+def strip_all_topics(title: str) -> str:
+    """教育号不能带 #话题：把结尾与正文里的所有 #话题 / ＃话题（含 # 话题）全部去掉并收尾。"""
+    from . import topic
+    s = str(title or "").strip()
+    if not s:
+        return ""
+    # 1) 先去掉结尾整串话题
+    p = topic.split_topics(s)
+    s = (p["body"] or "").strip()
+    # 2) 再清掉正文中间残留的 #话题 / ＃话题（避开 C# / F# 这类紧跟字母的写法）
+    s = re.sub(r"(?<![A-Za-z0-9+])[#＃]+\s*[^\s#＃]+", " ", s)
+    s = re.sub(r"(?<![A-Za-z0-9+])[#＃]+", "", s)
+    s = re.sub(r"[ \t]{2,}", " ", s).strip()
+    s = re.sub(r"[，,、；;：:\s]+$", "", s).strip()
+    return topic.sanitize(s)
+
+
+def truncate_title(title: str, max_len: int = EDU_TITLE_MAX_LEN) -> str:
+    """无 AI 或 AI 不可用时的保底截断：优先按自然句末/逗号截在 max_len 以内，去掉末尾悬挂标点。"""
+    s = str(title or "").strip()
+    if len(s) <= max_len:
+        return s
+    cut = s[:max_len]
+    # 若前 60%~100% 位置有自然断句标点，优先在那停住更顺口
+    min_keep = max(12, int(max_len * 0.6))
+    best = -1
+    for ch in ("。", "！", "？", "!", "?", "；", ";", "，", ",", "、", " "):
+        idx = cut.rfind(ch)
+        if idx >= min_keep and idx > best:
+            best = idx
+    if best >= min_keep:
+        out = cut[:best + (0 if cut[best] in ("，", ",", "、", "；", ";", " ") else 1)].strip()
+    else:
+        out = cut.rstrip("，,、；;：:·—- ")
+    return out[:max_len].strip()
+
+
+def edu_title_problems(title: str, words=None) -> list[str]:
+    """检查教育号标题是否违反规范（乱码/@/备注/引流、含 #话题、含外站平台词、超过 44 字）。空列表 = 已完全达标。"""
+    s0 = str(title or "").strip()
+    reasons: list[str] = []
+    if not s0:
+        return reasons
+    c1 = clean(s0)
+    s1 = c1 if c1 is not None else s0
+    if s1 != s0:
+        reasons.append("清乱码/@/备注/引流")
+    s2 = strip_all_topics(s1)
+    if s2 != s1:
+        reasons.append("去掉#话题")
+    if body_platform_hits(s2, words):
+        reasons.append("去正文平台词")
+    if len(s2) > EDU_TITLE_MAX_LEN:
+        reasons.append(f"超{EDU_TITLE_MAX_LEN}字({len(s2)}→≤{EDU_TITLE_MAX_LEN})")
+    return reasons
+
+
+def ai_shorten_edu_title(title: str, ai, *, max_len: int = EDU_TITLE_MAX_LEN, words=None, post=None) -> str | None:
+    """用文本 AI 把超长教育号标题精简到 max_len 字以内（保留核心意思、不带 #话题、不带外站平台名）。"""
+    from . import aiconf, checks, topic
+    s = strip_all_topics(title)
+    if not s or len(s) <= max_len:
+        return s
+    ai_obj = aiconf.as_ai(ai, aiconf.TEXT_MODEL)
+    if post is None and not ai_obj.key:
+        return None
+    prompt = (
+        f"你是教育类短视频标题编辑。请把下面这条超过 {max_len} 字的标题精简成一条自然、完整、通顺的中文标题。\n"
+        "严格要求：\n"
+        f"1. 总字数必须严格控制在 {max_len} 个字以内（包含标点符号），尽量在 20~{max_len} 字之间。\n"
+        "2. 完整保留原标题的核心意思、情绪和重点，不要编造原视频没有的内容。\n"
+        "3. 绝对不能包含任何 #话题 标签，不要加书名号或首尾引号。\n"
+        "4. 绝对不能包含任何站外平台名（如 抖音、快手、小红书、B站、知乎、微博 等）。\n"
+        "5. 只返回一行合法 JSON：{\"title\": \"精简后的标题\"}\n\n"
+        f"原标题（{len(s)} 字）：{s}"
+    )
+    try:
+        fn = post or aiconf._post
+        raw = str(fn(ai_obj, prompt, 200, 25) or "").strip()
+        m = re.search(r"\{.*\}", raw, re.S)
+        if not m:
+            return None
+        obj = json.loads(m.group(0))
+        cand = str((obj or {}).get("title") or "").strip().strip("《》\"'“”")
+    except Exception:
+        return None
+    cand = strip_all_topics(cand)
+    cand = topic.sanitize(cand)
+    if not cand or len(cand) < 4:
+        return None
+    if checks.platform_hits(cand, words):
+        return None
+    if len(cand) > max_len:
+        cand = truncate_title(cand, max_len)
+    return cand
+
+
+def clean_edu_title(
+    title: str,
+    ai=None,
+    *,
+    words=None,
+    max_len: int = EDU_TITLE_MAX_LEN,
+    rewrite_fn=None,
+    shorten_fn=None,
+    post=None,
+) -> tuple[str, list[str]]:
+    """按教育号专用规范一键整理标题：清乱码/@/备注/引流 + 去掉全部 #话题 + 去外站平台词 + 精简到 44 字以内。
+    若原标题已完全达标，直接原样返回且不调 AI。返回 (新标题, 修改原因列表)。"""
+    from . import topic
+    orig = str(title or "").strip()
+    if not orig:
+        return orig, []
+    reasons: list[str] = []
+
+    # 1) 基础清杂
+    c1 = clean(orig)
+    s = c1 if c1 is not None else orig
+    if s != orig:
+        reasons.append("清乱码/@/备注/引流")
+
+    # 2) 去掉所有 #话题（教育号不允许带话题）
+    s_notopic = strip_all_topics(s)
+    if s_notopic != s:
+        s = s_notopic
+        reasons.append("去掉#话题")
+
+    # 3) 正文含站外平台词 -> AI 改写去掉平台名
+    if body_platform_hits(s, words):
+        has_key = bool(getattr(ai, "key", "")) if ai is not None else False
+        if rewrite_fn is not None or post is not None or has_key:
+            try:
+                if rewrite_fn is not None:
+                    rew, _h = rewrite_fn(s, ai, words=words)
+                else:
+                    rew, _h = ai_rewrite_platform_body(s, ai, words=words, post=post)
+                if rew:
+                    s = strip_all_topics(rew)
+                    reasons.append("去正文平台词")
+            except Exception:
+                pass
+
+    # 4) 超过 44 字 -> 优先 AI 自然精简到 44 字以内，无 Key 或失败保底自然断句截断
+    if len(s) > max_len:
+        shortened = None
+        has_key = bool(getattr(ai, "key", "")) if ai is not None else False
+        if shorten_fn is not None:
+            try:
+                shortened = shorten_fn(s, max_len)
+            except Exception:
+                shortened = None
+        elif post is not None or has_key:
+            shortened = ai_shorten_edu_title(s, ai, max_len=max_len, words=words, post=post)
+        if shortened:
+            s = strip_all_topics(shortened)
+        if len(s) > max_len:
+            s = truncate_title(s, max_len)
+        reasons.append(f"精简至≤{max_len}字")
+
+    final = topic.sanitize(s) or orig
+    if len(final) > max_len:
+        final = truncate_title(final, max_len)
+    return final, reasons

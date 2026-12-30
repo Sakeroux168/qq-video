@@ -982,7 +982,7 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
             "png": cm.get("png", ""), "vpng": cm.get("vpng", ""), "jpg": cm.get("jpg", ""),
         }
         badge_str = " / ".join(dict.fromkeys(x["badge"] for x in v_issues)) if v_issues else ""
-        t_dirty, _t_rsns = _title_needs_clean(v.title, pwords)
+        t_dirty, _t_rsns = _title_needs_clean(v.title, pwords, is_edu=True)
         t_ads = titleclean.ad_words(v.title) if not bad_read else []
         if not bad_read and t_dirty:
             title_dirty_cnt += 1
@@ -2287,7 +2287,8 @@ def get_cover_bytes(vid_id: str, vertical_cov: bool = False) -> tuple[bytes | No
 
 
 def save_cover_box(vid_id: str, boxes: dict, *, reset: bool = False) -> dict[str, Any]:
-    """保存成员/组长拖好的 9:16 / 2.35:1 封面裁剪框到 封面调整.json（桌面端发布直接生效）。"""
+    """保存成员/组长拖好的 9:16 / 2.35:1 封面裁剪框到 封面调整.json（桌面端发布直接生效）。
+    成员只看得到 9:16 和 2.35:1，但保存 9:16 时自动把软件里另外两个比例（3:4 与 1:1）同步调到同一中心位置。"""
     from . import cover as COV
     ent = get_media_entry(vid_id)
     if not ent:
@@ -2299,8 +2300,6 @@ def save_cover_box(vid_id: str, boxes: dict, *, reset: bool = False) -> dict[str
     allowed_rkeys = {COV.rkey(r): (r < 1.0 and has_vcov) for _l, r in _COVER_RATIOS}
 
     if reset:
-        with _LOCK:
-            pass
         # 清掉该视频的手动调框，恢复自动人脸/主体居中
         k_vid = adj._vkey(fv.path, fv.title)
         if k_vid in adj.d and isinstance(adj.d[k_vid], dict):
@@ -2311,7 +2310,12 @@ def save_cover_box(vid_id: str, boxes: dict, *, reset: bool = False) -> dict[str
     if not isinstance(boxes, dict) or not boxes:
         return {"ok": False, "err": "没有收到要保存的裁剪位置"}
 
+    rk_916 = COV.rkey(9 / 16)
+    rk_34 = COV.rkey(3 / 4)
+    rk_11 = COV.rkey(1.0)
+
     saved_n = 0
+    synced_hidden = False
     for rk, xy in boxes.items():
         if rk not in allowed_rkeys or not isinstance(xy, (list, tuple)) or len(xy) != 2:
             continue
@@ -2323,10 +2327,21 @@ def save_cover_box(vid_id: str, boxes: dict, *, reset: bool = False) -> dict[str
         cov_path = fv.vcover if allowed_rkeys[rk] else fv.cover
         adj.set_box(fv.path, cov_path, rk, cx, cy, title=fv.title)
         saved_n += 1
+        # 调了 9:16 时，同步把看不见的 3:4（竖屏图/主图）和 1:1（主图）也联动调到同一中心
+        if rk == rk_916:
+            cov_34 = fv.vcover if has_vcov else fv.cover
+            adj.set_box(fv.path, cov_34, rk_34, cx, cy, title=fv.title)
+            adj.set_box(fv.path, fv.cover, rk_11, cx, cy, title=fv.title)
+            synced_hidden = True
 
     if not saved_n:
         return {"ok": False, "err": "裁剪坐标无效"}
-    return {"ok": True, "saved": saved_n, "msg": "已保存封面位置（发布时自动按你调的位置裁）"}
+    return {
+        "ok": True,
+        "saved": saved_n,
+        "synced_hidden": synced_hidden,
+        "msg": "已保存封面位置（其余比例已自动联动对齐，发布时直接生效）",
+    }
 
 
 def _notify_mutated():
@@ -3161,9 +3176,12 @@ def _spawn_fix_anomaly(st, rec, anom: dict[str, Any], day_iso: str, md: str, act
 
 # ---------------- 标题处理：一键整理预览 / 批量改名 / 批量换话题 / 按号撤销 ----------------
 
-def _title_needs_clean(title: str, pwords=None) -> tuple[bool, list[str]]:
-    """判断一条标题是否需要整理，返回 (需要与否, 中文原因列表)。"""
+def _title_needs_clean(title: str, pwords=None, *, is_edu: bool = False) -> tuple[bool, list[str]]:
+    """判断一条标题是否需要整理，返回 (需要与否, 中文原因列表)。教育号额外要求：不能带 #话题、长度 ≤ 44 字。"""
     s0 = str(title or "")
+    if is_edu:
+        reasons = titleclean.edu_title_problems(s0, pwords)
+        return bool(reasons), reasons
     reasons: list[str] = []
     c1 = titleclean.clean(s0)
     s1 = c1 if c1 is not None else s0
@@ -3256,12 +3274,14 @@ def preview_clean_titles(
 ) -> dict[str, Any]:
     """为指定账号生成「整理标题」改前→改后预览清单（只计算不落盘，支持确认后再改）。"""
     deps = deps or {}
-    _is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
+    is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
+    is_edu = not is_api
     vids = sc.get("videos") or []
     with _LOCK:
         _MEDIA_MAP.update(sc.get("media") or {})
     if not vids:
-        return {"ok": True, "nick": nick, "items": [], "total": 0, "skipped_no_key": 0, "msg": f"「{nick}」暂无待处理的视频"}
+        return {"ok": True, "nick": nick, "is_edu": is_edu, "max_len": (titleclean.EDU_TITLE_MAX_LEN if is_edu else 0),
+                "items": [], "total": 0, "skipped_no_key": 0, "msg": f"「{nick}」暂无待处理的视频"}
 
     pwords = st.get("api_platform_words") if st is not None else None
     model = str((st.get("topic_model") if st is not None else "") or "qwen-plus")
@@ -3274,6 +3294,28 @@ def preview_clean_titles(
         old = v.title
         vid_id = _vid_id(v.path)
         ads = titleclean.ad_words(old)
+        if is_edu:
+            final, reasons = titleclean.clean_edu_title(
+                old,
+                ai=ai_key,
+                words=pwords,
+                rewrite_fn=deps.get("rewrite_platform_fn"),
+                shorten_fn=deps.get("shorten_fn"),
+            )
+            if not final or final == old:
+                if ads:
+                    return {"id": vid_id, "old": old, "new": old, "changed": False, "reason": "含疑似广告词（请核对视频）", "ad_words": ads[:3], "skipped_key": False}
+                return None
+            return {
+                "id": vid_id,
+                "old": old,
+                "new": final,
+                "changed": True,
+                "reason": " · ".join(dict.fromkeys(reasons)) or "规范教育标题",
+                "ad_words": ads[:3],
+                "skipped_key": False,
+            }
+
         s0 = titleclean.clean(old) or old
         s0, rm_tags = titleclean.strip_platform_tags(s0, pwords)
         reasons: list[str] = []
@@ -3341,6 +3383,8 @@ def preview_clean_titles(
     return {
         "ok": True,
         "nick": nick,
+        "is_edu": is_edu,
+        "max_len": (titleclean.EDU_TITLE_MAX_LEN if is_edu else 0),
         "total": len(vids),
         "changed_count": changed_n,
         "skipped_no_key": skipped_no_key,
@@ -3407,11 +3451,13 @@ def batch_set_topic(
     day_iso: str,
     actor: str,
 ) -> dict[str, Any]:
-    """把指定账号当前待处理视频的结尾话题统一换成 #tag（连同名封面与封面夹一起改，支持撤销）。"""
+    """把指定账号当前待处理视频的结尾话题统一换成 #tag（连同名封面与封面夹一起改，支持撤销）。教育号不能带话题。"""
+    is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
+    if not is_api:
+        return {"ok": False, "err": "教育号标题规范要求不能带 #话题，请直接使用「整理标题」自动去话题并控字数"}
     clean_t = topic.clean_tag(tag)
     if not clean_t:
         return {"ok": False, "err": "请输入有效的话题词（不要只输 # 或空格）"}
-    _is_api, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
     vids = sc.get("videos") or []
     if not vids:
         return {"ok": False, "err": f"「{nick}」当前没有可换话题的视频"}
@@ -3904,7 +3950,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
     <button class="btn-sm" id="btnTitleUndo" hidden onclick="undoTitleFromDlg()">↶ 撤销上次改名</button>
   </div>
   <div id="titleDlgSub" style="font-size:12px;color:var(--mu);margin-top:4px"></div>
-  <div class="title-bar">
+  <div class="title-bar" id="batchTopicBar">
     <span style="font-size:12px;font-weight:600;color:var(--mu)">批量统一换话题：</span>
     <input class="search" id="batchTagIn" placeholder="输入话题名（不用打 #，如 家庭教育）" style="flex:1;min-width:180px">
     <button class="btn-sm" onclick="doBatchSetTopic()">全号统一换此话题</button>
@@ -4559,10 +4605,14 @@ function renameVideo(id){ return renameItem(id); }
 let TITLE_CTX = null;
 async function openTitleClean(nick){
   const a = (STATE?.accounts||[]).find(x=>x.nick===nick);
-  TITLE_CTX = {nick, items:[]};
+  const isEdu = !!(a && a.is_edu);
+  TITLE_CTX = {nick, is_edu: isEdu, max_len: isEdu ? 44 : 0, items:[]};
   $('titleDlgHdr').textContent = `✨ 整理标题 · ${nick}`;
-  $('titleDlgSub').textContent = '正在扫描标题（清理乱码/@/剪辑备注/外站平台词、规范并精简多余话题）…';
+  $('titleDlgSub').textContent = isEdu
+    ? '正在按教育号规范扫描标题（去掉全部 #话题、清杂、精简至 44 字以内）…'
+    : '正在扫描标题（清理乱码/@/剪辑备注/外站平台词、规范并精简多余话题）…';
   $('batchTagIn').value = '';
+  $('batchTopicBar').hidden = isEdu;
   $('btnTitleUndo').hidden = !(a && a.can_undo_title);
   $('titleList').innerHTML = '<div style="padding:26px;text-align:center;color:var(--mu)">⏳ 正在分析本号所有标题，请稍候…</div>';
   $('btnApplyTitles').disabled = true;
@@ -4574,15 +4624,25 @@ async function openTitleClean(nick){
     $('titleList').innerHTML = '';
     return;
   }
+  TITLE_CTX.is_edu = !!j.is_edu;
+  TITLE_CTX.max_len = Number(j.max_len || 0);
+  $('batchTopicBar').hidden = TITLE_CTX.is_edu;
   TITLE_CTX.items = j.items || [];
   const chN = j.changed_count || 0;
-  $('titleDlgSub').textContent = (chN > 0
-    ? `共找到 ${chN} 条可整理标题（支持下方逐条微调；改名时同名封面图和封面文件夹自动跟着改，支持随时撤销）`
-    : '✓ 当前所有标题都很规范，没有乱码、@、外站词或多余话题（你也可以直接在上方批量统一换话题）');
+  if(TITLE_CTX.is_edu){
+    $('titleDlgSub').textContent = (chN > 0
+      ? `教育号规范（不能带 #话题 · 44 字以内）：共找到 ${chN} 条可整理标题，下方可逐条微调，改名时封面同步跟着改`
+      : '✓ 教育号全部标题均符合规范（无 #话题、无乱码、均在 44 字以内）');
+  } else {
+    $('titleDlgSub').textContent = (chN > 0
+      ? `共找到 ${chN} 条可整理标题（支持下方逐条微调；改名时同名封面图和封面文件夹自动跟着改，支持随时撤销）`
+      : '✓ 当前所有标题都很规范，没有乱码、@、外站词或多余话题（你也可以直接在上方批量统一换话题）');
+  }
   renderTitleList();
 }
 function renderTitleList(){
   const items = TITLE_CTX?.items || [];
+  const maxLen = TITLE_CTX?.max_len || 0;
   if(!items.length){
     $('titleList').innerHTML = '<div style="padding:22px;text-align:center;color:var(--ok)">✓ 暂无需要自动整理的标题</div>';
     $('btnApplyTitles').disabled = true;
@@ -4592,12 +4652,15 @@ function renderTitleList(){
   $('titleList').innerHTML = items.map((it, idx)=>{
     const chk = it.changed ? 'checked' : '';
     const adPill = (it.ad_words && it.ad_words.length) ? `<span class="pill bad">含广告词：${esc(it.ad_words.join('、'))}</span>` : '';
+    const curLen = (it.new || '').trim().length;
+    const lenPill = maxLen ? `<span class="pill ${curLen>maxLen?'bad':'ok'}" id="tLen_${idx}">${curLen}/${maxLen}字</span>` : '';
     return `<div class="title-row">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;cursor:pointer">
           <input type="checkbox" class="t-chk" data-idx="${idx}" ${chk} onchange="syncTitleCount()"> 勾选改名
         </label>
         <span class="pill acc">${esc(it.reason||'整理')}</span>
+        ${lenPill}
         ${adPill}
       </div>
       <div class="title-old">原：${esc(it.old)}</div>
@@ -4609,6 +4672,13 @@ function renderTitleList(){
 function onTitleEdit(idx, val){
   if(!TITLE_CTX || !TITLE_CTX.items[idx]) return;
   TITLE_CTX.items[idx].new = val;
+  const maxLen = TITLE_CTX.max_len || 0;
+  const lp = $('tLen_' + idx);
+  if(lp && maxLen){
+    const n = val.trim().length;
+    lp.textContent = `${n}/${maxLen}字`;
+    lp.className = 'pill ' + (n > maxLen ? 'bad' : 'ok');
+  }
   const cb = document.querySelector(`.t-chk[data-idx="${idx}"]`);
   if(cb && val.trim() && val.trim() !== TITLE_CTX.items[idx].old) cb.checked = true;
   syncTitleCount();

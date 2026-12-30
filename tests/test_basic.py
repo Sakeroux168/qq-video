@@ -13603,8 +13603,9 @@ def test_board_members_and_edu_pilot(tmp: Path):
         }, mtok)
         from qe.adjust import Adjustments
         man_saved = Adjustments().manual(str(v_land), str(v_cov), "横屏带片尾教学")
-        check(c_save.get("ok") and man_saved.get("0.562") == [0.35, 0.5] and man_saved.get("2.350") == [0.5, 0.32],
-              f"成员保存封面裁框直接写入 封面调整.json -> save={c_save}, man={man_saved}")
+        check(c_save.get("ok") and man_saved.get("0.562") == [0.35, 0.5] and man_saved.get("2.350") == [0.5, 0.32]
+              and man_saved.get("0.750") == [0.35, 0.5] and man_saved.get("1.000") == [0.35, 0.5],
+              f"成员保存 9:16 和 2.35:1 时自动把隐藏的 3:4(0.750) 和 1:1(1.000) 也同步到 9:16 位置 -> save={c_save}, man={man_saved}")
         m_st_after_cov = _get("/board/api/state", mtok)
         check(m_st_after_cov["accounts"][0]["cover_adjusted_count"] == 1, "保存后卡片显示已调封面 1/1")
 
@@ -13912,12 +13913,13 @@ def test_board_title_processing_and_wecom_login_fix(tmp: Path):
         r_no2 = _post("/board/api/action", {"action": "preview_clean_titles", "nick": "CSGO战神君"}, mtok)
         check((not r_no1["ok"]) and (not r_no2["ok"]), f"权限与账号越权拦截 -> no_tool={r_no1}, other_acc={r_no2}")
 
-        # 2. 预览整理标题（自动清掉 (1分20s) / @某老师 / #抖音热门，保留 #家庭教育，不落盘）
+        # 2. 教育号预览整理标题：严格去掉全部 #话题（含 #家庭教育）且长度 ≤ 44 字，不落盘
         prev = _post("/board/api/action", {"action": "preview_clean_titles", "nick": "家长小天地"}, mtok)
-        check(prev["ok"] and prev["changed_count"] == 1
-              and prev["items"][0]["new"] == "孩子写作业磨蹭 #家庭教育"
+        check(prev["ok"] and prev.get("is_edu") is True and prev["changed_count"] == 1
+              and prev["items"][0]["new"] == "孩子写作业磨蹭"
+              and "#" not in prev["items"][0]["new"] and len(prev["items"][0]["new"]) <= 44
               and v_f.is_file(),
-              f"预览整理标题准确且未落盘 -> {prev.get('items')}")
+              f"教育号预览整理标题自动去掉全部 #话题 且未落盘 -> {prev.get('items')}")
 
         # 3. 确认改名：视频 + 同名 .png + 同名封面文件夹 全部同步改名
         new_stem = prev["items"][0]["new"]
@@ -13941,17 +13943,70 @@ def test_board_title_processing_and_wecom_login_fix(tmp: Path):
               and (ed_dir / raw_stem / "图片修改需求 (1).png").is_file(),
               f"撤销改名后视频与封面夹完整还原 -> {un_res}")
 
-        # 5. 批量统一换话题 + 再次撤销
-        bt_res = _post("/board/api/action", {"action": "batch_set_topic", "nick": "家长小天地", "tag": "亲子教育"}, mtok)
-        check(bt_res["ok"] and bt_res["renamed"] == 1
-              and (ed_dir / "孩子写作业磨蹭 #亲子教育.mp4").is_file()
-              and (ed_dir / "孩子写作业磨蹭 #亲子教育" / "图片修改需求 (1).png").is_file(),
-              f"批量统一换话题同步清杂并改封面夹 -> {bt_res}")
-        _post("/board/api/action", {"action": "undo_title_rename", "nick": "家长小天地"}, mtok)
-        check(v_f.is_file(), "批量换话题后撤销成功")
+        # 5. 教育号禁止批量换话题；接口号（组长操作 CSGO）批量换话题 + 撤销照常可用
+        bt_edu = _post("/board/api/action", {"action": "batch_set_topic", "nick": "家长小天地", "tag": "亲子教育"}, mtok)
+        check((not bt_edu["ok"]) and "不能带" in bt_edu.get("err", ""), f"教育号批量加话题被规范拦截 -> {bt_edu}")
+        ltok = _post("/board/api/login", {"pin": "9999"})["token"]
+        bt_api = _post("/board/api/action", {"action": "batch_set_topic", "nick": "CSGO战神君", "tag": "CSGO"}, ltok)
+        check(bt_api["ok"] and bt_api["renamed"] == 1 and (cs_dir / "别人号视频#CSGO.mp4").is_file(),
+              f"接口号批量统一换话题正常 -> {bt_api}")
+        _post("/board/api/action", {"action": "undo_title_rename", "nick": "CSGO战神君"}, ltok)
+        check(cs_v.is_file(), "接口号批量换话题后撤销成功")
     finally:
         srv.stop()
         rec.close()
+
+    # 5b. 教育号超 44 字标题自动精简 + 教育直发「不多做一步，也不少做一步」
+    from qe import edu_direct, folders as F, titleclean as TC, wmstore
+    long_edu = "一年级孩子每天晚上写作业磨磨蹭蹭拖拉到半夜十一点，家长气得血压飙升不知道怎么办，班主任教你三招轻松搞定磨蹭坏习惯 #家庭教育 #小学生"
+    cleaned_edu, edu_rsns = TC.clean_edu_title(long_edu)
+    check(len(cleaned_edu) <= 44 and "#" not in cleaned_edu and "去掉#话题" in edu_rsns and any("44" in r for r in edu_rsns),
+          f"超长教育号标题自动去话题并控在 44 字以内 -> len={len(cleaned_edu)}, title={cleaned_edu!r}, rsns={edu_rsns}")
+
+    v_done_p = tmp / "edu_done.mp4"
+    v_todo_p = tmp / "edu_todo.mp4"
+    v_done_p.write_bytes(b"a" * 2048)
+    v_todo_p.write_bytes(b"b" * 2048)
+    cov_p = tmp / "edu_cov.png"
+    _img(cov_p, 720, 1280)
+    # Video A：成员已经全部做好（已竖屏 + 片尾已干净 + 标题合规）
+    wmstore.OUTRO.put(str(v_done_p), {"hits": []})
+    va = F.Video(path=str(v_done_p), title="一年级写作业磨蹭三招搞定", account="家长小天地", employee="", date=md, png=str(cov_p))
+    va.cover, va.plan = str(cov_p), {}
+    # Video B：成员漏做了（横屏 + 片尾未查且命中 + 标题超44字带话题）
+    vb = F.Video(path=str(v_todo_p), title=long_edu, account="家长小天地", employee="", date=md, png=str(cov_p))
+    vb.cover, vb.plan = str(cov_p), {}
+
+    vert_hits, ouchk_hits, oucut_hits, pub_titles = [], [], [], {}
+
+    class _DummyPg:
+        def close(self):
+            pass
+
+    res_ed = edu_direct.run_batch(
+        "家长小天地", [va, vb], mode="publish", max_workers=1, st=st,
+        deps={
+            "auto_prep": True,
+            "skip_reload_adjust": True,
+            "shorten_fn": lambda s, ml: TC.truncate_title(s, ml),
+            "find_target_fn": lambda acc: {"_standalone": True},
+            "open_page_fn": lambda t: _DummyPg(),
+            "probe_fn": lambda p: ({"w": 1080, "h": 1920, "dur": 30.0} if p == str(v_done_p) else {"w": 1920, "h": 1080, "dur": 40.0}),
+            "vertical_fn": lambda p, ff, **_k: (vert_hits.append(p), (p, ""))[1],
+            "outro_check_fn": lambda p, ff, d, ai: (ouchk_hits.append(p), {"hits": [{"start": 32.0, "kind": "求关注"}]})[1],
+            "outro_cut_fn": lambda p, st_s, ff: (oucut_hits.append((p, st_s)), (p, "", st_s))[1],
+            "upload_video_fn": lambda p: "VID_TEST",
+            "upload_covers_fn": lambda pg, crops, ih: {"main": "https://a/m", "v34": "https://a/34", "w235": "https://a/235", "square": "https://a/sq"},
+            "submit_fn": lambda pg, payload, mode="publish": (pub_titles.setdefault(payload["articles"][0]["title"], payload["articles"][0]["title"]), "AID_OK")[1],
+        },
+    )
+    check(all(ok for _v, ok, _a, _vid in res_ed)
+          and vert_hits == [str(v_todo_p)]
+          and ouchk_hits == [str(v_todo_p)]
+          and oucut_hits == [(str(v_todo_p), 32.0)]
+          and "一年级写作业磨蹭三招搞定" in pub_titles
+          and all(("#" not in t and len(t) <= 44) for t in pub_titles),
+          f"教育直发不多做一步也不少做一步：已做完的零重复，漏做的全自动补齐 -> vert={len(vert_hits)}, ouchk={len(ouchk_hits)}, oucut={oucut_hits}, titles={list(pub_titles)}")
 
     # 6. 企业微信表真实格式校验：YYYY/M/D（如 2026/12/28）、游研社↔游研社M、B79误填A80仍认动漫总发布量、右边界不崩
     check(WS._date_matches("2026/12/28", "2026-12-28", "12月28日")

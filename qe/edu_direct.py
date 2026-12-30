@@ -579,6 +579,7 @@ def run_batch(
     on_one: Callable[[Any, bool, str, str], None] | None = None,
     log: Callable[[str], None] = lambda m: None,
     stopped: Callable[[], bool] = lambda: False,
+    st=None,
     deps: dict | None = None,
 ) -> list[tuple[Any, bool, str, str]]:
     """极速直发/存草稿一批教育号视频（高考模式 + 纯正网页 Vup 多线程分片 + 大文件优先排前）：
@@ -599,6 +600,19 @@ def run_batch(
     probe_fn = deps.get("probe_fn", vertical.probe)
     crop_fn = deps.get("crop_fn", crop_four_covers)
     upload_video_fn = deps.get("upload_video_fn")
+    auto_prep = bool(st is not None or deps.get("auto_prep"))
+    ff = str(deps.get("ffmpeg_path") or (vertical.ffmpeg_path() if auto_prep else "") or "")
+    pwords = st.get("api_platform_words") if st is not None else None
+    text_ai = None
+    vis_ai = None
+    if st is not None:
+        from . import aiconf
+        text_ai = aiconf.text(st, str(st.get("topic_model") or "qwen-plus"))
+        vis_ai = aiconf.vision(st)
+    if deps.get("text_ai") is not None:
+        text_ai = deps["text_ai"]
+    if deps.get("vis_ai") is not None:
+        vis_ai = deps["vis_ai"]
 
     unmin_fn = deps.get("unminimize_fn")
     if unmin_fn is None:
@@ -676,8 +690,116 @@ def run_batch(
         t0 = time.perf_counter()
         vid = ""
         try:
-            # 1) 先本地检查 & 裁 4 张封面（0.1s；没无字封面直接拦，绝不浪费带宽传视频）
+            # 0) 同步成员在看板里刚保存的 封面调整.json（含 9:16 自动联动的 3:4 与 1:1）
+            if auto_prep and not deps.get("skip_reload_adjust"):
+                try:
+                    from .adjust import Adjustments
+                    adj_now = Adjustments()
+                    if getattr(v, "cover", "") and os.path.isfile(v.cover):
+                        man_m = adj_now.manual(v.path, v.cover, v.title)
+                        if man_m:
+                            pl = dict(getattr(v, "plan", None) or {})
+                            pl["manual"] = man_m
+                            v.plan = pl
+                    if getattr(v, "vcover", "") and os.path.isfile(v.vcover):
+                        man_v = adj_now.manual(v.path, v.vcover, v.title)
+                        if man_v:
+                            vpl = dict(getattr(v, "vplan", None) or {})
+                            vpl["manual"] = man_v
+                            v.vplan = vpl
+                except Exception:
+                    pass
+
+            # 1) 探测画幅并自动补齐漏做步骤（不多做一步、也不少做一步：已竖屏跳过、已查/已剪片尾跳过）
             info = probe_fn(v.path)
+            if auto_prep and info.get("w") and info.get("h"):
+                from . import dimcache, outrocheck, wmstore, worker_hub
+                w0, h0 = int(info["w"]), int(info["h"])
+                dur_f = float(info.get("dur") or 0.0)
+                whub = deps.get("worker_hub") or worker_hub.active_hub()
+
+                # 1a) 若仍是横屏/偏方，自动补转标准竖屏（已竖屏则直接跳过）
+                if vertical.is_landscape(info) or vertical.is_squarish(info):
+                    vert_fn = deps.get("vertical_fn")
+                    cq = vertical.clamp_cq(st.get("vertical_cq", vertical.DEFAULT_CQ)) if st is not None else vertical.DEFAULT_CQ
+                    new_vp = ""
+                    if vert_fn is not None:
+                        new_vp, _orig = vert_fn(v.path, ff, stop=stopped, keep_orig=False, cq=cq)
+                    else:
+                        if whub is not None:
+                            wid = whub.pick_worker(account, "vertical", st)
+                            if wid:
+                                try:
+                                    new_vp, _orig = whub.run_vertical(
+                                        st, v.path, account=account, title=v.title,
+                                        keep_orig=False, cq=cq, worker_id=wid,
+                                    )
+                                except Exception:
+                                    new_vp = ""
+                        if not new_vp and ff:
+                            new_vp, _orig = vertical.to_vertical(v.path, ff, stop=stopped, keep_orig=False, cq=cq)
+                    if new_vp and os.path.isfile(new_vp):
+                        v.path = new_vp
+                        dimcache.put(new_vp, 1080, 1920, dur=dur_f)
+                        dimcache.save()
+                        info = dict(info, w=1080, h=1920)
+                        log(f"  ↻ 补转标准竖屏（{w0}×{h0} → 1080×1920）：《{v.title[:24]}》")
+
+                # 1b) 片尾求关注：已查干净或已剪直接跳过；未查先查，命中则自动补剪（原片备份进 结尾原片/）
+                if st is None or st.get("outro_check", True):
+                    ou = wmstore.OUTRO.get(v.path)
+                    ou_chk_fn = deps.get("outro_check_fn")
+                    if ou is None and (ou_chk_fn is not None or (vis_ai is not None and getattr(vis_ai, "key", "") and ff)):
+                        try:
+                            if ou_chk_fn is not None:
+                                ou = ou_chk_fn(v.path, ff, dur_f or 1.0, vis_ai)
+                            else:
+                                pre_o = None
+                                if whub is not None:
+                                    wid = whub.pick_worker(account, "extract_frames", st)
+                                    if wid:
+                                        try:
+                                            _d_o, pre_o = whub.run_extract_frames(
+                                                st, v.path, mode="outro", dur=dur_f or 1.0,
+                                                account=account, title=v.title, worker_id=wid,
+                                            )
+                                        except Exception:
+                                            pre_o = None
+                                ou = outrocheck.check(v.path, ff, dur_f or 1.0, vis_ai, pre_frames=pre_o)
+                            if ou is not None:
+                                wmstore.OUTRO.put(v.path, ou)
+                        except Exception:
+                            ou = None
+                    if ou is not None and wmstore.blocks(ou):
+                        h_ou = outrocheck.hit_info(ou) or {}
+                        start_s = float(h_ou.get("start") or 0.0)
+                        if start_s > 0.5:
+                            cut_fn = deps.get("outro_cut_fn")
+                            new_cp = ""
+                            new_dur = start_s
+                            if cut_fn is not None:
+                                new_cp, _bk, new_dur = cut_fn(v.path, start_s, ff)
+                            else:
+                                if whub is not None:
+                                    wid = whub.pick_worker(account, "cut_outro", st)
+                                    if wid:
+                                        try:
+                                            new_cp, _bk, new_dur = whub.run_cut_outro(
+                                                st, v.path, start=start_s, account=account, title=v.title, worker_id=wid,
+                                            )
+                                        except Exception:
+                                            new_cp = ""
+                                if not new_cp and ff:
+                                    new_cp, _bk, new_dur = outrocheck.cut(v.path, start_s, ff)
+                            if new_cp and os.path.isfile(new_cp):
+                                v.path = new_cp
+                                wmstore.OUTRO.put(new_cp, {"hits": [], "cut_from": start_s})
+                                dur_f = float(new_dur or start_s)
+                                info = dict(info, dur=dur_f)
+                                dimcache.put(new_cp, int(info.get("w") or 1080), int(info.get("h") or 1920), dur=dur_f)
+                                dimcache.save()
+                                log(f"  ✂ 补剪片尾求关注（从 {start_s:.1f}s 处剪，原片已留底）：《{v.title[:24]}》")
+
             is_horiz = bool(info.get("w") and info.get("h") and info["w"] > info["h"])
             dur_s = int(round(float(info.get("dur") or 0)))
             dur_hms = f"{dur_s // 3600:02d}:{(dur_s % 3600) // 60:02d}:{dur_s % 60:02d}"
@@ -699,8 +821,19 @@ def run_batch(
             if stopped() or tripped.is_set():
                 raise DirectStop()
 
-            # 3) 进罐头已登录页面并发传 4 张图 + 提交（cdp_lock 保证单页面 CDP 串行，耗时约 1~2 秒）
-            send_title = titleclean.clean(v.title) or v.title
+            # 3) 教育号标题规范补齐：已达标（无乱码/无 #话题/无外站词/≤44字）直接原样发出，否则自动整理
+            if titleclean.edu_title_problems(v.title, words=pwords):
+                send_title, _edu_rsns = titleclean.clean_edu_title(
+                    v.title,
+                    ai=text_ai,
+                    words=pwords,
+                    rewrite_fn=deps.get("rewrite_platform_fn"),
+                    shorten_fn=deps.get("shorten_fn"),
+                )
+                if send_title != v.title:
+                    log(f"  ✨ 补齐教育标题规范：《{v.title[:24]}》→《{send_title[:24]}》")
+            else:
+                send_title = v.title
             with cdp_lock:
                 if stopped() or tripped.is_set():
                     raise DirectStop()
