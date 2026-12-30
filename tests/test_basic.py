@@ -6432,6 +6432,8 @@ def test_unsure_check(tmp: Path):
     omapi.Client = C
     try:
         tab = T.ApiTab(st, rec, lambda m: None)
+        repub_batches = []
+        tab._spawn_unsure_republish = lambda by_acc: repub_batches.append({k: [v.title for v in vs] for k, vs in by_acc.items()})
         tab.set_day(md)
         _wait(app, lambda: not tab.busy() and len(tab.videos) == 2)
         tab.check_unsure(force=True)
@@ -6443,9 +6445,10 @@ def test_unsure_check(tmp: Path):
               f"查到了:记成已发,发布时间 / 文章编号用企鹅号上的 -> {tuple(got)}")
         i2 = next(k for k, v in enumerate(tab.videos) if v.title == "没发上的")
         i1 = next(k for k, v in enumerate(tab.videos) if v.title == "发上了的")
-        check(rec.conn.execute("SELECT status FROM posts WHERE id=?", (ids["没发上的"],)).fetchone()[0] == "结果不明"
-              and "多半没发上" in tab._status_text(i2)[0] and tab.state.get(i1) == "已发",
-              f"查不到、发出去 20 分钟了:不自动改,只提示「多半没发上」(用户选的 B)-> {tab._status_text(i2)[0]}")
+        st2 = rec.conn.execute("SELECT status FROM posts WHERE id=?", (ids["没发上的"],)).fetchone()[0]
+        check(st2 == "没发成" and tab.state.get(i1) == "已发" and tab.state.get(i2) == "没发成"
+              and repub_batches == [{"CSGO战神君": ["没发上的"]}],
+              f"查不到、发出去 20 分钟了:自动解锁成没发成并安排重新发一次 -> status={st2}, repub={repub_batches}")
     finally:
         omapi.Client = real
 
@@ -13858,6 +13861,45 @@ def test_board_anomalies_and_inplace_cover(tmp: Path):
         bv = LB.board_version()
         check(bv and f"'{bv}'" in html_body and l_st.get("board_ver") == bv and "no-store" in cc_hdr,
               f"看板页注入版本号且禁止缓存，服务端更新后自动刷新 -> ver={bv}, cc={cc_hdr}")
+
+        # 6. 重名左右对比 + 归档原片定位（同文件判 same、不同时长判 likely_diff，归档原片可直接流式播放）
+        arc_dir = base_dir / "arc_dup"
+        arc_dir.mkdir()
+        same_bytes = b"SAME_MP4_PAYLOAD_" * 400
+        old_same = arc_dir / "完全一样的重名片.mp4"
+        old_same.write_bytes(same_bytes)
+        new_same = base_dir / "cur_same" / "完全一样的重名片.mp4"
+        new_same.parent.mkdir()
+        new_same.write_bytes(same_bytes)
+        rid_s = rec.api_begin(F.Video(path=str(old_same), title="完全一样的重名片", account="CSGO战神君", employee="", date="12.1"))
+        rec.api_finish(rid_s, "已发", "article_id=DUP_S1")
+        rec.mark_moved(rid_s, str(old_same))
+
+        old_diff = arc_dir / "撞标题的不同片.mp4"
+        old_diff.write_bytes(b"OLD_DIFF_" * 300)
+        new_diff = base_dir / "cur_same" / "撞标题的不同片.mp4"
+        new_diff.write_bytes(b"NEW_DIFF_" * 600)
+        from qe import dimcache as _dc
+        _dc.put(str(old_diff), 1080, 1920, dur=25.0)
+        _dc.put(str(new_diff), 1080, 1920, dur=48.0)
+        rid_d = rec.api_begin(F.Video(path=str(old_diff), title="撞标题的不同片", account="CSGO战神君", employee="", date="12.1"))
+        rec.api_finish(rid_d, "已发", "article_id=DUP_D1")
+        rec.mark_moved(rid_d, str(old_diff))
+
+        vid_s = LB._vid_id(str(new_same))
+        vid_d = LB._vid_id(str(new_diff))
+        with LB._LOCK:
+            LB._MEDIA_MAP[vid_s] = {"path": str(new_same), "account": "CSGO战神君", "title": "完全一样的重名片", "dur": 30.0, "shot": "", "kind": "dup", "day_iso": day_iso}
+            LB._MEDIA_MAP[vid_d] = {"path": str(new_diff), "account": "CSGO战神君", "title": "撞标题的不同片", "dur": 48.0, "shot": "", "kind": "dup", "day_iso": day_iso}
+
+        cmp_s = _post("/board/api/action", {"action": "get_dup_compare", "id": vid_s}, ltok)
+        cmp_d = _post("/board/api/action", {"action": "get_dup_compare", "id": vid_d}, ltok)
+        with urllib.request.urlopen(urllib.request.Request(f"{base}/board/api/media?id={cmp_s['matched']['id']}", headers={"X-Board-Token": ltok}), timeout=5) as rm:
+            old_stream_ok = (rm.status == 200 and rm.read() == same_bytes)
+        check(cmp_s["ok"] and cmp_s["verdict"] == "same" and cmp_s["matched"]["exists"] and old_stream_ok,
+              f"同文件内容重名精准判 same 并可流式播放归档原片 -> verdict={cmp_s.get('verdict')}, path={cmp_s['matched'].get('path')}")
+        check(cmp_d["ok"] and cmp_d["verdict"] == "likely_diff" and cmp_d["matched"]["folder"] == str(arc_dir),
+              f"不同时长撞标题判 likely_diff 并返回归档文件夹路径 -> verdict={cmp_d.get('verdict')}, folder={cmp_d['matched'].get('folder')}")
     finally:
         srv.stop()
         rec.close()

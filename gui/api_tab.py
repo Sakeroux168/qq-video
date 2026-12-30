@@ -254,7 +254,8 @@ class _DropTree(QTreeWidget):
 
 
 class ApiTab(QWidget):
-    _unsure_got = Signal(list)                    # 后台查「结果不明」的回来了:[(记录, 企鹅号上那篇 或 None, 出错原因)]
+    _unsure_got = Signal(list)                    # 后台查「结果不明」的回来了:[(记录, probe_status 结果 或 None, 出错原因)]
+    _unsure_repub_done = Signal(str)              # 后台自动重发某号结束:刷新该号状态与进度
     _cdup_ready = Signal(object, object)          # 后台算完内容指纹查重回主线程:(ckey, cdups)
     AUTO_UNSURE = True                            # 自动去企鹅号查「结果不明」(测试里关掉,免得拿假钥匙去调真接口)
     COVER_CHECK = True                            # 发之前看罐头里企鹅号登没登着(测试里关掉,免得连到这台电脑上真开着的罐头)
@@ -407,8 +408,10 @@ class ApiTab(QWidget):
         # 「结果不明」的自己去企鹅号查(用户 2026-10-26,选了 B):每分钟看一眼,到时候的去查
         self._unsure_last: dict[int, float] = {}         # 记录 id → 上次查的时间
         self._unsure_hint: dict[str, str] = {}           # pkey → 提示(「后台没找到,多半没发上」)
+        self._unsure_retries: dict[str, int] = {}        # pkey → 本次运行期间已自动重发次数（防新行重置计数）
         self._unsure_thread = None
         self._unsure_got.connect(self._unsure_apply)
+        self._unsure_repub_done.connect(lambda nk: self._refresh_accounts({nk}) if nk else None)
         self._unsure_timer = QTimer(self)
         self._unsure_timer.setInterval(60_000)
         self._unsure_timer.timeout.connect(lambda: self.check_unsure())
@@ -1636,7 +1639,7 @@ class ApiTab(QWidget):
             unsure = sum(1 for x in self.state.values() if x == "结果不明")
             if unsure:
                 self.say(f"⚠ 有 {unsure} 条「结果不明」(发布请求发出去了没收到回话,或者上次发到一半软件被关了)。"
-                         "软件这就去企鹅号查:查到了自动记成已发;查不到的会提示你,双击确认。确认之前软件不会再发它们。")
+                         "软件这就去企鹅号查：查到了自动记成已发；确认后台没发上的会自动解锁并重新发一次。")
                 if self.AUTO_UNSURE:
                     QTimer.singleShot(2000, lambda: self.check_unsure(force=True))
             missing = [n for n in apiacc.nicks() if n not in accs]
@@ -2566,6 +2569,8 @@ class ApiTab(QWidget):
         from PySide6.QtWidgets import QApplication
         QApplication.clipboard().setText(t)
 
+    AUTO_REPUBLISH_UNSURE = True                      # 2026-12-30: 查后台确认没发上时自动解锁并重发（同一条最多自动重发 2 次）
+
     def check_unsure(self, force: bool = False):
         """「结果不明 / 发布中」的去企鹅号查一下(后台线程,只读)。开始发 2 分钟以后才查;15 分钟以内每 3 分钟一次,
         之后每 15 分钟一次,超过一天的只在 force(打开 / 刷新)时查。正在发布的时候不查(不跟发布抢)。"""
@@ -2600,7 +2605,8 @@ class ApiTab(QWidget):
                 try:
                     a = accs[r["account"]]
                     cl = omapi.Client(a["client_id"], apiacc.unseal(a["secret"]))
-                    out.append((r, unsure.find(cl, r), ""))
+                    res = unsure.probe_status(cl, r, nick=r["account"], now=now)
+                    out.append((r, res, ""))
                 except Exception as e:
                     out.append((r, None, str(e)[:80]))
             self._unsure_got.emit(out)
@@ -2609,35 +2615,145 @@ class ApiTab(QWidget):
         self._unsure_thread = threading.Thread(target=run, daemon=True)
         self._unsure_thread.start()
 
+    def _spawn_unsure_republish(self, by_acc: dict[str, list]):
+        """把查后台确认没发上的视频按账号丢给全自动引擎静默重发，并同步点亮 AI 助手看板。"""
+        import threading
+        from qe import aplog, autopilot as AP
+        day_iso = bj_now().strftime("%Y-%m-%d")
+        win = self.window() if hasattr(self, "window") else None
+        hub = getattr(win, "assistant_hub", None) if win is not None else None
+        for nick, vs in by_acc.items():
+            if not vs:
+                continue
+            aplog.write("结果不明自动重发", f"后台查无这 {len(vs)} 条视频，已自动解锁并开始重发", level="INFO", account=nick, day_iso=day_iso)
+            if hub is not None and hasattr(hub, "notify_external_start"):
+                try:
+                    hub.notify_external_start(nick, len(vs))
+                except Exception:
+                    pass
+
+            def _go(nk=nick, vlist=list(vs)):
+                rep, err_s = None, ""
+                try:
+                    rep = AP.run(self.st, self.rec, day=day_iso, accounts=[nk], explicit_videos=vlist)
+                except Exception as e:
+                    err_s = str(e)
+                    aplog.write("结果不明自动重发", f"自动重发异常：{e}", level="ERROR", account=nk, day_iso=day_iso)
+                finally:
+                    if hub is not None and hasattr(hub, "notify_external_done"):
+                        try:
+                            hub.notify_external_done(nk, rep, err_s)
+                        except Exception:
+                            pass
+                    try:
+                        self._unsure_repub_done.emit(nk)
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_go, daemon=True, name=f"unsure_repub_{nick}").start()
+
     def _unsure_apply(self, out: list):
-        """查回来了:找到的记成已发;一直找不到的提示「多半没发上」(不自动改,用户选的 B)。"""
-        from qe import unsure
+        """查回来了：
+        - 后台查到（已发布/加工中/审核中/定时）：自动记成已发并归档，绝不重发；
+        - 后台确认没有（网页实时满3分钟 / 接口同步满5分钟 / 满15分钟）：自动解锁并重新发一次（同一条最多自动重发 2 次）。"""
+        from qe import aplog, unsure
         now = bj_now().replace(tzinfo=None)
+        md_now = f"{now.month}.{now.day}"
         by_key = {pkey(v.path): i for i, v in enumerate(self.videos)}
-        found = missing = 0
-        for r, a, err in out:
+        accs_map = {a["nick"]: a for a in apiacc.load()}
+        found = missing = requeued = 0
+        to_republish: dict[str, list[apisrc.ApiVideo]] = {}
+
+        for r, res, err in out:
+            if err or not isinstance(res, dict):
+                continue
             k = pkey(r["path"])
-            if a is not None:
-                vid = str((a.get("article_video_info") or {}).get("vid") or "")
-                self.rec.resolve_found(r["id"], str(a.get("article_pub_time") or ""), str(a.get("article_id") or ""), vid)
+            outcome = str(res.get("outcome") or "")
+            if outcome == "found_on":
+                self.rec.resolve_found(
+                    r["id"],
+                    str(res.get("pub_time") or ""),
+                    str(res.get("aid") or ""),
+                    str(res.get("vid") or ""),
+                )
                 self._unsure_hint.pop(k, None)
                 found += 1
+                path = str(r.get("path") or "")
+                acc_obj = accs_map.get(str(r.get("account") or ""))
+                if path and os.path.isfile(path) and acc_obj:
+                    try:
+                        new_p = apisrc.move_published(path, apisrc.archive_dir(self.st, "", acc_obj))
+                        if hasattr(self.rec, "mark_moved"):
+                            self.rec.mark_moved(int(r["id"]), new_p)
+                    except OSError:
+                        pass
                 i = by_key.get(k)
                 if i is not None:
                     self.state[i] = "已发"
                     self._fill(i)
-                self.say(f"「{r['title'][:30]}」软件去企鹅号查到了:发出去了({str(a.get('article_pub_time') or '')[5:16]}),记成已发")
-            elif not err and unsure.elapsed_min(r, now) >= unsure.WAIT_MIN:
+                lbl = str(res.get("flag_label") or "已发布")
+                self.say(f"「{r['title'][:30]}」软件去企鹅号查到了({lbl} {str(res.get('pub_time') or '')[5:16]}),已记成已发")
+            elif outcome == "found_rejected":
+                why = str(res.get("flag_label") or res.get("flag") or "未通过")
+                msg = f"后台显示「{why}」，不自动重发"
                 if k not in self._unsure_hint:
                     missing += 1
-                    self.say(f"「{r['title'][:30]}」发出去 {int(unsure.elapsed_min(r, now))} 分钟了,企鹅号后台还没有这条,"
-                             "多半没发上 —— 双击它确认「没发出去」就能再发")
-                self._unsure_hint[k] = "软件去企鹅号查过,后台一直没有这条,多半没发上"
-                self.rec.note_once(r["id"], unsure.MISSING_NOTE)
+                    self.say(f"「{str(r.get('title') or '')[:30]}」{msg}")
+                self._unsure_hint[k] = msg
+                self.rec.note_once(r["id"], f"({msg})")
                 i = by_key.get(k)
                 if i is not None:
                     self._fill(i)
-        if found or missing:
+            elif outcome == "confirmed_missing":
+                path = str(r.get("path") or "")
+                nick = str(r.get("account") or "")
+                title = str(r.get("title") or "")
+                tried = max(
+                    str(r.get("note") or "").count(unsure.AUTO_RETRY_TAG),
+                    self._unsure_retries.get(k, 0),
+                )
+                age_m = unsure.elapsed_min(r, now)
+                can_auto = (
+                    self.AUTO_REPUBLISH_UNSURE
+                    and tried < 2
+                    and age_m <= 24 * 60
+                    and bool(path and os.path.isfile(path))
+                )
+                if can_auto:
+                    try:
+                        self.rec.resolve_unsure(path, sent=False, note_tag=unsure.AUTO_RETRY_TAG)
+                    except TypeError:
+                        self.rec.resolve_unsure(path, sent=False)
+                    self._unsure_retries[k] = tried + 1
+                    self._unsure_hint.pop(k, None)
+                    requeued += 1
+                    i = by_key.get(k)
+                    if i is not None:
+                        self.state[i] = "没发成"
+                        self._fill(i)
+                    v_obj = apisrc.ApiVideo(
+                        path=path,
+                        title=os.path.splitext(os.path.basename(path))[0] or title,
+                        account=nick,
+                        date=str(r.get("date") or md_now),
+                        folder=os.path.dirname(path),
+                    )
+                    to_republish.setdefault(nick, []).append(v_obj)
+                    self.say(f"「{title[:30]}」后台确认没发上，已自动解锁并安排重新发布")
+                    aplog.write("结果不明复查", f"后台确认没发上，已自动解锁重发：《{title}》", level="INFO", account=nick)
+                else:
+                    if k not in self._unsure_hint:
+                        missing += 1
+                        tip_why = f"已自动重发 {tried} 次仍结果不明" if tried >= 2 else f"发出去 {int(age_m)} 分钟了,企鹅号后台还没有这条"
+                        self.say(f"「{title[:30]}」{tip_why},多半没发上 —— 双击它确认「没发出去」就能再发")
+                    self._unsure_hint[k] = "软件去企鹅号查过,后台一直没有这条,多半没发上"
+                    self.rec.note_once(r["id"], unsure.MISSING_NOTE)
+                    i = by_key.get(k)
+                    if i is not None:
+                        self._fill(i)
+        if to_republish:
+            self._spawn_unsure_republish(to_republish)
+        if found or missing or requeued:
             self._update_scope()
 
     def resolve_unsure(self, i: int, sent: bool):

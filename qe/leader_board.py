@@ -726,10 +726,13 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
                 })
 
         primary = v_issues[0] if v_issues else None
+        dup_peer = batch_seen.get(folders.norm_name(v.title), "")
+        if dup_peer and os.path.normcase(dup_peer) == os.path.normcase(v.path):
+            dup_peer = ""
         new_media[vid] = {
             "path": v.path, "account": nick, "title": v.title, "dur": dur_f,
             "shot": (primary["shot"] if primary else ""), "kind": (primary["kind"] if primary else ""),
-            "day_iso": day_iso,
+            "day_iso": day_iso, "dup_peer_path": dup_peer,
         }
         badge_str = " / ".join(dict.fromkeys(x["badge"] for x in v_issues)) if v_issues else ""
         t_dirty, _t_rsns = _title_needs_clean(v.title, pwords)
@@ -975,10 +978,13 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
         else:
             cover_miss_cnt += 1
         primary = v_issues[0] if v_issues else None
+        dup_peer = batch_seen.get(folders.norm_name(v.title), "")
+        if dup_peer and os.path.normcase(dup_peer) == os.path.normcase(v.path):
+            dup_peer = ""
         new_media[vid] = {
             "path": v.path, "account": nick, "title": v.title, "dur": dur_f,
             "shot": (primary["shot"] if primary else ""), "kind": (primary["kind"] if primary else ""),
-            "day_iso": day_iso, "is_edu": True,
+            "day_iso": day_iso, "is_edu": True, "dup_peer_path": dup_peer,
             "png": cm.get("png", ""), "vpng": cm.get("vpng", ""), "jpg": cm.get("jpg", ""),
         }
         badge_str = " / ".join(dict.fromkeys(x["badge"] for x in v_issues)) if v_issues else ""
@@ -1619,6 +1625,16 @@ def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> di
         if role != "leader" and nick not in set((auth or {}).get("accounts") or []):
             return {"ok": False, "err": f"当前口令无权查看「{nick}」的封面"}
         return get_cover_info(vid_id)
+
+    if action == "get_dup_compare":
+        vid_id = str(body.get("id") or "").strip()
+        ent = get_media_entry(vid_id)
+        if not ent:
+            return {"ok": False, "err": "找不到这条视频，请刷新重试"}
+        nick = ent["account"]
+        if role != "leader" and nick not in set((auth or {}).get("accounts") or []):
+            return {"ok": False, "err": f"当前口令无权查看「{nick}」的重复对比"}
+        return get_dup_compare(st, rec, vid_id)
 
     if action == "save_cover_box":
         vid_id = str(body.get("id") or "").strip()
@@ -3544,6 +3560,178 @@ def undo_title_rename(st, rec, nick: str, day_iso: str, actor: str) -> dict[str,
     return {"ok": True, "restored": ok_f, "failed": bad_f, "skipped": skip_v, "msg": f"已撤销「{batch.get('label','上次改名')}」，恢复 {ok_f} 个文件/封面{extra}"}
 
 
+# ---------------- 重名视频左右对比与归档原片定位 ----------------
+
+def _fmt_size(n: int) -> str:
+    if n <= 0:
+        return ""
+    if n >= 1024 * 1024 * 1024:
+        return f"{n / (1024 ** 3):.2f} GB"
+    if n >= 1024 * 1024:
+        return f"{n / (1024 ** 2):.1f} MB"
+    return f"{max(1, n // 1024)} KB"
+
+
+def _quick_file_fp(path: str) -> str:
+    """毫秒级抽头尾 256KB + 文件大小算指纹，精确判断两条视频是不是完全同一个文件。"""
+    try:
+        sz = os.path.getsize(path)
+        if sz <= 0:
+            return ""
+        h = hashlib.sha256()
+        h.update(str(sz).encode("ascii"))
+        with open(path, "rb") as f:
+            h.update(f.read(256 * 1024))
+            if sz > 256 * 1024:
+                f.seek(max(0, sz - 256 * 1024))
+                h.update(f.read(256 * 1024))
+        return h.hexdigest()[:24]
+    except OSError:
+        return ""
+
+
+def _read_video_meta(path: str, fallback_dur: float = 0.0) -> tuple[bool, int, float]:
+    exists = bool(path and os.path.isfile(path))
+    if not exists:
+        return False, 0, float(fallback_dur or 0.0)
+    try:
+        sz = int(os.path.getsize(path))
+    except OSError:
+        sz = 0
+    dur = dimcache.get_dur(path)
+    if dur is None or float(dur or 0.0) <= 0.0:
+        fd = _fast_mp4_dur(path)
+        if fd is not None and fd > 0:
+            dur = fd
+    return True, sz, round(float(dur or fallback_dur or 0.0), 1)
+
+
+def get_dup_compare(st, rec, vid_id: str) -> dict[str, Any]:
+    """定位重名视频对应的「之前发过的那条」或「同批另一条」，返回左右对比所需的播放 ID、时长、大小、路径与判定提示。"""
+    ent = get_media_entry(vid_id)
+    if not ent:
+        return {"ok": False, "err": "找不到这条视频，请刷新看板重试"}
+    nick = str(ent.get("account") or "")
+    cur_path = str(ent.get("path") or "")
+    cur_title = str(ent.get("title") or "")
+    cur_ok, cur_sz, cur_dur = _read_video_meta(cur_path, float(ent.get("dur") or 0.0))
+
+    dup_kind = ""
+    old_path = ""
+    old_title = ""
+    old_time = ""
+    old_date = ""
+
+    # 1) 先查历史已发记录里同账号同规范标题的最近一条
+    nk_t = folders.norm_name(cur_title)
+    best_row = None
+    if rec is not None and nk_t:
+        try:
+            cands = [
+                r for r in (rec.rows(account=nick) or [])
+                if r.get("status") == "已发" and folders.norm_name(str(r.get("title") or "")) == nk_t
+            ]
+            if cands:
+                cands.sort(key=lambda r: (str(r.get("published_at") or ""), int(r.get("id") or 0)), reverse=True)
+                best_row = cands[0]
+        except Exception:
+            best_row = None
+
+    if best_row is not None:
+        dup_kind = "sent"
+        old_title = str(best_row.get("title") or cur_title)
+        old_time = str(best_row.get("published_at") or "")[:16]
+        old_date = str(best_row.get("date") or "")
+        try:
+            loc = redo.locate(st, best_row)
+        except Exception:
+            loc = ""
+        if loc and os.path.isfile(loc):
+            old_path = loc
+        else:
+            raw_p = str(best_row.get("path") or "")
+            if raw_p and os.path.isfile(raw_p) and os.path.normcase(raw_p) != os.path.normcase(cur_path):
+                old_path = raw_p
+            else:
+                old_path = str(loc or best_row.get("moved_pkey") or raw_p or "")
+    else:
+        # 2) 同批重名：今天文件夹里的另一条同名视频
+        peer_p = str(ent.get("dup_peer_path") or "")
+        if peer_p and os.path.normcase(peer_p) != os.path.normcase(cur_path):
+            dup_kind = "batch"
+            old_path = peer_p
+            old_title = os.path.splitext(os.path.basename(peer_p))[0]
+            old_time = "今天同批另一条"
+
+    old_ok, old_sz, old_dur = _read_video_meta(old_path)
+    old_id = ""
+    if old_ok:
+        old_id = _vid_id(old_path)
+        with _LOCK:
+            _MEDIA_MAP[old_id] = {
+                "path": old_path, "account": nick, "title": old_title, "dur": old_dur,
+                "shot": "", "kind": "dup_ref", "day_iso": str(ent.get("day_iso") or ""),
+            }
+
+    # 计算两者的快速内容判定提示
+    verdict = "check"
+    tone = "warn"
+    hint = "请左右播放或看截帧对比画面，确认到底是不是同一条视频"
+    if not dup_kind:
+        verdict = "not_found"
+        tone = ""
+        hint = "暂未找到对应的重复历史记录，建议刷新看板后再看"
+    elif not old_ok:
+        verdict = "missing_old"
+        tone = ""
+        hint = f"已找到之前发过的记录（{old_time or old_date}），但归档原片已不在盘里，无法直接播放对比"
+    else:
+        fp_cur = _quick_file_fp(cur_path) if cur_ok else ""
+        fp_old = _quick_file_fp(old_path) if old_ok else ""
+        if fp_cur and fp_old and fp_cur == fp_old:
+            verdict = "same"
+            tone = "bad"
+            hint = "文件内容完全一模一样，确认就是同一条重复视频，建议直接点「移走不发」"
+        elif cur_dur > 0 and old_dur > 0 and abs(cur_dur - old_dur) >= 2.0:
+            diff_s = abs(cur_dur - old_dur)
+            verdict = "likely_diff"
+            tone = "ok"
+            hint = f"两条视频时长相差 {diff_s:.1f} 秒，大概率只是撞了标题、内容不同，看一眼确认后可点「改个标题发」"
+        elif cur_dur > 0 and old_dur > 0 and abs(cur_dur - old_dur) <= 1.0:
+            verdict = "likely_same"
+            tone = "warn"
+            hint = "两条视频时长几乎一致，很可能是同一条（或重新转过竖屏），请点「同步播放对比」确认画面"
+
+    return {
+        "ok": True,
+        "account": nick,
+        "dup_kind": dup_kind,
+        "verdict": verdict,
+        "tone": tone,
+        "hint": hint,
+        "current": {
+            "id": vid_id,
+            "title": cur_title,
+            "path": cur_path,
+            "folder": os.path.dirname(cur_path) if cur_path else "",
+            "exists": cur_ok,
+            "dur": cur_dur,
+            "size": _fmt_size(cur_sz),
+        },
+        "matched": {
+            "id": old_id,
+            "title": old_title,
+            "path": old_path,
+            "folder": os.path.dirname(old_path) if old_path else "",
+            "exists": old_ok,
+            "dur": old_dur,
+            "size": _fmt_size(old_sz),
+            "time": old_time,
+            "date": old_date,
+        },
+    }
+
+
 # ---------------- 截帧与 MP4 预览流 ----------------
 
 def get_shot_bytes(vid_id: str) -> bytes | None:
@@ -3813,6 +4001,19 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 .title-old{font-size:12px;color:var(--mu);text-decoration:line-through;word-break:break-all}
 .title-in{width:100%;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--tx);font-size:13px;font-weight:600}
 .title-in:focus{border-color:var(--acc);outline:none}
+/* 重名左右对比弹窗 */
+.dlg-dup{width:960px}
+.dup-verdict{padding:9px 12px;border-radius:10px;font-size:13px;font-weight:600;margin:8px 0;background:var(--card2);border:1px solid var(--line)}
+.dup-verdict.bad{background:var(--bad-bg);border-color:var(--bad);color:var(--bad)}
+.dup-verdict.warn{background:var(--warn-bg);border-color:var(--warn);color:var(--warn)}
+.dup-verdict.ok{background:var(--ok-bg);border-color:var(--ok);color:var(--ok)}
+.dup-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:8px 0}
+@media(max-width:740px){.dup-grid{grid-template-columns:1fr}}
+.dup-col{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.dup-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dup-media{background:#000;border-radius:9px;overflow:hidden;display:flex;align-items:center;justify-content:center;min-height:220px;max-height:42vh}
+.dup-media video,.dup-media img{max-width:100%;max-height:42vh;display:block}
+.dup-path{font-size:11px;color:var(--mu);background:var(--card);border:1px solid var(--line);border-radius:7px;padding:5px 8px;word-break:break-all;display:flex;align-items:center;gap:6px}
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#111827;color:#fff;padding:9px 18px;border-radius:999px;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.35);z-index:99;opacity:0;pointer-events:none;transition:opacity .25s}
 .toast.show{opacity:1}
 </style>
@@ -3969,6 +4170,17 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
   </div>
 </dialog>
 
+<dialog id="dupCmpDlg" class="dlg-dup">
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <strong id="dupCmpTitle" style="font-size:15px;flex:1">重名视频对比</strong>
+    <button class="btn-sm" id="btnDupSyncPlay" hidden onclick="syncPlayDup()">▶ 同步播放对比</button>
+    <button class="btn-sm" id="btnDupMode" onclick="toggleDupMediaMode()">切换看截帧</button>
+  </div>
+  <div class="dup-verdict" id="dupVerdict">正在定位并比对重复视频…</div>
+  <div class="dup-grid" id="dupGrid"></div>
+  <div class="dlg-row" id="dupActs"></div>
+</dialog>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -4086,7 +4298,7 @@ async function doLogin(){
 }
 
 function anyModalOpen(){
-  return !!($('prevDlg')?.open || $('trimDlg')?.open || $('covDlg')?.open || $('anomImgDlg')?.open || $('titleDlg')?.open);
+  return !!($('prevDlg')?.open || $('trimDlg')?.open || $('covDlg')?.open || $('anomImgDlg')?.open || $('titleDlg')?.open || $('dupCmpDlg')?.open);
 }
 
 function maybeAutoReload(){
@@ -4387,6 +4599,7 @@ function render(){
     if(a.issues && a.issues.length){
       const rows = a.issues.map(it=>{
         const bPrev = it.can_preview ? `<button class="btn-sm" onclick="openPreview('${it.id}','vid')">▶ 看预览</button>` : '';
+        const bDupCmp = it.can_rename ? `<button class="btn-warn" onclick="openDupCompare('${it.id}')">⚖ 对比原视频</button>` : '';
         const bShot = it.has_shot ? `<button class="btn-sm" onclick="openPreview('${it.id}','shot')">🖼 截帧</button>` : '';
         const bCut = it.seek_end ? `<button class="btn-sm" onclick="cutOutroOne('${it.id}','${esc(it.title)}')">✂ 剪片尾</button>` : '';
         const bOk = (it.can_approve && !it.can_rename)
@@ -4405,7 +4618,7 @@ function render(){
             ${dEl}
           </div>
           <div class="issue-desc">${esc(it.desc)}</div>
-          <div class="issue-acts">${bPrev}${bShot}${bCut}${bOk}${bTrash}${bForceDup}</div>
+          <div class="issue-acts">${bDupCmp}${bPrev}${bShot}${bCut}${bOk}${bTrash}${bForceDup}</div>
         </div>`;
       }).join('');
       issueHtml = `<div class="issue-box">
@@ -4833,6 +5046,98 @@ function closePreview(){
   $('prevDlg').close();
 }
 
+/* ---------------- 重名视频左右对比弹窗 ---------------- */
+let DUP_CTX = null, DUP_MODE = 'vid';
+async function openDupCompare(id){
+  DUP_CTX = {id, data: null};
+  DUP_MODE = 'vid';
+  $('dupCmpTitle').textContent = '⚖ 重名视频对比';
+  $('dupVerdict').className = 'dup-verdict';
+  $('dupVerdict').textContent = '⏳ 正在定位历史/同批重复视频并比对时长与内容…';
+  $('btnDupSyncPlay').hidden = true;
+  $('btnDupMode').textContent = '切换看截帧';
+  $('dupGrid').innerHTML = '';
+  $('dupActs').innerHTML = `<button class="btn" onclick="closeDupCompare()">关闭</button>`;
+  $('dupCmpDlg').showModal();
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'get_dup_compare',id,day_iso:STATE?.day_iso})});
+  if(!j.ok){
+    $('dupVerdict').className = 'dup-verdict bad';
+    $('dupVerdict').textContent = '⚠ ' + (j.err || '定位失败');
+    return;
+  }
+  DUP_CTX.data = j;
+  $('dupCmpTitle').textContent = `⚖ 重名对比 · ${j.account}`;
+  $('dupVerdict').className = 'dup-verdict ' + (j.tone || '');
+  $('dupVerdict').textContent = j.hint || '';
+  renderDupGrid();
+  $('dupActs').innerHTML = `
+    <button class="btn-danger" onclick="dupDoTrash('${id}')">确认重复 · 移走不发</button>
+    <button class="btn-primary" onclick="dupDoRename('${id}')">不是同一条 · 改个标题发</button>
+    <button class="btn-link" onclick="dupDoForce('${id}')">仍按原名放行</button>
+    <div class="spacer"></div>
+    <button class="btn" onclick="closeDupCompare()">关闭</button>`;
+}
+function renderDupGrid(){
+  const j = DUP_CTX?.data; if(!j) return;
+  const tokQ = TOKEN ? '&tok=' + encodeURIComponent(TOKEN) : '';
+  const bothVid = !!(j.current?.exists && j.matched?.exists && DUP_MODE === 'vid');
+  $('btnDupSyncPlay').hidden = !bothVid;
+  $('btnDupMode').textContent = DUP_MODE === 'vid' ? '切换看截帧' : '切换看视频';
+
+  const makeCol = (side, label, pillCls, info) => {
+    const durTxt = fmtDur(info?.dur);
+    const meta = [durTxt ? `时长 ${durTxt}` : '', info?.size || '', info?.time ? `发于 ${info.time}` : ''].filter(Boolean).join(' · ');
+    let media = `<div style="color:var(--mu);font-size:12px;padding:24px;text-align:center">原片文件不在盘里，无法直接播放</div>`;
+    if(info?.exists && info?.id){
+      if(DUP_MODE === 'vid'){
+        media = `<video id="dupVid_${side}" controls playsinline src="/board/api/media?id=${info.id}${tokQ}"></video>`;
+      } else {
+        media = `<img src="/board/api/shot?id=${info.id}${tokQ}" alt="截帧">`;
+      }
+    }
+    const pTxt = info?.path || '';
+    const pathBar = pTxt ? `<div class="dup-path">
+      <span style="flex:1">${esc(pTxt)}</span>
+      <button class="btn-sm" onclick="copyDupPath('${side}')">📍 复制位置</button>
+    </div>` : '';
+    return `<div class="dup-col">
+      <div class="dup-head">
+        <span class="pill ${pillCls}">${label}</span>
+        <span style="font-size:12px;color:var(--mu)">${esc(meta)}</span>
+      </div>
+      <div style="font-size:13px;font-weight:600;word-break:break-all">${esc(info?.title || '')}</div>
+      <div class="dup-media">${media}</div>
+      ${pathBar}
+    </div>`;
+  };
+
+  const rightLbl = j.dup_kind === 'batch' ? '同批另一条视频' : '之前发过的原视频';
+  $('dupGrid').innerHTML = makeCol('L', '今天待发视频', 'acc', j.current) + makeCol('R', rightLbl, 'warn', j.matched);
+}
+function copyDupPath(side){
+  const j = DUP_CTX?.data; if(!j) return;
+  const info = side === 'L' ? j.current : j.matched;
+  const p = (info && (info.folder || info.path)) || '';
+  if(p) copyText(p, '已复制所在文件夹路径，粘贴进资源管理器地址栏即可定位');
+}
+function toggleDupMediaMode(){
+  DUP_MODE = (DUP_MODE === 'vid') ? 'shot' : 'vid';
+  renderDupGrid();
+}
+function syncPlayDup(){
+  const vl = $('dupVid_L'), vr = $('dupVid_R');
+  if(!vl || !vr) return;
+  try{ vl.currentTime = 0; vr.currentTime = 0; vl.play(); vr.play(); }catch(e){}
+}
+function closeDupCompare(){
+  $('dupGrid').innerHTML = '';
+  DUP_CTX = null;
+  $('dupCmpDlg').close();
+}
+async function dupDoTrash(id){ closeDupCompare(); await trashItem(id); }
+async function dupDoRename(id){ closeDupCompare(); await renameItem(id); }
+async function dupDoForce(id){ closeDupCompare(); await approveItem(id, true); }
+
 /* ---------------- 自由区间剪辑弹窗（从哪开始剪到哪） ---------------- */
 let TRIM_CTX = null;
 function fmtTimeDec(sec){
@@ -5209,9 +5514,10 @@ $('tabShot').onclick = ()=>showPrevTab('shot');
 $('btnSeekEnd').onclick = ()=>{const v=$('prevVid'); if(v && v.duration>8) v.currentTime=Math.max(0,v.duration-8);};
 $('prevDlg').addEventListener('cancel', ()=>{$('prevMedia').innerHTML='';});
 $('trimDlg').addEventListener('cancel', ()=>{$('trimMedia').innerHTML=''; TRIM_CTX=null;});
-['prevDlg','trimDlg','covDlg','anomImgDlg','titleDlg'].forEach(id=>{
+['prevDlg','trimDlg','covDlg','anomImgDlg','titleDlg','dupCmpDlg'].forEach(id=>{
   $(id)?.addEventListener('close', ()=>setTimeout(maybeAutoReload, 150));
 });
+$('dupCmpDlg').addEventListener('cancel', ()=>{$('dupGrid').innerHTML=''; DUP_CTX=null;});
 $('trimStart').addEventListener('change', ()=>{if(TRIM_CTX){TRIM_CTX.start=parseTimeDec($('trimStart').value, TRIM_CTX.start); updateTrimUI();}});
 $('trimEnd').addEventListener('change', ()=>{if(TRIM_CTX){TRIM_CTX.end=parseTimeDec($('trimEnd').value, TRIM_CTX.end); updateTrimUI();}});
 
