@@ -51,10 +51,80 @@ def czgt_windows() -> list[int]:
     return out
 
 
+def dismiss_update_modal() -> int:
+    """防止创作罐头 1.8.5 后台悄悄弹出「软件更新 1.8.7」模态子窗（标题 Header，经常藏在最小化坐标 -32000,-32000）
+    把主窗口 EnableWindow 锁死导致整个罐头冻住点不动。
+    仅当检测到罐头主窗被禁点（IsWindowEnabled=False）且 CDP 确认存在 pages/update/index.html 更新窗时，
+    直接发 WM_CLOSE 关掉该更新弹窗（绝不点「下次启动更新 / 立即更新」）并恢复主窗可点。"""
+    if sys.platform != "win32" or os.environ.get("QE_NO_WINFIX"):
+        return 0
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    mains = czgt_windows()
+    if not mains:
+        return 0
+    disabled_mains = [h for h in mains if not u.IsWindowEnabled(h)]
+    if not disabled_mains:
+        return 0
+    # 进一步用 CDP 二次确认确实是 pages/update/index.html 更新弹窗，绝不误关登录窗或文件选择框
+    has_update_page = False
+    try:
+        from . import cdp
+        for pt in cdp.find_ports():
+            for t in cdp.targets(pt):
+                if "pages/update/index.html" in str(t.get("url") or ""):
+                    has_update_page = True
+                    break
+            if has_update_page:
+                break
+    except Exception:
+        has_update_page = False
+    if not has_update_page:
+        return 0
+
+    pids = set()
+    for mh in disabled_mains:
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(mh, ctypes.byref(pid))
+        if pid.value:
+            pids.add(int(pid.value))
+
+    hdr_hwnds: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(hwnd, _lp):
+        if int(hwnd) in disabled_mains or not u.IsWindowVisible(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if int(pid.value) not in pids:
+            return True
+        buf = ctypes.create_unicode_buffer(128)
+        u.GetWindowTextW(hwnd, buf, 128)
+        if buf.value.strip() == "Header":
+            hdr_hwnds.append(int(hwnd))
+        return True
+
+    u.EnumWindows(cb, 0)
+    WM_CLOSE = 0x0010
+    closed = 0
+    for h in hdr_hwnds:
+        u.PostMessageW(h, WM_CLOSE, 0, 0)
+        closed += 1
+    if closed:
+        import time
+        time.sleep(0.25)
+        for mh in disabled_mains:
+            if not u.IsWindowEnabled(mh):
+                u.EnableWindow(mh, True)
+    return closed
+
+
 def unminimize() -> int:
-    """罐头被最小化了:恢复成普通窗口(不抢焦点),放到最后面。返回恢复了几个窗口(没最小化 = 0)。"""
+    """罐头被最小化了:恢复成普通窗口(不抢焦点),放到最后面。顺手清掉锁死主窗的隐藏更新弹窗。返回恢复了几个窗口。"""
     if sys.platform != "win32" or os.environ.get("QE_NO_WINFIX"):     # 跑测试时不动真罐头的窗口
         return 0
+    dismiss_update_modal()
     u = ctypes.windll.user32
     n = 0
     for hwnd in czgt_windows():
@@ -66,9 +136,10 @@ def unminimize() -> int:
 
 
 def bring_to_front() -> int:
-    """把创作罐头窗口提到最前面(双击坏封面去罐头里搜视频时调用)。"""
+    """把创作罐头窗口提到最前面(双击坏封面去罐头里搜视频时调用)。顺手解除更新弹窗冻住。"""
     if sys.platform != "win32" or os.environ.get("QE_NO_WINFIX"):
         return 0
+    dismiss_update_modal()
     u = ctypes.windll.user32
     n = 0
     for hwnd in czgt_windows():

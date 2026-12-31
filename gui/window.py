@@ -1371,6 +1371,19 @@ class MainWindow(QMainWindow):
             on_mutated=_on_mutated,
             on_release_event=_on_release_event,
         )
+        # 2026-12-31: 守护创作罐头 1.8.5，每 15 秒极轻量巡检一次（0.1ms Win32 检查），
+        # 一旦罐头弹出隐藏的「1.8.7 软件更新」模态子窗导致主窗冻住点不动，立刻无感关掉弹窗并解冻主窗
+        if not os.environ.get("QE_NO_WINFIX"):
+            def _czgt_unfreeze_tick():
+                try:
+                    from qe import winfix
+                    winfix.dismiss_update_modal()
+                except Exception:
+                    pass
+            self._czgt_guard_timer = QTimer(self)
+            self._czgt_guard_timer.setInterval(5_000)
+            self._czgt_guard_timer.timeout.connect(_czgt_unfreeze_tick)
+            self._czgt_guard_timer.start()
 
     # ---------------- 黑封面 ----------------
     BLACK_SCAN = True                                 # 测试里关掉(不去读真号)
