@@ -1465,16 +1465,39 @@ class MainWindow(QMainWindow):
 
     # ---------------- 日期 / 员工 / 视频 ----------------
     def _load_dates(self):
+        from concurrent.futures import ThreadPoolExecutor
         root = self.st["material_root"]
         self.lab_root.setText(f"素材在 {root}")
         self.lab_root.setToolTip(root)
         from gui.widgets import fill_dates, newest_first
-        dates = newest_first(F.all_dates(self.st))      # 审查 15:和 16 个号页一样,最新的在上面(影视号文件夹里的日期也算)
-        empty = {d for d in dates if not self._date_has_files(root, d)}
+        from qe.folders import day_of
+        raw_dates = list(F.all_dates(self.st))
+        have_days = {day_of(d) for d in raw_dates}
+        now = bj_now()
+        # 始终把今天 / 明天 / 后天放进下拉顶部（方便节假日提前准备视频与定时）
+        extra_future: set[str] = set()
+        for off in (0, 1, 2):
+            dt = now + timedelta(days=off)
+            md_f = f"{dt.month}.{dt.day}"
+            if md_f not in have_days:
+                raw_dates.append(md_f)
+                have_days.add(md_f)
+                extra_future.add(md_f)
+        dates = newest_first(raw_dates)                 # 审查 15:和 16 个号页一样,最新的在上面(支持跨年 1.2/1.1 在 12.31 上方)
+        check_list = [d for d in dates if d not in extra_future]
+        empty = set(extra_future)
+        if len(check_list) > 2:
+            with ThreadPoolExecutor(max_workers=min(8, len(check_list))) as ex:
+                for d, ok in zip(check_list, ex.map(lambda x: self._date_has_files(root, x), check_list)):
+                    if not ok:
+                        empty.add(d)
+        else:
+            for d in check_list:
+                if not self._date_has_files(root, d):
+                    empty.add(d)
         cur = self.c_date.currentData()
         if not cur:                                     # 刚打开:今天的文件夹有东西就选今天(试用 2026-10-21:每次都停在「选一天」)
-            from qe.folders import day_of
-            today = f"{bj_now().month}.{bj_now().day}"
+            today = f"{now.month}.{now.day}"
             cur = next((d for d in dates if day_of(d) == today and d not in empty), "") or self.st.get("last_date", "")
         fill_dates(self.c_date, dates, cur, "(选一天)", empty=empty)
         if not dates:
@@ -2275,15 +2298,43 @@ class MainWindow(QMainWindow):
 
     # ---------- 打开文件所在位置 ----------
     @staticmethod
+    def _find_arke_exe() -> str:
+        """检测电脑是否安装了 Arke（Rust 开源高速文件管理器）。"""
+        import shutil
+        p = shutil.which("arke")
+        if p and os.path.isfile(p):
+            return p
+        la = os.environ.get("LOCALAPPDATA", "")
+        up = os.environ.get("USERPROFILE", "")
+        pf = os.environ.get("ProgramFiles", "")
+        for cand in (
+            os.path.join(la, "Programs", "Arke", "arke.exe"),
+            os.path.join(la, "Arke", "arke.exe"),
+            os.path.join(up, "scoop", "apps", "arke", "current", "arke.exe"),
+            os.path.join(pf, "Arke", "arke.exe"),
+        ):
+            if cand and os.path.isfile(cand):
+                return cand
+        return ""
+
+    @staticmethod
     def reveal(path: str) -> bool:
-        """在资源管理器里打开 path 所在的文件夹并选中它(path 是文件夹就直接打开)。"""
+        """在文件管理器里打开 path 所在的文件夹(已安装 Arke 时文件夹优先用 Arke 秒开，选中单个文件仍走资源管理器高亮定位)。"""
         import subprocess
         if not path or not os.path.exists(path):
             return False
-        if os.path.isdir(path):
-            os.startfile(path)
+        norm = os.path.normpath(path)
+        if os.path.isdir(norm):
+            arke = MainWindow._find_arke_exe()
+            if arke:
+                try:
+                    subprocess.Popen([arke, norm])
+                    return True
+                except OSError:
+                    pass
+            os.startfile(norm)
         else:
-            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            subprocess.Popen(["explorer", "/select,", norm])
         return True
 
     def open_selected(self, what: str = "video"):

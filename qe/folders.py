@@ -11,6 +11,7 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import date as _date, timedelta as _timedelta
 
 VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".avi", ".mkv", ".flv", ".wmv")
 _DATE_RE = re.compile(r"^(\d{1,2})[.\-_月](\d{1,2})日?$")
@@ -42,17 +43,44 @@ class Video:
     dur: float | None = None   # 视频时长(秒,DimWorker / dimcache 填)
 
 
+def md_sort_date(d: str, ref: _date | None = None) -> _date | None:
+    """把「1.1」「12.31」「1.2（元旦）」按离 ref（默认北京时间今天）最近的公历日期解析，解决跨年排序问题：
+    2026-12-31 时 1.1 → 2027-01-01、1.2 → 2027-01-02（排在 12.31 上面）；2027-01-01 时 12.31 → 2026-12-31（排在下面）。"""
+    k = day_of(d or "")
+    if not k:
+        return None
+    m, day = (int(x) for x in k.split("."))
+    if not (1 <= m <= 12 and 1 <= day <= 31):
+        return None
+    if ref is None:
+        from .config import bj_now
+        ref = bj_now().date()
+    best: _date | None = None
+    best_diff = 99999
+    for yr in (ref.year - 1, ref.year, ref.year + 1):
+        try:
+            cand = _date(yr, m, day)
+        except ValueError:
+            continue
+        diff = abs((cand - ref).days)
+        if diff < best_diff:
+            best_diff = diff
+            best = cand
+    return best
+
+
 def list_dates(root: str) -> list[str]:
-    """素材根目录下的日期文件夹(按日期排,新的在后)。"""
+    """素材根目录下的日期文件夹(按日期排,新的在后;支持跨年 12.31 → 1.1)。用 scandir 减少共享盘往返。"""
     try:
-        names = [n for n in os.listdir(root) if os.path.isdir(os.path.join(root, n))]
+        with os.scandir(root) as it:
+            names = [e.name for e in it if e.is_dir()]
     except OSError:
         return []
 
     def key(n):
-        m = _DATE_RE.match(n.strip())
-        return (0, int(m.group(1)), int(m.group(2))) if m else (1, 0, 0)
-    return sorted(names, key=lambda n: (key(n), n))
+        sd = md_sort_date(n.strip()) if _DATE_RE.match(n.strip()) else None
+        return (0, sd.toordinal(), n) if sd is not None else (1, 0, n)
+    return sorted(names, key=key)
 
 
 def month_of(date: str) -> str:
@@ -231,7 +259,11 @@ def all_dates(st) -> list[str]:
     today = today_md()
     if today not in have and (tops or any(_film_flat(d) for d in films)):
         dates.append(today)
-    return sorted(dates, key=lambda n: ((0, int(day_of(n).split(".")[0]), int(day_of(n).split(".")[1])) if day_of(n) else (1, 0, 0), n))
+
+    def _k(n: str):
+        sd = md_sort_date(n)
+        return (0, sd.toordinal(), n) if sd is not None else (1, 0, n)
+    return sorted(dates, key=_k)
 
 
 def account_dirs(root: str, date: str, st) -> dict[str, list[str]]:

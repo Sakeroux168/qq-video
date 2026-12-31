@@ -1475,33 +1475,36 @@ class ApiTab(QWidget):
             self._busy_ui()
         if any(not j.quiet for j in self.running_jobs()):
             return
+        from datetime import timedelta
         from gui.widgets import fill_dates, newest_first
         ds = apisrc.dates(self.roots(), self.known())
         has = set(ds) | {k for k, v in (self.st.get("api_picked") or {}).items() if v}
-        today = f"{bj_now().month}.{bj_now().day}"
+        now = bj_now()
+        today = f"{now.month}.{now.day}"
         tomorrow = plan.tomorrow_folder()
+        dat = now + timedelta(days=2)
+        day_after = f"{dat.month}.{dat.day}"
         # 刚打开:今天的文件夹在就选今天(试用的人早上打开都停在昨天);没有才回到上次选的那天
         cur = self.day() or (today if today in has else str(self.st.get("api_last_date") or ""))
         self._prev = self._leftover(ds, has, today)
-        for x in list((self.st.get("api_picked") or {}).keys()) + [today, tomorrow]:   # 手选过文件夹的日子、今天、明天:没有日期文件夹也能选(方便提前给明天设定时)
+        # 手选过文件夹的日子、今天、明天、后天:没有日期文件夹也能选(方便节假日提前处理与定时)
+        for x in list((self.st.get("api_picked") or {}).keys()) + [today, tomorrow, day_after]:
             if x and x not in ds:
                 ds.append(x)
-        # 和教育号页一样:最新的在上面、今天/明天标出来、没日期文件夹的灰掉(审查 15)
+        # 和教育号页一样:最新的在上面(支持跨年 1.2/1.1 在 12.31 上方)、今天/明天/后天标出来、没日期文件夹的灰掉
         fill_dates(self.c_date, newest_first(ds), cur, empty={d for d in ds if d not in has})
         self.load()
 
     def _leftover(self, ds, has, today) -> tuple[str, int] | None:
-        """今天之前最近的那天还剩几条没发(文件夹里还在、记录里不是已发的)。没有 / 读不了 = None。"""
-        from qe.folders import day_of
-
-        def k(d):
-            x = day_of(d)
-            return (int(x.split(".")[0]), int(x.split(".")[1])) if x else (0, 0)
-        t = k(today)
-        older = [d for d in ds if d in has and (0, 0) < k(d) < t]
+        """今天之前最近的那天还剩几条没发(文件夹里还在、记录里不是已发的;支持跨年 1.1 认出 12.31)。没有 / 读不了 = None。"""
+        from qe.folders import md_sort_date
+        t = md_sort_date(today)
+        if t is None:
+            return None
+        older = [d for d in ds if d in has and (sd := md_sort_date(d)) is not None and sd < t]
         if not older:
             return None
-        d = max(older, key=k)
+        d = max(older, key=lambda x: md_sort_date(x))
         try:
             vs = apisrc.videos(self.roots(), d, self.known(), (self.st.get("api_picked") or {}).get(d))
         except OSError:

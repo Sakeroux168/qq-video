@@ -76,11 +76,17 @@ def fill_dates(combo, dates: list[str], cur: str = "", blank: str = "", empty=()
     today = f"{now.month}.{now.day}"
     tmr = now + timedelta(days=1)
     tomorrow = f"{tmr.month}.{tmr.day}"
+    dat = now + timedelta(days=2)
+    day_after = f"{dat.month}.{dat.day}"
     combo.blockSignals(True)
     combo.clear()
     combo.addItem(blank, "")
     for d in dates:
-        tags = (["今天"] if day_of(d) == today else ["明天"] if day_of(d) == tomorrow else []) + (["没视频"] if d in empty else [])
+        kd = day_of(d)
+        tags = (
+            (["今天"] if kd == today else ["明天"] if kd == tomorrow else ["后天"] if kd == day_after else [])
+            + (["没视频"] if d in empty else [])
+        )
         combo.addItem(d + (f"({' · '.join(tags)})" if tags else ""), d)
         if d in empty:
             i = combo.count() - 1
@@ -91,13 +97,13 @@ def fill_dates(combo, dates: list[str], cur: str = "", blank: str = "", empty=()
     combo.blockSignals(False)
 
 
-def newest_first(dates: list[str]) -> list[str]:
-    """日期文件夹按 月.日 从新到旧(「10.14（101）」这种改过名的也按开头算);认不出日期的放最后。"""
-    from qe.folders import day_of
+def newest_first(dates: list[str], ref=None) -> list[str]:
+    """日期文件夹按真实时间从新到旧(支持跨年:2026-12-31 时 1.2/1.1 排在 12.31 上面);认不出日期的放最后。"""
+    from qe.folders import md_sort_date
 
     def key(d):
-        k = day_of(d)
-        return (0, -int(k.split(".")[0]), -int(k.split(".")[1]), d) if k else (1, 0, 0, d)
+        sd = md_sort_date(d, ref=ref)
+        return (0, -sd.toordinal(), d) if sd is not None else (1, 0, d)
     return sorted(dates, key=key)
 
 

@@ -10,6 +10,7 @@
 """
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 # 只认「10.15」「10.15(20)」「10.15（20）」「10.14（星期三）」「11.22未改比例」「12.17未改」「11.22（20）未改比例」「11.20(20）（未改比例）」「12.7 可发」「12.7（可发）」:
@@ -134,19 +135,19 @@ def account_folder_list(roots, known=None) -> dict[str, list[str]]:
                     by_prefix.setdefault(sn, nk)
         except Exception:
             by_folder, by_prefix = {}, {}
-    for root in roots or []:
+    def _scan_root(root: str) -> list[tuple[str, str]]:
+        hits: list[tuple[str, str]] = []
         try:
-            names = sorted(os.listdir(root))
+            with os.scandir(root) as it:
+                entries = sorted((e for e in it if e.is_dir()), key=lambda e: e.name)
         except OSError:
-            continue
-        for n in names:
-            p = os.path.join(root, n)
-            if not os.path.isdir(p):
-                continue
+            return hits
+        for e in entries:
+            n, p = e.name, e.path
             nick = nick_of_folder(n)
             ns = n.strip()
             if known is not None and ns in by_folder and nick not in known:
-                out.setdefault(by_folder[ns], []).append(p)
+                hits.append((by_folder[ns], p))
                 continue
             if known is not None:
                 if nick not in known:
@@ -158,32 +159,59 @@ def account_folder_list(roots, known=None) -> dict[str, list[str]]:
                     if pref in by_prefix:
                         nick = by_prefix[pref]
                 if nick in known:
-                    out.setdefault(nick, []).append(p)
+                    hits.append((nick, p))
             elif "--" in n or any(date_key(x) for x in _subdirs(p)):
-                out.setdefault(nick, []).append(p)
+                hits.append((nick, p))
+        return hits
+
+    root_list = list(roots or [])
+    if len(root_list) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(root_list))) as ex:
+            chunks = list(ex.map(_scan_root, root_list))
+    else:
+        chunks = [_scan_root(r) for r in root_list]
+    for hits in chunks:
+        for nk, p in hits:
+            out.setdefault(nk, []).append(p)
     return out
 
 
 def _subdirs(p: str) -> list[str]:
+    """用 os.scandir 一次取回子目录名（避免对 SMB 共享盘逐条再发 isdir 网络往返）。"""
     try:
-        return [x for x in os.listdir(p) if os.path.isdir(os.path.join(p, x))]
+        with os.scandir(p) as it:
+            return [e.name for e in it if e.is_dir()]
     except OSError:
         return []
 
 
 def dates(roots, known=None) -> list[str]:
-    """所有号的日期文件夹合起来有哪些日子(按日子排)。"""
-    ds = set()
-    for folder in (f for fs in account_folder_list(roots, known).values() for f in fs):
-        for x in _subdirs(folder):
-            k = date_key(x)
-            if k:
-                ds.add(k)
-    return sorted(ds, key=lambda d: tuple(int(x) for x in d.split(".")))
+    """所有号的日期文件夹合起来有哪些日子(并行 scandir 提速 + 支持跨年按真实时间排)。"""
+    from .folders import md_sort_date
+    folders = [f for fs in account_folder_list(roots, known).values() for f in fs]
+    ds: set[str] = set()
+    if len(folders) > 1:
+        with ThreadPoolExecutor(max_workers=min(12, len(folders))) as ex:
+            for subs in ex.map(_subdirs, folders):
+                for x in subs:
+                    k = date_key(x)
+                    if k:
+                        ds.add(k)
+    else:
+        for folder in folders:
+            for x in _subdirs(folder):
+                k = date_key(x)
+                if k:
+                    ds.add(k)
+
+    def _dkey(d: str):
+        sd = md_sort_date(d)
+        return (0, sd.toordinal(), d) if sd is not None else (1, 0, d)
+    return sorted(ds, key=_dkey)
 
 
 def videos(roots, date: str, known=None, picked=None) -> list[ApiVideo]:
-    """这一天每个号要发的视频(号的文件夹下,日期开头是这一天的那些文件夹里的视频;不往更深里找)。
+    """这一天每个号要发的视频(并发 scandir 扫描各号目录，大幅减少共享盘卡顿)。
     picked = {号: 文件夹}:手动给号选了文件夹的(像旧软件的「选择」),这个号就只发那个文件夹里的,不自动找。
     2026-12-24:查「今天」时，若同事懒得建日期夹直接把新视频散放在账号根目录（近 48 小时内入盘），一并自动认出来。"""
     import time
@@ -192,59 +220,82 @@ def videos(roots, date: str, known=None, picked=None) -> list[ApiVideo]:
     now_bj = bj_now()
     today_md = f"{now_bj.month}.{now_bj.day}"
     now_ts = time.time()
-    out = []
-    for nick, folders in account_folder_list(roots, known).items():
+
+    def _scan_acc(item: tuple[str, list[str]]) -> list[ApiVideo]:
+        nick, folders = item
         if nick in picked:
-            continue
+            return []
+        acc_out: list[ApiVideo] = []
         for folder in folders:
             for x in sorted(_subdirs(folder)):
                 if date_key(x) == date:
-                    out += _videos_in(os.path.join(folder, x), nick, date)
+                    acc_out += _videos_in(os.path.join(folder, x), nick, date)
             if date == today_md:
                 for v in _videos_in(folder, nick, date):
                     try:
                         st_v = os.stat(v.path)
                         vt = max(float(st_v.st_mtime or 0.0), float(st_v.st_ctime or 0.0))
                         if -6 * 3600 <= (now_ts - vt) <= 48 * 3600:
-                            out.append(v)
+                            acc_out.append(v)
                     except OSError:
                         pass
-    for nick, d in picked.items():
-        out += _videos_in(d, nick, date)
+        return acc_out
+
+    acc_items = list(account_folder_list(roots, known).items())
+    out: list[ApiVideo] = []
+    if len(acc_items) > 1:
+        with ThreadPoolExecutor(max_workers=min(12, len(acc_items))) as ex:
+            for chunk in ex.map(_scan_acc, acc_items):
+                out.extend(chunk)
+    else:
+        for item in acc_items:
+            out.extend(_scan_acc(item))
+
+    if len(picked) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(picked))) as ex:
+            for chunk in ex.map(lambda kv: _videos_in(kv[1], kv[0], date), picked.items()):
+                out.extend(chunk)
+    else:
+        for nick, d in picked.items():
+            out += _videos_in(d, nick, date)
     return out
 
 
 def _videos_in(d: str, nick: str, date: str) -> list[ApiVideo]:
     from .vertical import VERT_DIR
     try:
-        names = sorted(os.listdir(d), key=natural_key)
+        with os.scandir(d) as it:
+            entries = list(it)
     except OSError:
         return []
     # 若同目录存在「竖屏」子文件夹，发视频时优先认「竖屏\」里的转好版，自动隐藏外面对应的横屏原片
     vmap: dict[str, tuple[str, str]] = {}      # stem.strip().casefold() -> (full_path, stem)
+    has_vert_sub = any(e.name == VERT_DIR and e.is_dir() for e in entries)
     vdir = os.path.join(d, VERT_DIR)
-    if os.path.basename(d.rstrip("\\/")) != VERT_DIR and os.path.isdir(vdir):
+    if has_vert_sub and os.path.basename(d.rstrip("\\/")) != VERT_DIR:
         try:
-            for vn in sorted(os.listdir(vdir), key=natural_key):
-                vstem, vext = os.path.splitext(vn)
-                vp = os.path.join(vdir, vn)
-                if vext.lower() in VIDEO_EXTS and not vn.startswith("_处理中_") and os.path.isfile(vp):
-                    vmap.setdefault(vstem.strip().casefold(), (vp, vstem))
+            with os.scandir(vdir) as vit:
+                ventries = sorted((ve for ve in vit if ve.is_file()), key=lambda ve: natural_key(ve.name))
+            for ve in ventries:
+                vstem, vext = os.path.splitext(ve.name)
+                if vext.lower() in VIDEO_EXTS and not ve.name.startswith("_处理中_"):
+                    vmap.setdefault(vstem.strip().casefold(), (ve.path, vstem))
         except OSError:
             pass
     out = []
     used_v: set[str] = set()
-    for n in names:
+    files = sorted((e for e in entries if e.is_file()), key=lambda e: natural_key(e.name))
+    for e in files:
+        n = e.name
         stem, ext = os.path.splitext(n)
-        full = os.path.join(d, n)
-        if ext.lower() in VIDEO_EXTS and not n.startswith("_处理中_") and os.path.isfile(full):
+        if ext.lower() in VIDEO_EXTS and not n.startswith("_处理中_"):
             k = stem.strip().casefold()
             if k in vmap:
                 vp, vstem = vmap[k]
                 used_v.add(k)
                 out.append(ApiVideo(path=vp, title=vstem, account=nick, date=date, folder=d))
             else:
-                out.append(ApiVideo(path=full, title=stem, account=nick, date=date, folder=d))
+                out.append(ApiVideo(path=e.path, title=stem, account=nick, date=date, folder=d))
     for k, (vp, vstem) in vmap.items():
         if k not in used_v:
             out.append(ApiVideo(path=vp, title=vstem, account=nick, date=date, folder=d))
