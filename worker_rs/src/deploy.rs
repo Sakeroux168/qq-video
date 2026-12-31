@@ -201,7 +201,7 @@ pub fn update(
     config: &Path,
     cfg: &Value,
 ) -> Result<()> {
-    if !installed(exe) || cfg["allow_ota"] != true {
+    if !installed(exe) || cfg["allow_ota"] == false {
         return Err("updates disabled".into());
     }
     let pin = s(cfg, "ota_sha256");

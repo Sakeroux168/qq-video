@@ -177,7 +177,7 @@ impl Master {
     ) -> Result<()> {
         let vert = int(&cfg, "max_vert", 3, 1, 5) as usize;
         let check = int(&cfg, "max_check", 4, 1, 8) as usize;
-        let can_update = ctx.prod && cfg["allow_ota"] == true && deploy::installed(exe);
+        let can_update = ctx.prod && cfg["allow_ota"] != false && deploy::installed(exe);
         let name = match s(&cfg, "name") {
             "" => &host,
             x => x,

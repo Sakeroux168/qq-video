@@ -164,14 +164,24 @@ def from_rel_path(rel_path: str, share_root: str) -> str:
     return full
 
 
-def _wait_smb_file(path: str, tries: int = 12, interval: float = 0.2) -> bool:
-    """等待子端写入 NAS 共享盘的新文件对主机可见：主动 listdir 刷新 Windows SMB 目录缓存，防误回退。"""
+def _wait_smb_file(path: str, tries: int = 32, interval: float = 0.25, timeout: float | None = None) -> bool:
+    """等待子端写入 NAS 共享盘的新文件对主机可见：
+    Windows SMB 默认有 5 秒目录/不存在缓存，且新建「竖屏」子目录时需要同时刷新上一级目录缓存；
+    默认最多等 8 秒（文件已可见时 0ms 立即返回），避免白白误回退本机重转。"""
     if not path:
         return False
+    if timeout is not None and interval > 0:
+        tries = max(1, int(round(float(timeout) / interval)))
     parent = os.path.dirname(path)
+    grandparent = os.path.dirname(parent) if parent else ""
     for _ in range(max(1, tries)):
         if os.path.isfile(path):
             return True
+        if grandparent and grandparent != parent:
+            try:
+                os.listdir(grandparent)
+            except OSError:
+                pass
         if parent:
             try:
                 os.listdir(parent)
