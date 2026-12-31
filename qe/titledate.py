@@ -19,6 +19,55 @@ _MD = re.compile(r"(?<![0-9A-Za-z.])(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?")
 _DOT = re.compile(r"(?<![0-9A-Za-z.:/vV])(\d{1,2})[./](\d{1,2})(?![0-9.%/倍版分级:])")
 _DAY = re.compile(r"(?<![0-9A-Za-z.月第])(\d{1,2})\s*[日号]")
 
+# 点号小数 / 版本号排除词（如「Kling 4.5 Preview」「GPT 4.5」「虚幻 5.4」「评分 9.8」「2.5D」「1.5万」）
+_VER_PREFIX_CN = (
+    "版本", "版", "本", "第", "评分", "均分", "豆瓣", "高达", "仅需", "只要", "耗时", "历时",
+    "长达", "重达", "胜率", "场均", "赛季", "内测", "公测", "更新至", "升级到", "升级至",
+    "可灵", "即梦", "豆包", "通义", "千问", "文心", "混元", "海螺", "生数", "星流", "虚幻",
+    "原神", "星铁", "绝区零", "鸣潮", "崩铁",
+)
+_VER_PREFIX_EN_EXACT = {
+    "gpt", "ue", "ai", "dlss", "fsr", "rtx", "gtx", "rx", "ios", "os", "ver", "v", "s",
+    "ep", "pt", "no", "ch", "lv", "patch", "beta", "alpha", "rc", "sdk", "api", "ui",
+    "cs", "gta", "civ", "fc", "hdr", "fps", "usb", "hdmi", "wifi", "bt",
+}
+_VER_BEFORE_EN = re.compile(r"([A-Za-z][A-Za-z0-9_-]*)\s*[-_]?\s*$")
+_VER_AFTER_EN = re.compile(
+    r"\s*(?:preview|pro|max|plus|ultra|mini|lite|turbo|flash|beta|alpha|rc|dev|final|"
+    r"patch|update|version|ver|build|edition|model|engine|d|k|w|g|hz|ghz|mhz|fps|ms|"
+    r"mm|cm|km|kg|ml|gb|mb|tb|kb|px)\b",
+    re.I,
+)
+_UNIT_AFTER_CN = (
+    "万", "亿", "千", "百", "元", "块", "折", "秒", "分", "小时", "米", "厘米", "公里",
+    "斤", "克", "千克", "吨", "度", "星", "颗", "次", "岁", "天", "年", "周", "个", "条",
+    "层", "楼", "寸", "尺", "匹", "升", "毫升", "瓦", "伏", "帧", "档", "段", "阶",
+)
+
+
+def _is_version_or_decimal(s: str, start: int, end: int, raw: str) -> bool:
+    """判断 X.Y 是否是软件/模型版本号或普通小数（不是日历日期）。"""
+    before = s[max(0, start - 16):start]
+    after = s[end:end + 20]
+    b_strip = before.rstrip()
+    if b_strip.endswith(_VER_PREFIX_CN):
+        return True
+    if "." not in raw:
+        return False
+    # 英文产品/模型名 + 空格 + X.Y（如 Kling 4.5、Claude 3.5、DeepSeek 3.2、GPT 4.5、UE 5.4）
+    pm = _VER_BEFORE_EN.search(before)
+    if pm:
+        w = pm.group(1)
+        if any(ch.islower() for ch in w) or w.lower() in _VER_PREFIX_EN_EXACT:
+            return True
+    # 后面紧跟英文版本/单位词（如 4.5 Preview、3.5 Turbo、2.5D、3.5mm、5.5G）
+    if _VER_AFTER_EN.match(after):
+        return True
+    # 后面紧跟中文小数单位（如 1.5万、9.9元、2.5小时、4.5星）
+    if after.lstrip().startswith(_UNIT_AFTER_CN):
+        return True
+    return False
+
 
 def dates_in(title: str) -> list[tuple[int | None, int, str]]:
     """标题里的日期:[(月 或 None, 日, 原文)]。"""
@@ -31,8 +80,8 @@ def dates_in(title: str) -> list[tuple[int | None, int, str]]:
             used.append(m.span())
     for m in _DOT.finditer(s):
         mo, d = int(m.group(1)), int(m.group(2))
-        if s[max(0, m.start() - 2):m.start()].rstrip().endswith(("版本", "版", "本", "第")):
-            continue                                     # 「版本3.5」「第1.2期」不是日期
+        if _is_version_or_decimal(s, m.start(), m.end(), m.group(0)):
+            continue                                     # 「Kling 4.5 Preview」「版本3.5」「1.5万」不是日期
         if 1 <= mo <= 12 and 1 <= d <= 31 and not any(a <= m.start() < b for a, b in used):
             out.append((mo, d, m.group(0)))
             used.append(m.span())

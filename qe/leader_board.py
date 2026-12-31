@@ -33,6 +33,7 @@ from . import (
     dupok,
     folder_intent as FI,
     folders,
+    gamecheck,
     longcheck,
     outrocheck,
     plan,
@@ -40,6 +41,7 @@ from . import (
     remote_manage,
     sharedsync,
     titleclean,
+    titledate,
     topic,
     vertical,
     wmstore,
@@ -57,6 +59,7 @@ _BG_PROBE_SEEN: set[str] = set()                    # 已排队后台探针的�
 _SCAN_CACHE: dict[str, Any] = {"ts": 0.0, "day": "", "data": None}
 _SCAN_COOLDOWN = 12.0                               # 组长手动刷新冷却秒数，防狂点打满磁盘/CPU
 _BOARD_RUNNING: dict[str, dict[str, Any]] = {}      # 本模块正在后台发布的账号 -> {stage, detail, started_at}
+_BOARD_LAST_RESULT: dict[str, dict[str, Any]] = {}  # 上次点放行未发出/出错的原因 -> {day_iso, time, note, tone}
 _BOARD_CHECKING: dict[str, dict[str, Any]] = {}     # 本模块正在后台质检/转竖屏/剪片尾的账号 -> {done, total, detail, label, ...}
 _BOARD_SUBMISSIONS: dict[str, dict[str, Any]] = {}  # 成员已提交待组长复核的账号 -> {member, note, count, time, day_iso}
 _EDU_RELEASED: dict[str, dict[str, Any]] = {}       # 组长已放行的教育号 -> {day_iso, time, count}
@@ -694,6 +697,36 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
                         "can_approve": True, "can_rename": False, "can_trash": True, "shot": shot_p,
                     })
 
+            # 6. 标题阻断项（过期日期 / 疑似广告 / 备注警告 / 疑似串游戏）—— 与自动发布拦停口径完全对齐，不再默默发不出去
+            td_msg = titledate.problem(nick, v.title)
+            if td_msg:
+                v_issues.append({
+                    "kind": "titledate", "badge": "标题日期", "tone": "warn",
+                    "desc": td_msg,
+                    "can_approve": True, "can_rename": True, "can_trash": True, "shot": "",
+                })
+            ad_msg = titleclean.ad_problem(nick, v.title)
+            if ad_msg:
+                v_issues.append({
+                    "kind": "titlead", "badge": "标题疑似广告", "tone": "warn",
+                    "desc": ad_msg,
+                    "can_approve": True, "can_rename": True, "can_trash": True, "shot": "",
+                })
+            wr_msg = titleclean.warn_remark_problem(v.title)
+            if wr_msg:
+                v_issues.append({
+                    "kind": "titlewarn", "badge": "标题备注", "tone": "warn",
+                    "desc": wr_msg,
+                    "can_approve": False, "can_rename": True, "can_trash": True, "shot": "",
+                })
+            alien_g = gamecheck.alien(nick, v.title)
+            if alien_g:
+                v_issues.append({
+                    "kind": "game", "badge": f"疑似串游戏({alien_g})", "tone": "warn",
+                    "desc": f"标题像是《{alien_g}》的，请确认是否放错文件夹；无误可放行或改名",
+                    "can_approve": True, "can_rename": True, "can_trash": True, "shot": "",
+                })
+
         if not v_checked:
             unchecked_cnt += 1
 
@@ -771,8 +804,8 @@ def _scan_account_videos(st, rec, nick: str, md: str, day_iso: str, roots: list[
                 "dur": round(dur_f, 1),
                 "has_shot": bool(primary["shot"] and os.path.isfile(primary["shot"])) or (not bad_read),
                 "can_preview": not bad_read,
-                "can_approve": ("corrupt" not in all_kinds),
-                "can_rename": ("dup" in all_kinds),
+                "can_approve": ("corrupt" not in all_kinds and "titlewarn" not in all_kinds),
+                "can_rename": any(k in all_kinds for k in ("dup", "titledate", "titlead", "titlewarn", "game")),
                 "can_trash": True,
                 "seek_end": ("outro" in all_kinds),
             })
@@ -964,6 +997,27 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
                         "has_shot": bool(shot_p and os.path.isfile(shot_p)) or True,
                         "can_preview": True, "seek_end": True,
                     })
+            td_msg = titledate.problem(nick, v.title)
+            if td_msg:
+                v_issues.append({
+                    "kind": "titledate", "badge": "标题日期", "tone": "warn",
+                    "desc": td_msg,
+                    "can_approve": True, "can_rename": True, "can_trash": True, "shot": "",
+                })
+            ad_msg = titleclean.ad_problem(nick, v.title)
+            if ad_msg:
+                v_issues.append({
+                    "kind": "titlead", "badge": "标题疑似广告", "tone": "warn",
+                    "desc": ad_msg,
+                    "can_approve": True, "can_rename": True, "can_trash": True, "shot": "",
+                })
+            wr_msg = titleclean.warn_remark_problem(v.title)
+            if wr_msg:
+                v_issues.append({
+                    "kind": "titlewarn", "badge": "标题备注", "tone": "warn",
+                    "desc": wr_msg,
+                    "can_approve": False, "can_rename": True, "can_trash": True, "shot": "",
+                })
         if not v_checked:
             unchecked_cnt += 1
         cm = edu_cover_meta.get(v.path) or {}
@@ -1013,8 +1067,10 @@ def _scan_edu_account_videos(st, rec, nick: str, md: str, day_iso: str, ff: str,
                 "tone": "bad" if "corrupt" in all_kinds else "warn", "desc": all_desc,
                 "dur": round(dur_f, 1),
                 "has_shot": bool(primary["shot"] and os.path.isfile(primary["shot"])) or (not bad_read),
-                "can_preview": not bad_read, "can_approve": ("corrupt" not in all_kinds),
-                "can_rename": ("dup" in all_kinds), "can_trash": True, "seek_end": ("outro" in all_kinds),
+                "can_preview": not bad_read,
+                "can_approve": ("corrupt" not in all_kinds and "titlewarn" not in all_kinds),
+                "can_rename": any(k in all_kinds for k in ("dup", "titledate", "titlead", "titlewarn")),
+                "can_trash": True, "seek_end": ("outro" in all_kinds),
             })
         else:
             ready_vs.append(v)
@@ -1301,6 +1357,14 @@ def get_state(st, rec, day_iso: str = "", force_scan: bool = False, auth: dict[s
             badge = "素材未到位"
             tone = ""
             detail = "今天文件夹还没放新视频"
+
+        with _LOCK:
+            last_res = dict(_BOARD_LAST_RESULT.get(nick) or {})
+        if (last_res and last_res.get("day_iso") == day_iso and last_res.get("note")
+                and state not in ("running", "checking", "done", "empty")):
+            detail = f"⚠ {last_res['note']}（{detail}）" if detail else f"⚠ {last_res['note']}"
+            if tone in ("", "ok"):
+                tone = last_res.get("tone") or "warn"
 
         accounts_out.append({
             "cat": cat,
@@ -1745,6 +1809,21 @@ def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> di
             longcheck.store().set(nick, title, True)
         except Exception:
             pass
+        try:
+            if titledate.problem(nick, title):
+                titledate.store().set(nick, title, True)
+        except Exception:
+            pass
+        try:
+            if titleclean.ad_problem(nick, title):
+                titleclean.store().set(nick, title, True)
+        except Exception:
+            pass
+        try:
+            if gamecheck.alien(nick, title):
+                gamecheck.store().set(nick, title, True)
+        except Exception:
+            pass
         for s_store in (audiocheck.STORE, wmstore.OUTRO):
             try:
                 if s_store.get(path) is not None:
@@ -1756,6 +1835,8 @@ def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> di
                 dupok.release(nick, title, True)
             except Exception:
                 pass
+        with _LOCK:
+            _BOARD_LAST_RESULT.pop(nick, None)
         aplog.write("组长看板", f"组长确认没问题并放行：《{title}》" + ("（原名放行重名）" if allow_dup else ""), level="INFO", account=nick, day_iso=day_iso)
         invalidate_cache()
         _notify_mutated()
@@ -2789,6 +2870,7 @@ def _spawn_edu_release(st, rec, nick: str, edu_vs: list, day_iso: str, *, deps: 
 def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
     from . import autopilot as AP
     with _LOCK:
+        _BOARD_LAST_RESULT.pop(nick, None)
         _BOARD_RUNNING[nick] = {"stage": "发布中", "detail": f"组长放行，正在发布 {len(ready_vs)} 条…", "started_at": time.time()}
     _emit_release_event("start", nick, {"count": len(ready_vs), "day_iso": day_iso})
 
@@ -2812,8 +2894,40 @@ def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
             err_s = str(e)
             aplog.write("组长看板", f"「{nick}」后台发布异常：{e}", level="ERROR", account=nick, day_iso=day_iso)
         finally:
+            note_s = ""
+            note_tone = "warn"
+            if err_s:
+                note_s = f"上次放行出错：{err_s[:80]}"
+                note_tone = "bad"
+            elif isinstance(rep, dict) and int(rep.get("published_count") or 0) == 0:
+                reasons: list[str] = []
+                for it in (rep.get("skipped_items") or []):
+                    if it.get("account") == nick or not it.get("account"):
+                        rs = it.get("reasons") or ([it.get("reason")] if it.get("reason") else [])
+                        if rs:
+                            reasons.append("；".join(str(x) for x in rs[:2]))
+                for it in (rep.get("failed_items") or []):
+                    if it.get("account") == nick or not it.get("account"):
+                        if it.get("error"):
+                            reasons.append(str(it["error"]))
+                for it in (rep.get("batch_game_blocks") or []):
+                    if it.get("account") == nick:
+                        reasons.append(str(it.get("reason") or "整批疑似串游戏被拦截"))
+                for it in (rep.get("key_errors") or []):
+                    if it.get("account") == nick:
+                        reasons.append("账号密钥失效，请在主软件重新登录")
+                if reasons:
+                    uniq = list(dict.fromkeys(reasons))
+                    note_s = "上次放行未发出：" + " / ".join(uniq[:2])[:90]
             with _LOCK:
                 _BOARD_RUNNING.pop(nick, None)
+                if note_s:
+                    _BOARD_LAST_RESULT[nick] = {
+                        "day_iso": day_iso, "time": bj_now().strftime("%H:%M"),
+                        "note": note_s, "tone": note_tone,
+                    }
+                else:
+                    _BOARD_LAST_RESULT.pop(nick, None)
             invalidate_cache()
             _emit_release_event("done", nick, {"report": rep, "error": err_s, "day_iso": day_iso})
             _notify_mutated()
