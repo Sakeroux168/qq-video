@@ -28,16 +28,21 @@ _NOWIN = (0x08000000 | 0x00004000) if os.name == "nt" else 0
 
 PROMPT = (
     "这是同一条短视频结尾几秒的 4 张按时间先后排列的截图（编号 1 到 4，4 是最末尾）。\n"
-    "判断视频结尾是不是出现了需要剪掉的片尾/关注引导。只有最后几帧（通常是 3 或 4）明确出现下面三种情况之一才算「有」：\n"
-    "1. 带账号头像的片尾卡片或关注贴纸（不限位置，不管在画面中央还是叠在右上角/边角，不管带不带红勾）：\n"
-    "   - 画面中央（黑底或半透明叠层）出现独立的圆形/方形「账号头像框」，配着红「+」或「✓」关注图标，或下方/周围写着「点我关注 / 感谢观看 / Thanks for watching / 我们下期再见 / 记得点赞关注」或账号名；\n"
-    "   - 叠在视频画面边角（如右上角）的独立圆形/方形账号头像框，且底部明确带着红色「+」或「✓」关注徽标；\n"
-    "2. 平台官方片尾或剪辑软件默认片尾：\n"
-    "   - 剪映 / CapCut 默认片尾（黑底/深色底 + 剪刀折纸 Logo + 「剪映」或「CapCut」）；\n"
-    "   - 快影 / 必剪 / 度咔等剪辑软件默认片尾（纯色/黑底 + 软件 Logo 与名称）；\n"
+    "判断视频结尾是不是出现了需要剪掉的「别人账号求关注片尾 / 平台默认片尾 / 二维码」。\n"
+    "必须坚持「宁漏勿误」：只有最后几帧（通常是 3 或 4）清晰、明确地出现下面三种情况之一才算「有」（found=true），绝不允许靠「疑似」「可能」去猜：\n"
+    "1. 明确的账号头像关注片尾或结尾关注贴纸：\n"
+    "   - 画面中央（黑底、纯色底或半透明叠层）切出独立的圆形/方形「账号头像框」，配着红「+」或「✓」关注图标，或下方/周围写着「点我关注 / 记得点赞关注 / 感谢观看 / Thanks for watching / 我们下期再见」等结尾关注卡片；\n"
+    "   - 视频最后几帧才在画面边角（如右上角/右下角）弹出的独立圆形/方形「账号头像框」，且明确带有红色「+」或「✓」关注徽标或「点关注」按钮（必须同时看到头像框和关注标识，缺一不可）；\n"
+    "2. 清晰可辨的平台官方片尾或剪辑软件默认片尾（必须能明确认出对应 Logo 或名称文字，不能靠黑屏/光效瞎猜）：\n"
+    "   - 剪映 / CapCut 默认片尾（黑底/深色底 + 清晰的剪刀折纸 Logo 或「剪映 / CapCut」字样）；\n"
+    "   - 快影 / 必剪 / 度咔等剪辑软件默认片尾（清晰可见软件 Logo 与名称）；\n"
     "   - 抖音（黑底 + 音符 Logo + 「抖音 / 记录美好生活 / 抖音号」）、快手（双圆摄像机 Logo + 「快手 / 拥抱每一种生活 / 快手号」）、小红书（「小红书 / 你的生活指南」）、B站（小电视 Logo + 「哔哩哔哩 / 干杯」）、西瓜视频（「西瓜视频 / 点亮对生活的好奇心」）、微信视频号 / 微视等平台标准片尾画面；\n"
     "3. 明确的扫码二维码。\n\n"
     "【严格排除，以下情况全部算「没有」（found=false）】：\n"
+    "- 电视彩条测试图（红黄青绿紫蓝等竖条色块）、花屏、雪花屏、信号中断/搞笑转场画面，一律不算；\n"
+    "- 纯黑屏、渐黑、黑底带光斑/光效/白点/粒子/噪点/小窗，但看不清明确的剪映/抖音/快手等软件或平台 Logo 与文字的，一律不算（绝不能因为黑底或光效就猜「疑似剪映/剪辑软件片尾」）；\n"
+    "- 普通装饰贴纸、战队/公会/系列角标（如「隶属XX」「XX战队」）、表情包贴纸、视频本身的游戏官方 Logo 或游戏标题画面（如 CS2、三角洲、原神等游戏结尾画面），一律不算；\n"
+    "- 从第 1 帧就一直固定在画面角落的常驻水印/角标/标签（不是结尾最后几秒才弹出的片尾），不算；\n"
     "- 画面里只有文字或账号名字（哪怕出现「@某某」「作者名」「感谢观看」「下期再见」「记得点赞关注」等文字，但没有独立账号头像框、没有上述平台/剪辑软件 Logo、也没有二维码），一律不算；\n"
     "- 游戏 / 赛事 / 动漫正片画面里的角色血条头像、英雄技能图标、战队名、选手名、主播名、角落小字、字幕台词、普通游戏 UI，一律不算；\n"
     "- 人物衣服上的工作牌 / 医院标志 / 科普免责声明，不算。\n\n"
@@ -236,6 +241,109 @@ def _save_shot(arr, k: int, card_idx: int, path: str, shot_dir: str) -> str:
     return str(dst)
 
 
+def _is_color_bars(frame) -> bool:
+    """像素级识别电视彩条测试图（SMPTE/EBU 竖条色块，常见于搞笑视频「嘀——」转场），绝不误当片尾。"""
+    import numpy as np
+    if frame is None or getattr(frame, "ndim", 0) != 3:
+        return False
+    h, w, _ = frame.shape
+    if h < 40 or w < 40:
+        return False
+    f = frame.astype(np.float32)
+    # 分别检查上半区（满屏竖屏彩条）和中段区（16:9 横屏彩条嵌在 9:16 黑边里）
+    bands = (
+        f[int(h * 0.08):int(h * 0.52), :, :],
+        f[int(h * 0.32):int(h * 0.62), :, :],
+    )
+    for band in bands:
+        if band.shape[0] < 16:
+            continue
+        vstd = band.std(axis=0).mean(axis=1)                # 每列竖向波动（彩条几乎为 0）
+        flat = vstd < 14.0
+        if float(flat.mean()) < 0.72:
+            continue
+        col_rgb = band.mean(axis=0)                         # (W, 3)
+        sat = col_rgb.max(axis=1) - col_rgb.min(axis=1)     # 每列色彩饱和跨度
+        vivid = flat & (sat > 105.0)
+        if float(vivid.mean()) < 0.48:
+            continue
+        # 统计 6 种标准彩条原色/间色（黄/青/绿/品红/红/蓝）各自占宽 >= 6% 的种类数
+        hi = col_rgb > 128.0
+        code = (hi[:, 0].astype(np.int32) << 2) | (hi[:, 1].astype(np.int32) << 1) | hi[:, 2].astype(np.int32)
+        distinct = 0
+        min_cols = max(3, int(w * 0.06))
+        for c in (1, 2, 3, 4, 5, 6):                        # 排除 0(黑) 与 7(白/灰)
+            if int((vivid & (code == c)).sum()) >= min_cols:
+                distinct += 1
+        if distinct >= 4:
+            return True
+    return False
+
+
+def _is_false_reason(kind: str, reason: str) -> bool:
+    """代码兜底过滤看图 AI 的明显误报（电视彩条、疑似黑屏光效瞎猜、非关注贴纸、游戏官方 Logo）。"""
+    k = (kind or "").strip()
+    r = (reason or "").strip()
+    rl = r.lower()
+    if not r:
+        return False
+    # 1. 电视彩条 / 测试图 / 花屏 / 信号中断
+    bar_words = ("彩条", "测试图", "色条", "终止信号", "花屏", "雪花屏")
+    real_entities = ("抖音", "快手", "剪映", "capcut", "小红书", "哔哩", "b站", "西瓜", "二维码", "头像", "关注")
+    if any(w in rl for w in bar_words) and not any(w in rl for w in real_entities):
+        return True
+    # 2. 平台/剪辑片尾：绝不接受“疑似/可能”瞎猜、纯黑屏、游戏官方标题画面、无具体平台名的泛指样式
+    if "平台" in k or "剪辑" in k:
+        if any(w in rl for w in ("疑似", "可能", "大概", "纯黑屏", "游戏名logo", "官方标题画面", "游戏官方")):
+            return True
+        plat_names = ("剪映", "capcut", "抖音", "快手", "小红书", "哔哩", "b站", "西瓜",
+                      "快影", "必剪", "度咔", "视频号", "微视", "折纸", "音符", "小电视")
+        if not any(w in rl for w in plat_names):
+            if any(w in rl for w in ("黑屏", "黑底+光", "黑底+白点", "条纹噪点", "光斑", "光效",
+                                     "平台默认片尾样式", "平台样式")):
+                return True
+    # 3. 头像片尾：绝不接受“疑似”、表情贴纸、战队/隶属角标等无关注含义的普通贴纸
+    if "头像" in k:
+        if any(w in rl for w in ("疑似", "可能", "表情头像", "表情贴纸", "战队贴纸")):
+            return True
+        if "贴纸" in rl:
+            follow_cues = ("关注", "点赞", "红勾", "红+", "红＋", "红叉", "绿勾", "头像框", "片尾卡片", "账号卡片")
+            if not any(w in rl for w in follow_cues):
+                return True
+    return False
+
+
+def _find_overlay_start(arr, clean_idx: int, ref_idx: int) -> int:
+    """背景静止但角落弹出贴纸时，用 4×4 局部块最大变化法在 [clean_idx, ref_idx] 精定位弹出帧，防止倒退剪掉十几秒正片。"""
+    import numpy as np
+    f = arr.astype(np.float32)
+    h, w = f.shape[1], f.shape[2]
+    bh, bw = max(1, h // 4), max(1, w // 4)
+    best_d, best_box = -1.0, None
+    for r in range(4):
+        y0, y1 = r * bh, (h if r == 3 else (r + 1) * bh)
+        for c in range(4):
+            x0, x1 = c * bw, (w if c == 3 else (c + 1) * bw)
+            d = float(np.abs(f[ref_idx, y0:y1, x0:x1] - f[clean_idx, y0:y1, x0:x1]).mean())
+            if d > best_d:
+                best_d, best_box = d, (y0, y1, x0, x1)
+    if best_box is None or best_d < 6.0:
+        return ref_idx
+    y0, y1, x0, x1 = best_box
+    p_clean = f[clean_idx, y0:y1, x0:x1]
+    p_ref = f[ref_idx, y0:y1, x0:x1]
+    j = ref_idx
+    while j > clean_idx + 1:
+        p_prev = f[j - 1, y0:y1, x0:x1]
+        d_ref = float(np.abs(p_prev - p_ref).mean())
+        d_clean = float(np.abs(p_prev - p_clean).mean())
+        if d_ref < d_clean:
+            j -= 1
+        else:
+            break
+    return j
+
+
 def check(path: str, ff: str, dur: float, key, stop=None, grab=None, asker=None, shot_dir: str = "",
           pre_frames: list | None = None) -> dict:
     """查一条:有求关注片尾返回 {"hits": [{"start", "dur", "cut", "kind", "reason"}], "shot": "..."};
@@ -254,6 +362,12 @@ def check(path: str, ff: str, dur: float, key, stop=None, grab=None, asker=None,
             raise OSError("停下了")
         ai_res = asker(grid0)
         if not ai_res.get("found"):
+            return {"hits": []}
+        if _is_false_reason(ai_res.get("kind", ""), ai_res.get("reason", "")):
+            return {"hits": []}
+        t0 = [t for t in (ai_res.get("tiles") or []) if isinstance(t, int) and 1 <= t <= len(arr0)]
+        c0 = (t0[-1] - 1) if t0 else (len(arr0) - 1)
+        if _is_color_bars(arr0[c0]):
             return {"hits": []}
     if grab is not None:
         pts = tail_points(dur)
@@ -298,15 +412,29 @@ def check(path: str, ff: str, dur: float, key, stop=None, grab=None, asker=None,
         res = asker(grid)
     if not res.get("found"):
         return {"hits": []}
+    if _is_false_reason(res.get("kind", ""), res.get("reason", "")):
+        return {"hits": []}
 
     tiles = [t for t in (res.get("tiles") or []) if isinstance(t, int) and 1 <= t <= len(idx4)]
     cidx = idx4[tiles[-1] - 1] if tiles else idx4[-1]
+    if _is_color_bars(arr[cidx]):
+        return {"hits": []}
     eidx = idx4[tiles[0] - 1] if len(tiles) >= 2 else None
     k = find_start_idx(ts, arr, cidx, eidx)
+    used_overlay = False
+    first_tile = tiles[0] if tiles else 1
+    if first_tile >= 2 and len(idx4) >= first_tile:
+        clean_idx = idx4[first_tile - 2]
+        ref_idx = eidx if eidx is not None else cidx
+        if k <= clean_idx < ref_idx:
+            bg_diff = float(np.abs(arr[clean_idx].astype("float32") - arr[ref_idx].astype("float32")).mean())
+            if bg_diff <= 16.0:
+                k = _find_overlay_start(arr, clean_idx, ref_idx)
+                used_overlay = True
     start = ts[k]
 
     # 片尾超过 11 秒(一直顶到窗口最左端):再往前看一截
-    if grab is None and k == 0 and ts[0] > 0.5:
+    if grab is None and not used_overlay and k == 0 and ts[0] > 0.5:
         ts_e, arr_e = _decode_slice(path, ff, max(0.0, ts[0] - 12.0), tw, th, FPS, span=12.5)
         if len(ts_e) >= 2:
             ke = _walk_back(arr_e, arr[cidx].astype("float32"), len(ts_e) - 1)
@@ -315,7 +443,7 @@ def check(path: str, ff: str, dur: float, key, stop=None, grab=None, asker=None,
                 ts, arr, k = ts_e, arr_e, ke
 
     # 粗定位之后在跳变那 0.5 秒里用 25fps 细找一帧，让剪切点几乎零误差
-    if grab is None and k > 0 and start > 0.35:
+    if grab is None and not used_overlay and k > 0 and start > 0.35:
         ts_f, arr_f = _decode_slice(path, ff, max(0.0, start - 0.35), tw, th, 25.0, span=0.55)
         if len(ts_f) >= 2:
             kf = _walk_back(arr_f, arr[cidx].astype("float32"), len(ts_f) - 1)
