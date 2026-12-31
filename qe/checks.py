@@ -56,21 +56,21 @@ def needs_vertical(c: dict) -> bool:
     return bool((c or {}).get("landscape") or (c or {}).get("squarish"))
 
 
-def problems(v) -> list[str]:
+def problems(v, *, allow_soft: bool = False) -> list[str]:
     """给界面看的:这条还有哪些问题(空 = 能发)。"""
     c = v.checks or {}
     out = []
     if c.get("bad_read"):
         out.append("视频读不出来")
-    elif c.get("landscape"):
+    elif not allow_soft and c.get("landscape"):
         out.append("横屏")
-    elif c.get("squarish"):
+    elif not allow_soft and c.get("squarish"):
         out.append("偏方要转竖屏")
     if c.get("platform"):
         out.append("标题有「" + "、".join(c["platform"]) + "」")
     from . import titleclean                         # 下面两样不放进 checks(缓存):改了标题马上重算
     junk = titleclean.dirty(v.title)
-    if junk:
+    if junk and not allow_soft:
         out.append("标题有「" + "、".join(x[:12] for x in junk[:2]) + "」要删(点「整理标题」)")
     ad = titleclean.ad_problem(getattr(v, "account", ""), v.title)
     if ad:
@@ -80,16 +80,16 @@ def problems(v) -> list[str]:
         out.append(wr)
     from . import titledate                          # 标题写的日期不是今天 / 昨天(用户 2026-11-03)
     td = titledate.problem(getattr(v, "account", ""), v.title)
-    if td:
+    if td and not allow_soft:
         out.append(td)
     from . import longcheck                          # 超过 10 分钟的视频先标出来,人右键放行(用户 2026-11-26)
     lg = longcheck.problem(getattr(v, "account", ""), v.title, c.get("dur"))
     if lg:
         out.append(lg)
     clean_b = titleclean.clean(v.title) or v.title
-    if len(c.get("tags") or []) > 1:
+    if not allow_soft and len(c.get("tags") or []) > 1:
         out.append(f"{len(c['tags'])} 个话题")
-    elif topic.bad_format(clean_b) and format_kind(clean_b) != "结尾多了空格":   # 一个话题但写成「# 话题」「##话题」:平台可能不认成话题
+    elif not allow_soft and topic.bad_format(clean_b) and format_kind(clean_b) != "结尾多了空格":
         out.append(format_kind(clean_b))             # 只是结尾多个空格:发的时候自己去掉,不算要处理(新员工试用 2026-10-21)
     from . import gamecheck                          # 标题像别的游戏的(用户 2026-10-20:和平精英传成了 PUBG)
     g = gamecheck.alien(getattr(v, "account", ""), v.title)

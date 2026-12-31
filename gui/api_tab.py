@@ -310,7 +310,8 @@ class ApiTab(QWidget):
         longcheck.configure(st)
         self._build()
         from gui.schedule import Scheduler
-        self.sched = Scheduler(self.st, "api", self.say, self._sched_fire, self._sched_changed, self, problem=self._sched_note)
+        self.sched = Scheduler(self.st, "api", self.say, self._sched_fire, self._sched_changed, self,
+                               problem=self._sched_note, ready=lambda: not self._auto and not self.busy())
         self._notice0 = bool(((self.st.get("sched_notice") or {}).get("api") or {}).get("msg"))   # 打开时就有的才弹(含刚错过的)
         self._sched_changed()
         self.reload_dates()
@@ -3214,6 +3215,8 @@ class ApiTab(QWidget):
         if self.job is job and running:
             self.job = running[-1]
         if self._stale(job):
+            if job.kind == "pub" and self._auto == "发":
+                self._sched_end("定时发布期间列表已刷新，请核对发布结果。" + (msg or ""), problem=True)
             self._busy_ui()
             return
         if self._dirty_groups or self._grp_timer.isActive():
@@ -3227,29 +3230,15 @@ class ApiTab(QWidget):
                     self._fill(idx, group=False)
         if job.kind == "pub":
             p = getattr(self, "_pub", None)
-            if p and p.get("ok") and not p.get("end") and not self._auto:
-                self._clear_notice()                     # 定时没发成以后,人自己点「现在发布」发成了:提醒清掉
             self._pub_end(msg or "")
             if p and p.get("ok") and hasattr(self.window(), "schedule_black_scan"):
                 self.window().schedule_black_scan()       # 等平台处理好封面,再去查有没有黑的
             was_auto = bool(self._auto)
-            if self._auto == "发":                        # 定时发布发完了 / 停下了
+            if self._auto == "发":
                 pop = getattr(self, "_popup", None)
-                was_stopped = bool(getattr(self, "_sched_user_stopped", False)) or "停下了没发" in (msg or "")
-                if (not was_stopped and getattr(self, "_sched_force_leftover", False)
-                        and not getattr(self, "_sched_force_done", False)):
-                    self._sched_force_done = True
-                    if self._has_forceable_leftovers():
-                        self.say("⏰ 正常视频已发完，检测到还有剩的未发视频，按定时设置不管问题直接补发…")
-                        self._auto = "补发"
-                        self._sched_wait = 0
-                        QTimer.singleShot(800, self._sched_force_pass)
-                    else:
-                        bad = bool(pop and pop[2]) or was_stopped
-                        self._sched_end("⏰ 定时发布结束:" + (msg or ""), problem=bad)
-                else:
-                    bad = bool(pop and pop[2]) or was_stopped
-                    self._sched_end("⏰ 定时发布结束:" + (msg or ""), problem=bad)
+                stopped = self._sched_user_stopped or job._stop.is_set()
+                self._sched_end(("⏹ 定时已停止 " if stopped else "⏰ 定时结束 ") + self._sched_date + " · " + (msg or ""),
+                                problem=stopped or not pop or pop[2])
             if getattr(self, "_show_bad_after", False):
                 self._show_bad_after = False
                 if not was_auto:
@@ -3259,7 +3248,7 @@ class ApiTab(QWidget):
                 self._cover_red(f"这次有 {len(nocov)} 条封面没传上(平台自己截的),罐头里的企鹅号多半掉线了", None)
             pop = getattr(self, "_popup", None)
             self._popup = None
-            if pop and not was_auto:                      # 定时没人看着:绝不弹阻塞弹窗卡死第二轮补发和明天的定时！
+            if pop and not was_auto:                      # 定时无人值守，不弹阻塞窗口
                 QMessageBox.warning(self, pop[0], pop[1]) if pop[2] else QMessageBox.information(self, pop[0], pop[1])
             self._clean_empty_dirs()                      # 发空了的文件夹删掉(发了的已经在归档里,列表上「已发」照旧看得见,不用重读)
             self._sched_changed()
@@ -3374,6 +3363,10 @@ class ApiTab(QWidget):
         return n
 
     def stop(self, nick: str = ""):
+        if self._auto and (not nick or any(nick in j.accounts for j in self.running_jobs())):
+            self._sched_user_stopped = True
+            if self._auto == "等检查":
+                self._sched_end("已停止定时发布，不再自动补发。")
         rs = self.running_jobs()
         hit = [j for j in rs if not nick or nick in j.accounts] if rs else []
         for j in hit:
@@ -4552,10 +4545,44 @@ class ApiTab(QWidget):
         self.run_publish(self._cov_rows())
 
     # ---------------- 发布 ----------------
+    def _scheduled_rows(self, scope, fill):
+        """同账号先用正常素材，明确允许的软问题只在缺额时补位。"""
+        normal, reserve = [], []
+        for i in scope:
+            v = self.videos[i]
+            if (not v.checks or v.checks.get("bad_read") or self._sent(i) or i in self._dups
+                    or self._blocked.get(v.account) or self.rec.blocked(v.path)):
+                continue
+            if not checks.problems(v):
+                normal.append(i)
+            elif fill and not checks.problems(v, allow_soft=True):
+                reserve.append(i)
+        return normal, reserve
+
+    def _locked_candidates(self, nick, videos):
+        # 列表上的内容查重是异步缓存。拿锁、同步之后再核对一次最新记录。
+        from qe import dupok
+        from qe.records import find_content_dups
+        keys = {self._dkey(a, t) for a, t, _, _ in self.rec.sent_title_meta([nick])}
+        entries = [(i, nick, v.path, v.title) for i, v in enumerate(videos)]
+        duplicates = find_content_dups(entries, self.rec.sent_fps_by_account([nick]))
+        result = []
+        for i, v in enumerate(videos):
+            key = self._dkey(nick, v.title)
+            if key in keys or (i in duplicates and not dupok.ok(nick, v.title)):
+                continue
+            keys.add(key)
+            result.append(v)
+        return result
+
     def run_publish(self, only: list[int] | None = None, auto: bool = False, force_all: bool = False):
-        """only = 只发这几行(右键「只发这个号的」);None = 选中的,没选就是看得见的全部。发之前一定弹框让人点「发」。
-        auto = 定时发布到点了(人定时的时候已经确认过):不弹框,有问题的 / 没检查出来的跳过,能发的都发。
-        force_all = 定时发布第二轮兜底(用户勾选「发完有剩的不管有没有问题直接发」):跳过常规软问题拦截，仍守已发去重、文件可读与每日规定条数。"""
+        """定时返回 started / full 或未启动，不能从界面是否忙碌推测发布结果。"""
+        if self._auto and not auto:
+            self.say("定时发布进行中，请先停止定时再手动发布。")
+            return
+        publish_day = plan.today()
+        issues = []
+        reserves = set()
         no_cov, self._nocover_once = self._nocover_once, False     # 红卡片上点了「这次不要封面」:只管这一次
         d = self.day()
         if not d or self._is_publishing():
@@ -4568,13 +4595,13 @@ class ApiTab(QWidget):
         if not hasattr(self, "_pub_dirs") or self._pub_dirs is None:
             self._pub_dirs = {}                          # 这次发出去的视频原来在哪个文件夹 → 号(发完看空没空,空了删)
         raw_scope = self.target_rows(only)
-        if not raw_scope:
+        if not raw_scope and not auto:
             return
         scope = [i for i in raw_scope if not self.busy(self.videos[i].account)] if auto else self._idle_rows(raw_scope, "发布")
-        if not scope:
+        if not scope and not auto:
             return
         unchecked = [i for i in scope if not self.videos[i].checks and not self._sent(i)]
-        if unchecked and auto and not force_all:
+        if unchecked and auto:
             self.say(f"⚠ 有 {len(unchecked)} 条没检查出来(文件打不开?),这次不发")
         elif unchecked and not auto:
             QMessageBox.information(self, "发布", f"还有 {len(unchecked)} 条没检查完,等检查完(或点「检查」)再发。")
@@ -4585,29 +4612,24 @@ class ApiTab(QWidget):
                 self.rec.sync_now(strict=True)
         except LanError as e:
             if auto:
-                self.say(f"⚠ {e}")
+                QMessageBox.warning(self, "共享账本同步失败", str(e))
             else:
                 QMessageBox.warning(self, "连不上主机", f"{e}\n\n为防止两台电脑重发或超发,先不发。")
             return
         try:
-            if force_all and auto:
-                rows = [
-                    i for i in scope
-                    if not self._sent(i)
-                    and not self.rec.blocked(self.videos[i].path)
-                    and not (self.videos[i].checks or {}).get("bad_read")
-                    and os.path.isfile(self.videos[i].path)
-                    and os.path.getsize(self.videos[i].path) > 1024
-                ]
+            if auto:
+                normal, reserve = self._scheduled_rows(scope, force_all)
+                rows = normal + reserve
+                reserves = {id(self.videos[i]) for i in reserve}
             else:
                 rows = [i for i in scope if self._can_send(i) and not self.rec.blocked(self.videos[i].path)]
         except LanError as e:
             if auto:
-                self.say(f"⚠ {e}")
+                QMessageBox.warning(self, "无法核对发布记录", str(e))
             else:
                 QMessageBox.warning(self, "连不上主机", f"{e}\n\n为防止两台电脑重发或超发,先不发。")
             return
-        if not rows:
+        if not rows and not auto:
             if not picked and self.filtering():
                 QMessageBox.information(self, "发布", "现在开着「只看有问题的」/ 搜索,看得见的这些里没有能发的。\n\n"
                                                     "要发全部:先取消勾选「只看有问题的」、清空搜索。")
@@ -4618,7 +4640,16 @@ class ApiTab(QWidget):
         # 硬闸(审查 2026-10-26):教育号只在创作罐头里发,不管名单里怎么来的,接口绝不发它
         edu = {x for g in plan.plan(self.st) if g.get("cat") in plan.CZGT_CATS for x in (g.get("accounts") or {})}
         edu |= set(self.st.account_names()) if hasattr(self.st, "account_names") else set()   # 罐头那页的号(教育 / 影视)
-        if any(self.videos[i].account in edu for i in rows):
+        if auto:
+            # 单个账号缺密钥不应拖住其他账号。
+            invalid = {self.videos[i].account for i in rows
+                       if self.videos[i].account in edu or
+                       not all(accs.get(self.videos[i].account, {}).get(k) for k in ("client_id", "secret"))
+                       or not accs[self.videos[i].account].get("enabled", True)}
+            if invalid:
+                issues.append("账号不可用:" + "、".join(sorted(invalid)))
+                rows = [i for i in rows if self.videos[i].account not in invalid]
+        elif any(self.videos[i].account in edu for i in rows):
             QMessageBox.warning(self, "发布", "这里面有教育号的视频(" + "、".join(sorted({self.videos[i].account for i in rows
                                                                               if self.videos[i].account in edu})) +
                                 ")。教育号只在创作罐头里发,这里不发。")
@@ -4656,17 +4687,34 @@ class ApiTab(QWidget):
             sent0 = self.rec.sent_on(plan.today())
         except LanError as e:
             if auto:
-                self.say(f"⚠ {e}")
+                QMessageBox.warning(self, "无法核对每日额度", str(e))
             else:
                 QMessageBox.warning(self, "连不上主机", f"{e}\n\n先不发。")
             return
-        left_of = {n: plan.left_today(self.rec, self.st, n, sent=sent0) for n in by_acc}
+        targets = set(by_acc)
+        if auto:
+            targets.update(n for n, a in accs.items() if a.get("enabled", True) and n not in edu)
+        left_of = {n: plan.left_today(self.rec, self.st, n, day=publish_day, sent=sent0) for n in targets}
+        if auto:
+            for n in sorted(targets - set(by_acc)):
+                if left_of[n]:
+                    issues.append(f"{n} 还差 {left_of[n]} 条，没有可用素材")
+            if not rows:
+                if not issues and targets and all(left_of[n] == 0 for n in targets):
+                    return "full"
+                QMessageBox.information(self, "发布", "没有能发的。" + "；".join(issues))
+                return
         cap_of = {n: (None if left_of.get(n) is None else sent0.get(n, 0) + left_of[n]) for n in by_acc}
-        full = [n for n, x in left_of.items() if x == 0]
+        full = [n for n in by_acc if left_of[n] == 0]
         for n in full:
             by_acc.pop(n)
         tmr = plan.tomorrow_folder()
         if not by_acc:
+            if auto:
+                if issues:
+                    QMessageBox.warning(self, "部分账号未发满", "；".join(issues))
+                    return
+                return "full"
             moved = sum(self._spill(n) for n in full)
             QMessageBox.information(self, "发布", f"这些号今天已经发够规定条数了:{'、'.join(full)}。这次不发。" +
                                     (f"\n\n它们还没发的 {moved} 条挪到了明天的文件夹({tmr})。" if moved else "") +
@@ -4740,7 +4788,8 @@ class ApiTab(QWidget):
         gate = {"last": 0.0}
         glock = threading.Lock()
         upsem = threading.Semaphore(8 if per_acc > 1 else 10 ** 6)       # 全局最多 8 路同时上传视频数据(只锁上传阶段,等处理/归档不占带宽)
-        stats = {"ok": 0, "fail": 0, "unsure": 0, "skip": 0, "done": 0, "bad_acc": [], "fails": [], "acc_ok": {}, "nocov": []}
+        stats = {"ok": 0, "fill": 0, "fail": 0, "unsure": 0, "skip": 0, "done": 0,
+                 "bad_acc": [], "fails": [], "acc_ok": {}, "nocov": [], "spilled": 0}
         slock = threading.Lock()
 
         def bump(k, n=1):
@@ -4765,9 +4814,13 @@ class ApiTab(QWidget):
             emit(PROGRESS, f"正在发 {min(stats['done'], plan_n)}/{plan_n} · 成功 {stats['ok']} · 没发成 {stats['fail']}" +
                  (f" · 结果不明 {stats['unsure']}" if stats["unsure"] else "") + "(点「停」:手上这条做完就停)")
 
+        from qe import sharedsync
+        sync_root = sharedsync.sync_dir(self.st, create=False) if auto else None
+
         def acc_job(nick, idx_vs, emit, stopped):
-            from qe import sharedsync
-            lock_grp = sharedsync.AccountLockGroup(self.st, [nick], task="手动接口发布")
+            if stopped():
+                return
+            lock_grp = sharedsync.AccountLockGroup(self.st, [nick], task="定时接口发布" if auto else "手动接口发布")
             acq, blk = lock_grp.acquire()
             if not acq:
                 peer = blk.get(nick) or {}
@@ -4775,14 +4828,45 @@ class ApiTab(QWidget):
                 for v in idx_vs:
                     emit(v, f"已跳过({who}正在发)")
                 emit(-1, f"「{nick}」正在被另一台电脑({who})处理，为防重复发布已自动跳过")
+                if auto:
+                    issues.append(f"{nick} 正由其他电脑处理")
                 return
             try:
-                sharedsync.sync_from_shared(self.st, self.rec)
-                _acc_job_locked(nick, idx_vs, emit, stopped)
+                if auto:
+                    lock_grp.verify(nick, sync_root)
+                    if hasattr(self.rec, "sync_now"):
+                        self.rec.sync_now(strict=True)
+                    for attempt in range(3):
+                        try:
+                            sharedsync.sync_from_shared(self.st, self.rec, strict=True)
+                            break
+                        except OSError:
+                            if attempt == 2 or stopped():
+                                raise
+                            time.sleep(1)
+                            lock_grp.verify(nick, sync_root)
+                    fresh = self.rec.sent_on(publish_day)
+                    left = plan.left_today(self.rec, self.st, nick, day=publish_day, sent=fresh)
+                    left_of[nick] = left
+                    cap_of[nick] = None if left is None else fresh.get(nick, 0) + left
+                    if left == 0:
+                        return
+                    before = len(idx_vs)
+                    idx_vs = self._locked_candidates(nick, idx_vs)
+                    if before != len(idx_vs):
+                        emit(-1, f"「{nick}」同步后排除 {before - len(idx_vs)} 条重复视频")
+                else:
+                    sharedsync.sync_from_shared(self.st, self.rec)
+                _acc_job_locked(nick, idx_vs, emit, stopped, lock_grp)
+                if auto and not stopped() and cap_of[nick] is not None and plan.today() == publish_day:
+                    # 只有账本确认发满才结转，结果不明仍占名额但不算成功。
+                    if self.rec.sent_on(publish_day).get(nick, 0) >= cap_of[nick]:
+                        lock_grp.verify(nick, sync_root)
+                        bump("spilled", self._spill(nick, emit))
             finally:
                 lock_grp.release_all()
 
-        def _acc_job_locked(nick, idx_vs, emit, stopped):
+        def _acc_job_locked(nick, idx_vs, emit, stopped, lock_grp):
             from qe.omapi import ApiError, Client, Stopped, Unknown, redact
             a = accs[nick]
             try:
@@ -4809,12 +4893,17 @@ class ApiTab(QWidget):
                 """发一条:返回 "ok" / "next"(这条跳过或没发成,接着下一条)/ "stop"(停了)/ "quota"(到规定条数了)/ "fatal"(号的密钥坏了,这个号后面的别发)。"""
                 if stopped():
                     return "stop"
+                if auto and plan.today() != publish_day:
+                    issues.append(f"{nick} 已跨天，停止发布")
+                    return "stop"
                 from qe.lansync import LanError
                 try:
                     if self.rec.blocked(v.path):              # 防重发:已发 / 结果不明都不发
                         emit(v, self.rec.status_of(v.path))
                         return "next"
                 except LanError:
+                    if auto:
+                        issues.append(f"{nick} 无法确认发布记录")
                     emit(v, "没发成:连不上主机")
                     emit(-1, f"「{nick}」{v.title}:连不上主机,先停下(防重发)")
                     return "stop"
@@ -4830,8 +4919,15 @@ class ApiTab(QWidget):
                                     raise Stopped("停下了")
                                 time.sleep(min(0.15, max(0.02, (pub_last[0] + pub_pace) - time.time())))
                             pub_last[0] = time.time()
+                    if auto:
+                        if stopped() or plan.today() != publish_day:
+                            raise Stopped("已停止或跨天")
+                        try:
+                            lock_grp.verify(nick, sync_root)
+                        except OSError as e:
+                            raise LanError(str(e)) from e
                     cap = cap_of.get(nick)
-                    got = _retry(lambda: self.rec.try_begin(v, f"vid={vid}", day=plan.today(), cap=cap))
+                    got = _retry(lambda: self.rec.try_begin(v, f"vid={vid}", day=publish_day if auto else plan.today(), cap=cap))
                     if got == -1:
                         raise _QuotaFull()
                     if got is None:
@@ -4840,7 +4936,16 @@ class ApiTab(QWidget):
                     rid["vid"] = vid
                 from qe import apicover, aplog as _aplog, autocover, blackcover, omcover
                 _t_pub0 = time.monotonic()
-                _pub_b = os.path.getsize(v.path) if os.path.isfile(v.path) else 0
+                try:
+                    _pub_b = os.path.getsize(v.path)
+                    if auto and (_pub_b <= 0 or (id(v) in reserves and _pub_b <= 1024)):
+                        raise OSError("空文件或补位文件过小")
+                except OSError as e:
+                    emit(v, f"文件不可读:{e}")
+                    emit(-1, f"「{nick}」{v.title} 文件读取失败，换下一条")
+                    bump("fail")
+                    done_one(emit, stopped)
+                    return "next"
                 _pc = v.checks or {}
                 _pw, _ph = int(_pc.get("w") or 0), int(_pc.get("h") or 0)
                 _pdur = float(_pc.get("dur") or 0.0)
@@ -4868,10 +4973,30 @@ class ApiTab(QWidget):
                     cimg = ""
                     emit(-1, f"「{v.title}」封面图读不出来({type(e).__name__}),这条用平台截的")
                 try:
-                    r = cl.send(v.path, v.title.strip(), cat, stop=stopped, before_publish=begin, cover=cimg,
-                                cover_upload=omcover.upload, upload_sem=upsem if per_acc > 1 else None,
-                                on_progress=lambda o, s, v=v: emit(v, f"上传 {o * 100 // max(1, s)}%({o >> 20}/{s >> 20}MB)"),
-                                log=lambda m, v=v: emit(v, m + "…"))
+                    for attempt in range(2):
+                        try:
+                            r = cl.send(v.path, v.title.strip(), cat, stop=stopped, before_publish=begin, cover=cimg,
+                                        cover_upload=omcover.upload, upload_sem=upsem if per_acc > 1 else None,
+                                        on_progress=lambda o, s, v=v: emit(v, f"上传 {o * 100 // max(1, s)}%({o >> 20}/{s >> 20}MB)"),
+                                        log=lambda m, v=v: emit(v, m + "…"))
+                            break
+                        except (Unknown, Stopped):
+                            raise
+                        except ApiError as exc:
+                            # 仅上传阶段网络错误可重传一次。进过发布回调、平台拒绝或凭证失效均不重试。
+                            if auto and rid and not exc.code:
+                                raise Unknown("已进入发布阶段，平台未明确拒绝") from exc
+                            if not (auto and force_all) or attempt or rid or exc.code or exc.fatal:
+                                raise
+                            emit(-1, f"「{nick}」{v.title} 上传暂时失败，稍后重传一次")
+                            for _ in range(15):
+                                if stopped() or plan.today() != publish_day:
+                                    raise Stopped("停下了")
+                                time.sleep(0.2)
+                        except Exception as exc:
+                            if auto and rid:
+                                raise Unknown(f"提交后异常({type(exc).__name__})，需核对回执") from exc
+                            raise
                 except Stopped:
                     emit(v, "停下了,没发")
                     return "stop"
@@ -4931,12 +5056,16 @@ class ApiTab(QWidget):
                     with slock:
                         stats["nocov"].append(f"{nick}:{v.title}")
                 bump("ok")
+                if id(v) in reserves:
+                    bump("fill")
                 try:
                     if "id" in rid:
                         _retry(lambda: self.rec.api_finish(rid["id"], "已发", note))
                     else:
                         _retry(lambda: self.rec.api_result(v, "已发", note))
                 except Exception as e:                    # 记录库写不进去(被别的程序锁住):「发布中」那笔还在,不会重发
+                    if auto:
+                        issues.append(f"{nick} 已发布但写入记录失败，请核对")
                     emit(v, "已发(但没记上,去后台核对)")
                     emit(-1, f"「{v.title}」发出去了,但发布记录写不进去({type(e).__name__}),先不挪文件。软件不会再发它;去后台核对一下")
                     done_one(emit, stopped)
@@ -5034,10 +5163,21 @@ class ApiTab(QWidget):
                     try:
                         f.result()
                     except Exception as e:
+                        if auto:
+                            issues.append(f"{n} 发布或同步异常({type(e).__name__})")
                         emit(-1, f"「{n}」发的时候出了没想到的错({type(e).__name__}),这个号后面的先没发;已经发的记着呢")
             not_run = plan_n - stats["ok"] - stats["unsure"]
-            spilled, short = 0, []
-            if not stopped():
+            spilled, short = stats["spilled"], []
+            if auto:
+                try:
+                    actual = self.rec.sent_on(publish_day)
+                    for n in by_acc:
+                        cap = cap_of[n]
+                        if cap is not None and actual.get(n, 0) < cap:
+                            short.append(f"{n} 还差 {cap - actual.get(n, 0)} 条")
+                except Exception as e:
+                    issues.append(f"无法核对最终额度({type(e).__name__})")
+            if not stopped() and not auto:
                 for n in list(by_acc) + full:
                     need = left_of.get(n)
                     if need is None:
@@ -5046,7 +5186,9 @@ class ApiTab(QWidget):
                         spilled += self._spill(n, emit)            # 发够了:多的挪到明天
                     else:
                         short.append(f"{n} 还差 {need - stats['acc_ok'].get(n, 0)} 条")
-            summary = (f"发完了:成功 {stats['ok']} · 没发成 {stats['fail']} · 结果不明 {stats['unsure']}" +
+            breakdown = f"（正常 {stats['ok'] - stats['fill']} · 补位 {stats['fill']}）" if auto else ""
+            summary = (f"发完了:成功 {stats['ok']}{breakdown} · 没发成 {stats['fail']} · 结果不明 {stats['unsure']}" +
+                       (" · " + "；".join(issues) if issues else "") +
                        (f" · 号的密钥坏了没发 {stats['skip']}({'、'.join(stats['bad_acc'])})" if stats["skip"] else "") +
                        (f" · 停下了没发 {not_run}" if stopped() and not_run > 0 else "") +
                        (f" · 发够了,多的 {spilled} 条挪到明天的文件夹({tmr})" if spilled else "") +
@@ -5055,7 +5197,7 @@ class ApiTab(QWidget):
             self._reload_after = bool(spilled)
             self._spilled_nicks = set(by_acc) | set(full) if spilled else set()
             self._cov_after = list(stats["nocov"])
-            bad = stats["fail"] or stats["unsure"] or stats["skip"]
+            bad = stats["fail"] or stats["unsure"] or stats["skip"] or (auto and (issues or short))
             lst = "".join(f"\n · {t[:26]}:{why}" for t, why in stats["fails"][:6]) + \
                 ("\n · …" if len(stats["fails"]) > 6 else "")
             ncl = "".join(f"\n · {t[:34]}" for t in stats["nocov"][:8]) + ("\n · …(全部在下面日志里)" if len(stats["nocov"]) > 8 else "")
@@ -5067,35 +5209,41 @@ class ApiTab(QWidget):
                            bool(bad or stats["nocov"]))
             self._show_bad_after = bool(bad)
             return summary
+        self._popup = None
         self._pub_begin(plan_n)
-        self._start(fn, f"开始发布:{len(rows)} 条," + ("一条一条发" if par == 1 else f"{min(par, len(by_acc))} 个号一起发") +
-                    (f",同一个号一次传 {per_acc} 条" if per_acc > 1 else "") + f",间隔 {gap:g} 秒",
-                    kind="pub", accounts=set(by_acc))
+        started = self._start(fn, f"开始发布:{len(rows)} 条," + ("一条一条发" if par == 1 else f"{min(par, len(by_acc))} 个号一起发") +
+                              (f",同一个号一次传 {per_acc} 条" if per_acc > 1 else "") + f",间隔 {gap:g} 秒",
+                              kind="pub", accounts=set(by_acc))
+        if not started:
+            self._pub_end("未能启动发布")
+        elif auto:
+            return "started"
 
     # ---------------- 定时发布(到点自己点「发布」,发到完为止) ----------------
     def _sched_changed(self):
         its = self.sched.items() if hasattr(self, "sched") else []
         t = self.sched.label() if hasattr(self, "sched") else ""
         note = (self.st.get("sched_notice") or {}).get("api") or {}
-        if note.get("msg") and str(note.get("at", ""))[:10] != bj_str()[:10]:
-            self._clear_notice()                         # 不是今天的:不再挂着(用户 2026-10-24:10-21 那条挂了好几天)
+        if note.get("msg") and not note.get("persistent") and str(note.get("at", ""))[:10] != bj_str()[:10]:
+            self._clear_notice()  # 老版本的非持久提醒
             note = {}
-        bad = f"⏰ 上次定时({note.get('at', '')[5:]})没发成 / 没开始,点这看为什么" if note.get("msg") else ""
-        self.lab_sched.setText(t or ("⏰ 定时发布正在补发剩余视频…" if self._auto == "补发" else ("⏰ 定时发布正在自己发…" if self._auto else bad)))
-        if its:
-            from gui.schedule import short_at
-            lines = [f"• {short_at(p['at'])} → 发 {p['date']}" + ("（剩的直发）" if p.get("force_leftover") else "") for p in its]
-            self.lab_sched.setToolTip("已排好的定时计划：\n" + "\n".join(lines))
-        else:
-            self.lab_sched.setToolTip(note.get("msg", "") if bad and not t and not self._auto else "")
+        bad = "⚠ 定时有异常或没发成，点此查看" if note.get("msg") else ""
+        step = "等待检查" if self._auto == "等检查" else "正在发布"
+        active = f"⏰ {self._sched_date} {step}" if self._auto else ""
+        self.lab_sched.setText(" · ".join(filter(None, (bad, active, t))))
+        from gui.schedule import short_at
+        lines = [f"• {short_at(p['at'])} → 发 {p['date']}" + ("（按账号补足）" if p.get("force_leftover") else "") for p in its]
+        self.lab_sched.setToolTip("\n".join(filter(None, [note.get("msg"), *lines])))
         self.b_sched.setText("停下定时发布" if self._auto else (f"管理定时({len(its)}天)…" if its else "到点自动发…"))
 
     def _sched_note(self, msg: str):
-        """定时没开始 / 没发成(用户 2026-10-18 审查:只写在小日志里看不到):⏰ 那行红字常驻,下次打开软件弹一次。
-        重新定时以后才清掉。"""
+        """保留假期中每次定时异常，直至用户查看确认。"""
         self.say(msg)
         s = dict(self.st.get("sched_notice") or {})
-        s["api"] = {"at": bj_str()[:16], "msg": msg.lstrip("⚠⏰ "), "popped": False}
+        old = (s.get("api") or {}).get("msg", "")
+        at = bj_str()[:16]
+        message = (old + "\n" if old else "") + f"[{at}] " + msg.lstrip("⚠⏰ ")
+        s["api"] = {"at": at, "msg": message, "popped": False, "persistent": True}
         self.st["sched_notice"] = s
         self.st.save()
         self._sched_changed()
@@ -5103,7 +5251,7 @@ class ApiTab(QWidget):
     def _pop_notice(self):
         s = dict(self.st.get("sched_notice") or {})
         note = dict(s.get("api") or {})
-        if not self._notice0 or not note.get("msg") or note.get("popped"):
+        if not self._notice0 or not note.get("msg") or note.get("popped") or self._auto or self.sched.pending():
             return
         note["popped"] = True
         s["api"] = note
@@ -5121,15 +5269,18 @@ class ApiTab(QWidget):
     def _ack_notice(self, _e=None):
         """点那行红字:说一遍为什么,点「知道了」就不再挂着。"""
         note = (self.st.get("sched_notice") or {}).get("api") or {}
-        if not note.get("msg") or (hasattr(self, "sched") and self.sched.label()) or self._auto:
+        if not note.get("msg"):
             return
-        QMessageBox.information(self, "上次定时没发成", f"16 个号上次的定时({note.get('at', '')})没发成 / 没开始:\n\n{note['msg']}")
-        self._clear_notice()
+        QMessageBox.information(self, "定时发布记录", note["msg"])
+        if (self.st.get("sched_notice") or {}).get("api") == note:
+            self._clear_notice()
         self._sched_changed()
 
     def schedule_clicked(self):
         if self._auto:
-            if ask(self, "定时发布", "定时发布正在自己发。停下来吗?(手上这条做完就停,已经发的记着)", "停下", "接着发"):
+            token = self._sched_token
+            if (ask(self, "定时发布", "定时发布正在自己发。停下来吗?(手上这条做完就停,已经发的记着)", "停下", "接着发")
+                    and token == self._sched_token):
                 self._sched_user_stopped = True
                 if self._auto == "发":
                     self.stop()
@@ -5138,30 +5289,31 @@ class ApiTab(QWidget):
             return
         from gui.schedule import ask_schedule
         dates = [self.c_date.itemData(i) for i in range(self.c_date.count()) if self.c_date.itemData(i)]
-        if not dates:
+        if not dates and not self.sched.items():
             QMessageBox.information(self, "定时发布", "还没有能选的日期。")
             return
-        r = ask_schedule(self, "定时发布 · 16 个号", dates, self.day(),
-                         "可一次连排多天（如明天 1.1 + 后天 1.2）。到点先发处理好的视频；勾选下方选项后，正常发完还有剩的不管有没有问题也会直接发完（仍守每日规定条数）。",
+        ask_schedule(self, "定时发布 · 16 个号", dates, self.day(),
+                         "按账号优先发正常视频。补位仍会跳过重复、未检查、疑似放错账号及需人工确认的视频。",
                          head="接口发是软件到点自己一条条发：到点前、发完前电脑不能关，软件保持开着（屏幕可熄，软件自动防休眠）。",
                          time_label="几点开始发(北京时间):", overview=self._sched_overview,
                          scheduler=self.sched, default_force=True)
-        if r:
-            self._clear_notice()
-            self.sched.add(*r, force_leftover=True)
-        elif self.sched.items():
-            self._clear_notice()
-            self._sched_changed()
+        self._sched_changed()
 
-    def _sched_overview(self, date: str) -> str:
-        """定时框最上面的总览:这天每个号还有几条没发(到点还有问题的不发,所以是「最多」)。"""
+    def _sched_overview(self, date: str, publish_day: str = "") -> str:
+        """按实际发布日估算。素材不足的账号在排期时就列出来。"""
         per: dict[str, int] = {}
         for v in apisrc.videos(self.roots(), date, self.known(), self.picked(date)):
             if not self.rec.blocked(v.path):
                 per[v.account] = per.get(v.account, 0) + 1
-        if not per:
-            return "这天没有要发的视频(都发过了 / 还没有素材)"
-        return (f"最多发 {sum(per.values())} 条(到点还有问题的不发):" +
+        day = publish_day or plan.today()
+        sent = self.rec.sent_on(day)
+        shortage = []
+        for n in apiacc.nicks():
+            need = plan.left_today(self.rec, self.st, n, day=day, sent=sent)
+            if need and need > per.get(n, 0):
+                shortage.append(f"{n} 缺 {need - per.get(n, 0)} 条")
+        warning = ("⚠ 检查前就不足：" + "、".join(shortage) + "\n") if shortage else ""
+        return (warning + f"未发素材 {sum(per.values())} 条（检查前估算）:" +
                 "、".join(f"{n} {k} 条" for n, k in sorted(per.items(), key=lambda x: -x[1])))
 
     def _sched_fire(self, date: str):
@@ -5171,7 +5323,9 @@ class ApiTab(QWidget):
         from gui.schedule import keep_awake
         fired_item = getattr(self.sched, "last_fired", None) or {}
         self._sched_force_leftover = bool(fired_item.get("force_leftover", False))
-        self._sched_force_done = False
+        self._sched_token = uuid.uuid4().hex
+        self._sched_date = date
+        self._sched_day = plan.today()
         self._sched_user_stopped = False
         self._auto = "等检查"
         keep_awake("定时-api-发", True)
@@ -5179,106 +5333,57 @@ class ApiTab(QWidget):
         self.k_bad.setChecked(False)
         self.e_find.clear()
         self.tree.clearSelection()
-        if self.c_date.findData(date) < 0:
-            self.reload_dates()
-        if self.c_date.findData(date) < 0:
-            self._sched_end(f"⚠ 到点了,但没有「{date}」这天的素材,定时发布没开始", problem=True)
-            return
-        if self.day() == date:
-            self.reload_dates()                           # 同一天也重读(员工可能加了视频);会自动检查新的
-        else:
-            self.set_day(date)                            # 换日期会自己重读 + 自动检查
-        self._sched_wait = 0
-        self._auto_poll()
-
-    def _has_forceable_leftovers(self) -> bool:
-        """检查当前日期里是否还有未发、文件可读、且所属账号今日还有额度的剩余视频。"""
         try:
-            sent0 = self.rec.sent_on(plan.today())
-        except Exception:
-            sent0 = {}
-        left_cache: dict[str, int | None] = {}
-        for i, v in enumerate(self.videos):
-            if self._sent(i):
-                continue
-            try:
-                if self.rec.blocked(v.path):
-                    continue
-            except Exception:
-                continue
-            if (v.checks or {}).get("bad_read"):
-                continue
-            if not (os.path.isfile(v.path) and os.path.getsize(v.path) > 1024):
-                continue
-            if v.account not in left_cache:
-                left_cache[v.account] = plan.left_today(self.rec, self.st, v.account, sent=sent0)
-            left = left_cache[v.account]
-            if left is None or left > 0:
-                return True
-        return False
+            if self.c_date.findData(date) < 0:
+                self.reload_dates()
+            if self.c_date.findData(date) < 0:
+                self._sched_end(f"⚠ 到点了,但没有「{date}」这天的素材,定时发布没开始", problem=True)
+                return
+            if self.day() == date:
+                self.reload_dates()
+            else:
+                self.set_day(date)
+            self._sched_wait = 0
+            self._auto_poll()
+        except Exception as e:
+            self._sched_end(f"⚠ {date} 定时准备失败: {type(e).__name__}", problem=True)
 
-    def _sched_force_pass(self):
-        """定时第二轮：正常视频发完后，把剩下未发的（不管软问题标记）补发出去。"""
-        from PySide6.QtCore import QTimer
-        if self._auto != "补发":
+    def _auto_poll(self, token=None):
+        """只等待本次检查。补位在同一发布任务内完成，无第二个延时发布回调。"""
+        if self._auto != "等检查" or (token is not None and token != self._sched_token):
+            return
+        if self.day() != self._sched_date or plan.today() != self._sched_day:
+            self._sched_end("⚠ 素材日期已切换或已跨天，定时发布未开始", problem=True)
             return
         if self.busy():
-            self._sched_wait = getattr(self, "_sched_wait", 0) + 1
-            if self._sched_wait > 120:
-                self._sched_end("⏰ 定时第一轮发完，等待刷新超时未补发剩余视频", problem=False)
+            self._sched_wait += 1
+            if self._sched_wait > 360:
+                self._sched_end("⚠ 等检查超时，定时发布没开始", problem=True)
                 return
-            QTimer.singleShot(1000, self._sched_force_pass)
+            QTimer.singleShot(5000, lambda t=self._sched_token: self._auto_poll(t))
             return
         self.k_bad.setChecked(False)
         self.e_find.clear()
         self.tree.clearSelection()
         self._auto_box = None
-        self.run_publish(auto=True, force_all=True)
-        if self.busy():
+        try:
+            result = self.run_publish(auto=True, force_all=self._sched_force_leftover)
+        except Exception as e:
+            self._sched_end(f"⚠ {self._sched_date} 定时启动异常: {type(e).__name__}", problem=True)
+            return
+        if result == "started":
             self._auto = "发"
             self._sched_changed()
+        elif result == "full":
+            self._sched_end("⏰ 今天已发满，无需补发")
         else:
-            self._sched_end("⏰ 定时发布全部结束（剩余视频均已发满或不可发）", problem=False)
-
-    def _auto_poll(self):
-        """到点以后:等自动检查做完再发(最多等 30 分钟)。"""
-        from PySide6.QtCore import QTimer
-        if self._auto != "等检查":
-            return
-        if self.busy():
-            self._sched_wait += 1
-            if self._sched_wait > 360:
-                self.stop()
-                self._sched_end("⚠ 等检查等了 30 分钟还没做完,定时发布没开始", problem=True)
-                return
-            QTimer.singleShot(5000, self._auto_poll)
-            return
-        self.k_bad.setChecked(False)                      # 发全部:不管「只看有问题的」/ 搜索 / 选中
-        self.e_find.clear()
-        self.tree.clearSelection()
-        self._auto_box = None
-        self.run_publish(auto=True)
-        if self.busy():
-            self._auto = "发"
-            self._sched_changed()
-        elif getattr(self, "_sched_force_leftover", False) and not getattr(self, "_sched_force_done", False):
-            self._sched_force_done = True
-            self.say("⏰ 没有无问题视频，按定时设置直接发剩余视频…")
-            self._auto_box = None
-            self.run_publish(auto=True, force_all=True)
-            if self.busy():
-                self._auto = "发"
-                self._sched_changed()
-            else:
-                why = getattr(self._auto_box, "last", "") if self._auto_box else ""
-                self._sched_end("⚠ 定时发布没发:" + (why or "没有能发的(都发过了 / 文件损坏 / 已发满)"), problem=True)
-        else:
-            why = getattr(self._auto_box, "last", "") if self._auto_box else ""
-            self._sched_end("⚠ 定时发布没发:" + (why or "没有能发的(都发过了 / 有问题的不发)"), problem=True)
+            why = self._auto_box.last if self._auto_box else ""
+            self._sched_end(f"⚠ {self._sched_date} 定时未启动: " + (why or "没有能发的或任务已占用"), problem=True)
 
     def _sched_end(self, msg: str, problem: bool = False):
         from gui.schedule import keep_awake
         self._auto = ""
+        self._sched_token = None
         keep_awake("定时-api-发", False)
         if problem and msg:
             self._sched_note(msg)                         # 红字常驻 + 下次打开弹一次(里面会写日志)

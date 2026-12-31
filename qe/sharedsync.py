@@ -494,6 +494,14 @@ class AccountLockGroup:
         self._stop_ev = threading.Event()
         self._thr: threading.Thread | None = None
 
+    def verify(self, account: str, directory: Path | None):
+        """定时发布要求实际持锁。未启用共享同步时沿用单机模式。"""
+        if directory is None:
+            return
+        lock = _read_lock(_lock_file(directory / "locks", account))
+        if not lock or lock.get("owner_id") != self.my_owner or _is_expired(lock, time.time()):
+            raise OSError("未能确认共享盘账号锁")
+
     def acquire(self) -> tuple[list[str], dict[str, dict[str, Any]]]:
         seen: set[str] = set()
         for acc in self.requested:
@@ -719,12 +727,15 @@ def sync_from_shared(
     days: int = 35,
     my_mid: str | None = None,
     force_full: bool = False,
+    *, strict: bool = False,
 ) -> dict[str, int]:
     """把共享盘公共账本里【其他电脑】的发布 / 撤回记录增量合并进本机 Records。
     利用字节偏移缓存，无变化时 <1ms 返回。返回 {'merged': int, 'unsent': int, 'moved': int}。"""
     out = {"merged": 0, "unsent": 0, "moved": 0}
     ld = _ledger_dir(st, create=False)
-    if ld is None or not ld.is_dir() or rec is None or not hasattr(rec, "apply_shared_events"):
+    if strict and ld is not None and hasattr(rec, "apply_shared_events"):
+        ld.mkdir(parents=True, exist_ok=True)
+    if ld is None or (not strict and not ld.is_dir()) or rec is None or not hasattr(rec, "apply_shared_events"):
         return out
 
     me = my_mid or machine_id()
@@ -736,13 +747,15 @@ def sync_from_shared(
     try:
         files = sorted(ld.iterdir(), key=lambda p: p.name)
     except OSError:
+        if strict:
+            raise
         return out
 
     events: list[dict[str, Any]] = []
     pending_offsets: list[tuple[tuple[str, str, str], int]] = []
     for fp in files:
         name = fp.name
-        if not name.endswith(".jsonl") or not fp.is_file():
+        if not name.endswith(".jsonl") or (not strict and not fp.is_file()):
             continue
         if name.endswith(my_tag):
             continue  # 跳过本机自己的账本
@@ -752,6 +765,8 @@ def sync_from_shared(
         try:
             fsize = fp.stat().st_size
         except OSError:
+            if strict:
+                raise
             continue
         with _STATE_LOCK:
             prev_off = 0 if force_full else _LEDGER_OFFSETS.get(okey, 0)
@@ -764,7 +779,11 @@ def sync_from_shared(
                 f.seek(prev_off)
                 chunk = f.read()
         except OSError:
+            if strict:
+                raise
             continue
+        if strict and (len(chunk) < fsize - prev_off or not chunk.endswith(b"\n")):
+            raise OSError("共享账本尚未写完")
         if not chunk:
             continue
         # 只消费完整换行结尾的行，防止刚好读到另一台电脑半行写入
@@ -780,6 +799,8 @@ def sync_from_shared(
             try:
                 ev = json.loads(s)
             except ValueError:
+                if strict:
+                    raise
                 continue
             if isinstance(ev, dict) and ev.get("machine_id") != me:
                 events.append(ev)
@@ -792,6 +813,8 @@ def sync_from_shared(
             out["unsent"] = int(res.get("unsent") or 0)
             out["moved"] = int(res.get("moved") or 0)
         except Exception:
+            if strict:
+                raise
             return out
 
     if pending_offsets:

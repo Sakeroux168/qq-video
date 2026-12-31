@@ -61,10 +61,11 @@ def short_at(at: str) -> str:
 class Scheduler(QObject):
     """一页一个。fire(date) = 到点了,开始发 date 那天的。changed() = 定了 / 取消了 / 到点了(界面刷新提示)。"""
 
-    def __init__(self, st, key: str, say, fire, changed=lambda: None, parent=None, problem=None):
+    def __init__(self, st, key: str, say, fire, changed=lambda: None, parent=None, problem=None, ready=None):
         super().__init__(parent)
         self.st, self.key, self.say, self.fire, self.changed = st, key, say, fire, changed
         self.problem = problem or say                  # 没发成 / 没开始:要人一定看到的(16 个号页:红字常驻 + 下次打开弹框)
+        self.ready = ready
         self.last_fired: dict | None = None
         self.timer = QTimer(self)
         self.timer.setInterval(15000)
@@ -134,7 +135,7 @@ class Scheduler(QObject):
             it["force_leftover"] = True
         self._save_items([it])
         self._arm()
-        extra = "（正常发完后剩的不管问题直接全发）" if force_leftover else ""
+        extra = "（按账号补足额度）" if force_leftover else ""
         self.say(f"⏰ 定好了:{short_at(at)}(北京时间)开始发 {date} 的{extra},发到完为止。电脑别关机,软件和创作罐头开着(罐头最小化没关系)")
         self.changed()
 
@@ -147,9 +148,15 @@ class Scheduler(QObject):
         its.append(it)
         self._save_items(its)
         self._arm()
-        extra = "（剩的不管问题直接发）" if force_leftover else ""
+        extra = "（按账号补足额度）" if force_leftover else ""
         self.say(f"⏰ 已加入定时队列({len(its)} 天):{short_at(at)}(北京时间)发 {date} 的{extra}。电脑别关机,软件保持开着")
         self.changed()
+
+    def remove_item(self, item: dict):
+        # 窗口打开期间可能正好到点，不能沿用打开时的行号。
+        items = self.items()
+        if item in items:
+            self.remove(items.index(item))
 
     def remove(self, idx: int):
         its = self.items()
@@ -182,13 +189,21 @@ class Scheduler(QObject):
         if p["at"] > now_str():
             self.changed()                              # 刷新「还有多久」
             return
+        if self.ready is not None:
+            if p["at"][:10] != now_str()[:10]:
+                self.remove_item(p)
+                self.problem(f"⚠ {p['date']} 的定时已跨天({p['at']})，未执行，请重新安排")
+                return
+            if not self.ready():
+                self.changed()
+                return
         rest = its[1:]
         self._save_items(rest)
         if not rest:
             self.timer.stop()
             keep_awake(f"定时-{self.key}", False)
         self.last_fired = dict(p)
-        extra = "（发完后剩的直接全发）" if p.get("force_leftover") else ""
+        extra = "（按账号补足额度）" if p.get("force_leftover") else ""
         self.say(f"⏰ 到点了({p['at']}),开始发 {p['date']} 的{extra}" + (f"（队列里还有 {len(rest)} 天待发）" if rest else ""))
         self.changed()
         self.fire(p["date"])
@@ -199,7 +214,7 @@ class Scheduler(QObject):
             return ""
         p = its[0]
         if len(its) == 1:
-            ex = " · 剩的直发" if p.get("force_leftover") else ""
+            ex = " · 按账号补足额度" if p.get("force_leftover") else ""
             return f"⏰ {short_at(p['at'])} 开始发 {p['date']} 的(还有 {left_text(p['at'])}{ex})"
         return f"⏰ 已排 {len(its)} 天 · 下一班 {short_at(p['at'])} 发 {p['date']}(还有 {left_text(p['at'])})"
 
@@ -209,7 +224,7 @@ def ask_schedule(parent, title: str, dates: list[str], cur: str, note: str = "",
                  scheduler: Scheduler | None = None, default_force: bool = False) -> tuple[str, str] | None:
     """弹框选:哪天的素材、哪天几点发(北京时间)。
     - scheduler=None（教育号等单次定时）:返回 (「YYYY-MM-DD HH:MM」, 素材日期);不定了返回 None。
-    - scheduler!=None（16+ 个号多天定时队列）:支持一次连续排多天（如 1.1 + 1.2）并勾选「正常发完后剩的不管问题直接发」，
+    - scheduler!=None（16+ 个号多天定时队列）:支持一次连续排多天（如 1.1 + 1.2）并勾选「正常发完后按账号补足额度」，
       改动实时写入 scheduler，关闭时返回 None。"""
     from PySide6.QtWidgets import QApplication, QMessageBox
     if scheduler is not None:
@@ -289,7 +304,7 @@ def ask_schedule(parent, title: str, dates: list[str], cur: str, note: str = "",
 def _ask_schedule_queue(parent, title: str, dates: list[str], cur: str, scheduler: Scheduler, *,
                         note: str = "", tip: str = "", head: str = "",
                         time_label: str = "几点开始发(北京时间):", overview=None, default_force: bool = True):
-    """多天定时队列管理弹窗（支持连续排 1.1、1.2、1.3 等多天，每条可单独删除，支持「发完剩的不管问题直接发」）。"""
+    """多天定时队列管理弹窗（支持连续排 1.1、1.2、1.3 等多天，每条可单独删除，支持「发完按账号补足额度」）。"""
     from PySide6.QtWidgets import QApplication, QMessageBox
     from qe.folders import day_of
     dlg = QDialog(parent)
@@ -346,7 +361,7 @@ def _ask_schedule_queue(parent, title: str, dates: list[str], cur: str, schedule
     e_time.setDisplayFormat("HH:mm")
     f.addRow(time_label, e_time)
 
-    ck_force = QCheckBox("正常发完后，有剩的不管有没有问题直接发完（仍守每日规定条数，不发损坏/已发过的）")
+    ck_force = QCheckBox("按账号补足每日额度（正常视频优先，允许横屏、比例、标题格式、日期和话题问题）")
     ck_force.setChecked(bool(default_force))
     f.addRow(ck_force)
 
@@ -363,7 +378,7 @@ def _ask_schedule_queue(parent, title: str, dates: list[str], cur: str, schedule
     add_row.addWidget(b_add)
     f.addRow(add_row)
 
-    cache: dict[str, str] = {}
+    cache: dict[tuple[str, str], str] = {}
 
     def sync_day_from_date(*_a):
         md = day_of(c_date.currentText())
@@ -373,15 +388,16 @@ def _ask_schedule_queue(parent, title: str, dates: list[str], cur: str, schedule
     def show_sum(*_a):
         date = c_date.currentText()
         at = f"{c_day.currentData()} {e_time.time().toString('HH:mm')}"
-        if overview and date and date not in cache:
+        key = (date, c_day.currentData())
+        if overview and date and key not in cache:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
-                cache[date] = overview(date) or ""
+                cache[key] = overview(*key) or ""
             except Exception as e:
-                cache[date] = f"(数不出来:{type(e).__name__})"
+                cache[key] = f"(数不出来:{type(e).__name__})"
             finally:
                 QApplication.restoreOverrideCursor()
-        what = cache.get(date, "")
+        what = cache.get(key, "")
         lab_sum.setText(f"{date or '?'} 的素材 → {short_at(at)}(北京时间)开始发" + (f"\n{what}" if what else ""))
 
     def pick_next_unscheduled():
@@ -421,17 +437,17 @@ def _ask_schedule_queue(parent, title: str, dates: list[str], cur: str, schedule
             empty.setObjectName("muted")
             list_lay.addWidget(empty)
             return
-        for idx, p in enumerate(its):
+        for p in its:
             row = QHBoxLayout()
             row.setSpacing(8)
-            ex = " · 剩的不管问题直发" if p.get("force_leftover") else ""
+            ex = " · 按账号补足额度" if p.get("force_leftover") else ""
             lb = QLabel(f"⏰  {short_at(p['at'])}  →  发 {p['date']} 素材  （还有 {left_text(p['at'])}{ex}）")
             lb.setWordWrap(True)
             row.addWidget(lb, 1)
             b_del = QPushButton("删掉")
             b_del.setObjectName("ghost")
             b_del.setFixedHeight(26)
-            b_del.clicked.connect(lambda _=False, i=idx: (scheduler.remove(i), refresh_list(), pick_next_unscheduled()))
+            b_del.clicked.connect(lambda _=False, item=p: (scheduler.remove_item(item), refresh_list(), pick_next_unscheduled()))
             row.addWidget(b_del)
             list_lay.addLayout(row)
 
@@ -473,4 +489,10 @@ def _ask_schedule_queue(parent, title: str, dates: list[str], cur: str, schedule
 
     refresh_list()
     pick_next_unscheduled()
-    dlg.exec()
+    b_add.setEnabled(bool(dates))
+    # 定时器也可能在模态窗口内触发，保留当前编辑的日期和时间。
+    scheduler.timer.timeout.connect(refresh_list)
+    try:
+        dlg.exec()
+    finally:
+        scheduler.timer.timeout.disconnect(refresh_list)
