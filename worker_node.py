@@ -320,27 +320,19 @@ def unique_path(dst: str) -> str:
 
 def safe_move(src: str, dst: str) -> str:
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    tgt = unique_path(dst)
-    try:
-        os.replace(src, tgt)
-        return tgt
-    except OSError:
-        tmp = tgt + f".tmp_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+    # 同一共享目录树内备份及提交，禁止覆盖；移动失败时保留源文件。
+    for _ in range(10):
+        tgt = unique_path(dst)
         try:
-            shutil.copy2(src, tmp)
-            os.replace(tmp, tgt)
-            try:
-                os.remove(src)
-            except OSError:
-                pass
+            if os.name == "nt":
+                os.rename(src, tgt)
+            else:
+                os.link(src, tgt)
+                os.unlink(src)
             return tgt
-        except Exception:
-            try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except OSError:
-                pass
-            raise
+        except FileExistsError:
+            continue
+    raise FileExistsError(dst)
 
 
 def _target_max_kbps(info: dict | None, cq: int = 24) -> int:
@@ -604,9 +596,9 @@ class WorkerNode:
         tid = task["task_id"]
         src = safe_join(self.share_root, task.get("rel_path", ""))
         if not src or not os.path.isfile(src):
-            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+            return {"ok": False, "error_code": "source_missing", "error": f"source not found: {task.get('rel_path')}"}
         if not self.ff:
-            return {"ok": False, "error": "missing ffmpeg.exe"}
+            return {"ok": False, "error_code": "ffmpeg_missing", "error": "missing ffmpeg.exe"}
         cq = max(21, min(24, int(task.get("cq") or 24)))
         keep_orig = bool(task.get("keep_orig", True))
         crf_map = {21: "21", 22: "21", 23: "22", 24: "23"}
@@ -696,11 +688,11 @@ class WorkerNode:
             out_rel = str(task.get("out_rel") or "").strip()
             out_abs = safe_join(self.share_root, out_rel)
         if not src or not os.path.isfile(src):
-            return {"ok": False, "error": f"source not found: {unc_src or task.get('rel_path')}"}
+            return {"ok": False, "error_code": "source_missing", "error": f"source not found: {unc_src or task.get('rel_path')}"}
         if not out_abs:
             return {"ok": False, "error": f"invalid out path: {unc_out or task.get('out_rel')}"}
         if not self.ff:
-            return {"ok": False, "error": "missing ffmpeg.exe"}
+            return {"ok": False, "error_code": "ffmpeg_missing", "error": "missing ffmpeg.exe"}
 
         enable_resize = bool(task.get("enable_resize", True))
         orientation = str(task.get("orientation") or "auto")
@@ -830,9 +822,9 @@ class WorkerNode:
         tid = task["task_id"]
         src = safe_join(self.share_root, task.get("rel_path", ""))
         if not src or not os.path.isfile(src):
-            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+            return {"ok": False, "error_code": "source_missing", "error": f"source not found: {task.get('rel_path')}"}
         if not self.ff:
-            return {"ok": False, "error": "missing ffmpeg.exe"}
+            return {"ok": False, "error_code": "ffmpeg_missing", "error": "missing ffmpeg.exe"}
         start_sec = float(task.get("start_sec") or 0)
         if start_sec <= 1.0:
             return {"ok": False, "error": f"invalid trim time: {start_sec}"}
@@ -856,11 +848,27 @@ class WorkerNode:
                 return {"ok": False, "error": f"trim failed: {err or 'empty output'}"}
             bak_dir = src_p.parent / OUTRO_BAK_DIR
             bak_dir.mkdir(parents=True, exist_ok=True)
-            bak_p = safe_move(str(src_p), str(bak_dir / src_p.name))
             out_p = src_p.with_suffix(".mp4")
-            dst_tmp = out_p.with_suffix(".mp4.part")
-            shutil.copy2(str(tmp_local), str(dst_tmp))
-            os.replace(str(dst_tmp), str(out_p))
+            fd, stage = tempfile.mkstemp(dir=src_p.parent, prefix=".qe-cut-")
+            os.close(fd)
+            try:
+                shutil.copy2(tmp_local, stage)
+                if os.path.getsize(stage) != tmp_local.stat().st_size:
+                    raise OSError("剪片尾写回不完整")
+                bak_p = safe_move(str(src_p), str(bak_dir / src_p.name))
+                try:
+                    out_p = Path(safe_move(stage, str(out_p)))
+                except OSError:
+                    try:
+                        restored = safe_move(bak_p, str(src_p))
+                    except OSError as exc:
+                        raise OSError(f"剪片尾回滚失败，原片保留在 {bak_p}") from exc
+                    raise OSError(f"剪片尾提交失败，原片恢复至 {restored}")
+            finally:
+                try:
+                    os.remove(stage)
+                except FileNotFoundError:
+                    pass
             return {
                 "ok": True,
                 "out_rel": rel_from(self.share_root, str(out_p)),
@@ -923,9 +931,9 @@ class WorkerNode:
     def _do_audio_check(self, task: dict) -> dict:
         src = safe_join(self.share_root, task.get("rel_path", ""))
         if not src or not os.path.isfile(src):
-            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+            return {"ok": False, "error_code": "source_missing", "error": f"source not found: {task.get('rel_path')}"}
         if not self.ff:
-            return {"ok": False, "error": "missing ffmpeg.exe"}
+            return {"ok": False, "error_code": "ffmpeg_missing", "error": "missing ffmpeg.exe"}
         has_audio = task.get("has_audio")
         dur = float(task.get("dur") or 0.0)
         if has_audio is False:
@@ -984,9 +992,9 @@ class WorkerNode:
     def _do_extract_frames(self, task: dict) -> dict:
         src = safe_join(self.share_root, task.get("rel_path", ""))
         if not src or not os.path.isfile(src):
-            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+            return {"ok": False, "error_code": "source_missing", "error": f"source not found: {task.get('rel_path')}"}
         if not self.ff:
-            return {"ok": False, "error": "missing ffmpeg.exe"}
+            return {"ok": False, "error_code": "ffmpeg_missing", "error": "missing ffmpeg.exe"}
         mode = str(task.get("mode") or "outro")
         dur = float(task.get("dur") or 0.0)
         w = int(task.get("w") or 0)
@@ -1052,9 +1060,9 @@ class WorkerNode:
     def _do_slim_vertical(self, task: dict) -> dict:
         src = safe_join(self.share_root, task.get("rel_path", ""))
         if not src or not os.path.isfile(src):
-            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+            return {"ok": False, "error_code": "source_missing", "error": f"source not found: {task.get('rel_path')}"}
         if not self.ff:
-            return {"ok": False, "error": "missing ffmpeg.exe"}
+            return {"ok": False, "error_code": "ffmpeg_missing", "error": "missing ffmpeg.exe"}
         cq = max(21, min(24, int(task.get("cq") or 23)))
         min_save = float(task.get("min_save_ratio", 0.20))
         sp = Path(src)
@@ -1159,9 +1167,9 @@ class WorkerNode:
     def _do_blur_video(self, task: dict) -> dict:
         src = safe_join(self.share_root, task.get("rel_path", ""))
         if not src or not os.path.isfile(src):
-            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+            return {"ok": False, "error_code": "source_missing", "error": f"source not found: {task.get('rel_path')}"}
         if not self.ff:
-            return {"ok": False, "error": "missing ffmpeg.exe"}
+            return {"ok": False, "error_code": "ffmpeg_missing", "error": "missing ffmpeg.exe"}
         boxes = [b for b in (task.get("boxes") or []) if isinstance(b, dict) and b.get("ratio")]
         if not boxes:
             return {"ok": False, "error": "empty blur boxes"}
@@ -1254,9 +1262,9 @@ class WorkerNode:
     def _do_cut_video(self, task: dict) -> dict:
         src = safe_join(self.share_root, task.get("rel_path", ""))
         if not src or not os.path.isfile(src):
-            return {"ok": False, "error": f"source not found: {task.get('rel_path')}"}
+            return {"ok": False, "error_code": "source_missing", "error": f"source not found: {task.get('rel_path')}"}
         if not self.ff:
-            return {"ok": False, "error": "missing ffmpeg.exe"}
+            return {"ok": False, "error_code": "ffmpeg_missing", "error": "missing ffmpeg.exe"}
         spans = [(float(s[0]), float(s[1])) for s in (task.get("spans") or []) if len(s) == 2 and float(s[1]) > float(s[0])]
         if not spans:
             return {"ok": False, "error": "empty cut spans"}

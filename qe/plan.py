@@ -189,16 +189,9 @@ def left_today(rec, st, nick: str, day: str = "", sent: dict | None = None) -> i
 def move_noclobber(path: str, dst_dir: str) -> str:
     """挪到 dst_dir(没有就建),同名的不盖:后面加 (2)。返回新位置。"""
     import os
-    import shutil
-    os.makedirs(dst_dir, exist_ok=True)
-    stem, ext = os.path.splitext(os.path.basename(path))
-    dst = os.path.join(dst_dir, stem + ext)
-    k = 2
-    while os.path.exists(dst):
-        dst = os.path.join(dst_dir, f"{stem} ({k}){ext}")
-        k += 1
-    shutil.move(path, dst)
-    return dst
+    from .fsops import safe_move_file, unique
+    dst = unique(os.path.join(dst_dir, os.path.basename(path)))
+    return safe_move_file(path, dst)
 
 
 def day_counts(rec, day: str) -> dict[str, int]:

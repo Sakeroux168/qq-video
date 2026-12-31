@@ -394,7 +394,7 @@ def _exec_store_op(kind: str, op: str, kw: dict, adj=None):
 _REC_ALLOW = frozenset({
     "prepared", "failed", "mark_batch_published", "manual_published",
     "api_result", "api_begin", "try_begin", "mark_moved", "relink",
-    "api_finish", "resolve_unsure", "resolve_found", "note_once", "repath",
+    "api_finish", "resolve_unsure", "resolve_found", "resolve_snapshot", "note_once", "repath",
     "mark_sent", "mark_failed_published", "drop_batch", "mark_unsent", "void_sent_by_id", "undo_sent",
     "unsure_paths", "failed_in_batch", "ready_in_batch", "staged_rows_in_batch", "reconcile_staged", "unstage_path",
     "status_of", "blocked",

@@ -5,6 +5,7 @@
 - 跨盘(X: → Z: 这种不同共享):逐个文件 复制 → 核对大小 → 删原文件;原文件删不掉就把刚复制的删掉,当没挪。
 - 被占着(别的程序开着):等 2 秒再试一次,还不行报「某某文件被占着,关掉再挪」。
 """
+import tempfile
 import errno
 import os
 import shutil
@@ -19,10 +20,18 @@ def _busy_name(path: str) -> str:
     return os.path.basename(path) or path
 
 
+def _commit_new(src: str, dst: str):
+    if os.name == "nt":
+        os.rename(src, dst)  # Windows/SMB：目标存在即失败
+    else:
+        os.link(src, dst)
+        os.unlink(src)
+
+
 def _replace(src: str, dst: str):
     for k in range(2):
         try:
-            os.rename(src, dst)                       # 不用 os.replace:检查完到挪之间目标被建出来也不会被盖掉
+            _commit_new(src, dst)
             return
         except PermissionError:
             if k:
@@ -49,27 +58,39 @@ def safe_move_file(src: str, dst: str) -> str:
     except OSError as e:
         if not _cross_device(e):
             raise MoveError(f"「{_busy_name(src)}」挪不动:{e.strerror or e}")
-    # 跨盘:复制 → 核对 → 删原文件
+    # 共享盘跨卷：写入私有临时文件，提交时才决定名字。并发撞名保留双方。
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst) or ".", prefix=".qe-move-")
+    os.close(fd)
     try:
-        shutil.copy2(src, dst)
-        if os.path.getsize(src) != os.path.getsize(dst):
+        shutil.copy2(src, tmp)
+        copied = os.stat(tmp)
+        if os.path.getsize(src) != copied.st_size:
             raise MoveError(f"「{_busy_name(src)}」复制过去大小不对,没挪")
-    except Exception:
+        target = dst
+        for _ in range(10):
+            try:
+                _commit_new(tmp, target)
+                break
+            except FileExistsError:
+                target = unique(dst)
+        else:
+            raise MoveError("归档时反复遇到同名文件，原文件已保留")
+    finally:
         try:
-            os.remove(dst)
-        except OSError:
+            os.remove(tmp)
+        except FileNotFoundError:
             pass
-        raise
     for k in range(2):
         try:
             os.remove(src)
-            return dst
+            return target
         except PermissionError:
             if k:
-                os.remove(dst)                     # 原文件删不掉:把复制的删掉,当没挪(不留两份)
-                raise MoveError(f"「{_busy_name(src)}」被别的程序占着,关掉再挪(这条没挪)")
+                # 仅在文件标识仍可确认时撤销本次复制，不能删除别人的文件。
+                if copied.st_ino and os.path.samestat(copied, os.stat(target)):
+                    os.remove(target)
+                raise MoveError(f"「{_busy_name(src)}」被占用，没能删除原文件，请检查 {target}")
             time.sleep(2)
-    return dst
 
 
 def unique(path: str) -> str:

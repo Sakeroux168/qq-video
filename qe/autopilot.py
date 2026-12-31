@@ -922,13 +922,17 @@ def _clean_emptied_dirs(st, pub_dirs: dict[str, dict]) -> list[str]:
             continue
         files = [p for p in paths if os.path.isfile(p)]
         rest = [p for p in files if not apisrc.is_junk_file(os.path.basename(p))]
-        junk = [p for p in files if apisrc.is_junk_file(os.path.basename(p))]
+        junk = [p for p in files if os.path.basename(p).lower() in apisrc.JUNK_FILES]
+        if len(rest) + len(junk) != len(files):
+            continue  # 下载/转码临时文件可能仍在写入
         try:
             dest = apisrc.archive_dir(st, "", acc)
             for vp_sub in vert_subs:
                 v_dest = os.path.join(dest, vertical.VERT_DIR)
                 for vn in list(os.listdir(vp_sub)):
                     vfp = os.path.join(vp_sub, vn)
+                    if os.path.splitext(vn)[1].lower() in apisrc.VIDEO_EXTS:
+                        raise OSError("清理期间有新视频写入，保留目录")
                     if os.path.isfile(vfp) and not apisrc.is_junk_file(vn):
                         plan.move_noclobber(vfp, v_dest)
             for p in rest:
@@ -936,7 +940,19 @@ def _clean_emptied_dirs(st, pub_dirs: dict[str, dict]) -> list[str]:
             for p in junk:
                 os.remove(p)
             for sp in subdirs:
-                shutil.rmtree(sp)
+                if apisrc.is_removable_subdir(os.path.basename(sp)):
+                    shutil.rmtree(sp)  # 仅显式列出的备份、缓存
+                    continue
+                if sp in vert_subs:
+                    for child in os.scandir(sp):
+                        if child.is_dir(follow_symlinks=False):
+                            if apisrc.is_removable_subdir(child.name):
+                                shutil.rmtree(child.path)
+                            else:
+                                os.rmdir(child.path)
+                        elif child.name.lower() in apisrc.JUNK_FILES:
+                            os.remove(child.path)
+                os.rmdir(sp)  # 共享盘可能刚写入新素材，非空即保留
             os.rmdir(d)
             removed.append(d)
         except OSError:
@@ -1013,6 +1029,7 @@ def _check_video_issues(
         if lp:
             reasons.append(f"超过10分钟({longcheck.fmt_dur(c.get('dur'))})")
 
+    duration = float(c.get("dur") or 0) or 1.0
     # 2) 视频模糊（按设置 sharp_check）
     if flags.get("sharp_check", True) and not (stopped and stopped()):
         s_res = sharp.STORE.get(v.path)
@@ -1021,11 +1038,12 @@ def _check_video_issues(
             try:
                 if s_fn is sharp.check:
                     with _LOCAL_CHK_FF_SEM:
-                        s_res = sharp.STORE.put(v.path, s_fn(v.path, ff))
+                        s_res = sharp.STORE.put(v.path, s_fn(v.path, ff, duration, stop=stopped))
                 else:
                     s_res = sharp.STORE.put(v.path, s_fn(v.path, ff))
-            except Exception:
+            except Exception as exc:
                 s_res = None
+                aplog.write("②检查", f"清晰度检查失败：{v.title} ({type(exc).__name__})", level="WARN", account=v.account)
         if s_res and sharp.flagged(s_res):
             reasons.append("画面模糊")
 
@@ -1051,11 +1069,12 @@ def _check_video_issues(
                     cr_res = wmstore.CROP.put(v.path, cropcheck.check(v.path, ff, float(c.get("dur") or 0) or 1.0, aiconf.vision(st), pre_frames=pre_c))
                 elif cr_fn is cropcheck.check:
                     with _LOCAL_CHK_FF_SEM:
-                        cr_res = wmstore.CROP.put(v.path, cr_fn(v.path, aiconf.vision(st), ff))
+                        cr_res = wmstore.CROP.put(v.path, cr_fn(v.path, ff, duration, aiconf.vision(st), stop=stopped))
                 else:
                     cr_res = wmstore.CROP.put(v.path, cr_fn(v.path, aiconf.vision(st), ff))
-            except Exception:
+            except Exception as exc:
                 cr_res = None
+                aplog.write("②检查", f"字幕检查失败：{v.title} ({type(exc).__name__})", level="WARN", account=v.account)
         if cr_res and wmstore.blocks(cr_res):
             reasons.append("字幕被裁")
 
@@ -1081,11 +1100,12 @@ def _check_video_issues(
                     ou_res = wmstore.OUTRO.put(v.path, outrocheck.check(v.path, ff, float(c.get("dur") or 0) or 1.0, aiconf.vision(st), pre_frames=pre_o))
                 elif ou_fn is outrocheck.check:
                     with _LOCAL_CHK_FF_SEM:
-                        ou_res = wmstore.OUTRO.put(v.path, ou_fn(v.path, aiconf.vision(st), ff))
+                        ou_res = wmstore.OUTRO.put(v.path, ou_fn(v.path, ff, duration, aiconf.vision(st), stop=stopped))
                 else:
                     ou_res = wmstore.OUTRO.put(v.path, ou_fn(v.path, aiconf.vision(st), ff))
-            except Exception:
+            except Exception as exc:
                 ou_res = None
+                aplog.write("②检查", f"片尾检查失败：{v.title} ({type(exc).__name__})", level="WARN", account=v.account)
         if ou_res and wmstore.blocks(ou_res):
             hits = list(ou_res.get("hits") or [])
             st_sec = float((hits[0] or {}).get("start") or 0) if hits else 0.0
@@ -1388,7 +1408,7 @@ class _StreamPublisher:
         pub_pace = (min(float(gap), max(1.0, float(gap) / per_acc)) if (gap > 0 and per_acc > 1) else 0.0)
         sent_attempts = [0]
         okc = [0]
-        need_acc = plan.left_today(self.rec, self.st, nick, day=self.day_iso) if per_acc > 1 else None
+        need_acc = plan.left_today(self.rec, self.st, nick, day=plan.today()) if per_acc > 1 else None
 
         def _wait_gap() -> bool:
             if gap <= 0 or last_ts[0] <= 0:
@@ -1414,7 +1434,7 @@ class _StreamPublisher:
                 self._upd_acc(nick, status="error", stage="网络异常", detail=f"连不上局域网主机({e})", fail_delta=1)
                 return "stop"
 
-            left_now = plan.left_today(self.rec, self.st, nick, day=self.day_iso)
+            left_now = plan.left_today(self.rec, self.st, nick, day=plan.today())
             if left_now == 0:
                 with self.slock:
                     self.quota_skipped.append({"account": nick, "title": v.title})
@@ -1443,7 +1463,12 @@ class _StreamPublisher:
                                 raise omapi.Stopped("停下了")
                             self.sleep_fn(min(0.15, max(0.02, (pub_last[0] + pub_pace) - time.time())))
                         pub_last[0] = time.time()
-                got = self.rec.try_begin(_v, f"vid={vid}", day=self.day_iso, cap=self.cap_of.get(nick))
+                # 素材计划可能来自昨天。最后一道额度检查只按北京实际提交日。
+                publish_day = plan.today()
+                cap = self.cap_of.get(nick)
+                if publish_day != self.day_iso and not (self.st.get("quota_open") or plan.is_free(self.st, nick)):
+                    cap = plan.quota_on(self.st, nick, publish_day) or None
+                got = self.rec.try_begin(_v, f"vid={vid}", day=publish_day, cap=cap)
                 if got == -1:
                     raise _QuotaFull()
                 if got is None:
@@ -1707,7 +1732,7 @@ class _StreamPublisher:
                         v = self._pop_nowait(nick)
                         if v is None:
                             break
-                        left_acc = plan.left_today(self.rec, self.st, nick, day=self.day_iso)
+                        left_acc = plan.left_today(self.rec, self.st, nick, day=plan.today())
                         if left_acc == 0:
                             halted = "quota"
                             with self.slock:
@@ -1906,12 +1931,14 @@ def reconcile_unsure_rows(
         outcome = str((res or {}).get("outcome") or "error")
         if outcome == "found_on":
             try:
-                rec.resolve_found(
-                    int(r["id"]),
+                changed = rec.resolve_snapshot(
+                    int(r["id"]), r["status"], int(r.get("sync_rev") or 0), True,
                     str(res.get("pub_time") or ""),
                     str(res.get("aid") or ""),
                     str(res.get("vid") or ""),
                 )
+                if not changed:
+                    continue
             except Exception as e:
                 out["errors"].append({"account": nick, "title": title, "path": path, "error": str(e)[:80]})
                 continue
@@ -1936,7 +1963,7 @@ def reconcile_unsure_rows(
         elif outcome == "confirmed_missing":
             note_cnt = str(r.get("note") or "").count(unsure.AUTO_RETRY_TAG)
             mem_cnt = (watch.unsure_retries.get(pk, 0) if (watch is not None and pk) else 0)
-            tried = max(note_cnt, mem_cnt)
+            tried = max(note_cnt, mem_cnt, int(r.get("retry_count") or 0))
             if tried >= max_auto_retries:
                 aplog.write(
                     "结果不明复查",
@@ -1945,14 +1972,16 @@ def reconcile_unsure_rows(
                 )
                 out["errors"].append({"account": nick, "title": title, "path": path, "error": f"已自动重发 {tried} 次仍结果不明"})
                 continue
-            if path:
-                try:
-                    rec.resolve_unsure(path, sent=False, note_tag=unsure.AUTO_RETRY_TAG)
-                except TypeError:
-                    rec.resolve_unsure(path, sent=False)
-                if watch is not None and pk:
-                    watch.skipped_fingerprints.pop(pk, None)
-                    watch.unsure_retries[pk] = tried + 1
+            try:
+                if not path or not rec.resolve_snapshot(
+                        int(r["id"]), r["status"], int(r.get("sync_rev") or 0), False):
+                    continue
+            except Exception as e:
+                out["errors"].append({"account": nick, "title": title, "path": path, "error": str(e)[:80]})
+                continue
+            if watch is not None and pk:
+                watch.skipped_fingerprints.pop(pk, None)
+                watch.unsure_retries[pk] = tried + 1
             rsn = str(res.get("reason") or "后台查无此条")
             aplog.write(
                 "结果不明复查",
@@ -2044,8 +2073,11 @@ def _run_impl(
             acq_set = set(acquired_nicks)
             cand_vs = [v for v in cand_vs if v.account in acq_set]
             ready_nicks = {v.account for v in cand_vs}
+        if acquired_nicks:
             # 抢到锁后再同步一次账本，确保另一台刚发完撤牌的那批视频立刻落库防重发
             sharedsync.sync_from_shared(st, rec)
+            if hasattr(rec, "sync_now"):
+                rec.sync_now(strict=True)
             cand_vs = [v for v in cand_vs if not rec.blocked(v.path)]
             ready_nicks = {v.account for v in cand_vs}
 
@@ -2156,6 +2188,7 @@ def _run_impl(
             "retried_count": 0,
             "failed_count": 0,
             "unsure_count": 0,
+            "unsure_items": [],
             "skipped_count": 0,
             "converted_count": 0,
             "outro_cut_count": 0,
@@ -2993,6 +3026,7 @@ def _run_impl(
     touched_nicks = sorted({x["account"] for x in batch1["published"]})
     retried_ok: list[dict] = []
     retried_fail: list[dict] = []
+    unsure_items = list(batch1["unsure"])
     uncertain_missing: list[dict] = []
 
     key_errors = list(batch1.get("key_errors") or [])
@@ -3042,6 +3076,7 @@ def _run_impl(
                 )
                 retried_ok = batch2["published"]
                 retried_fail = batch2["failed"]
+                unsure_items.extend(batch2["unsure"])
                 key_errors += list(batch2.get("key_errors") or [])
                 cleaned_dirs += _clean_emptied_dirs(st, pub_dirs2)
 
@@ -3078,6 +3113,7 @@ def _run_impl(
         q_now = int(plan.quota_on(st, nk, day_iso) or 0)
         is_free = bool(st.get("quota_open", False) or plan.is_free(st, nk))
         pub_k = sum(1 for x in batch1["published"] if x["account"] == nk)
+        unsure_k = sum(1 for x in unsure_items if x["account"] == nk)
         fail_k = sum(1 for x in batch1["failed"] + retried_fail if x["account"] == nk)
         skip_k = sum(1 for x in skipped_items if x["account"] == nk)
         if nk in key_err_nicks:
@@ -3089,6 +3125,8 @@ def _run_impl(
                      detail=f"关键词疑似串游戏（{hn}/{tn} 条），请在左侧战报拍板")
         elif was_stopped_now:
             _set_acc(nk, status="waiting", stage="已停止", sent=s_now, detail=f"已手动停止（本轮已发 {pub_k} 条）")
+        elif unsure_k:
+            _set_acc(nk, status="error", stage="待核对", sent=s_now, detail=f"结果不明 {unsure_k} 条，失败 {fail_k} 条")
         elif fail_k > 0:
             _set_acc(nk, status="error", stage="部分失败", sent=s_now, detail=f"本轮已发 {pub_k} 条，失败 {fail_k} 条")
         elif (not is_free) and q_now > 0 and s_now >= q_now:
@@ -3105,6 +3143,7 @@ def _run_impl(
         per_account.append({
             "account": nk,
             "published": sum(1 for x in batch1["published"] if x["account"] == nk),
+            "unsure": sum(1 for x in unsure_items if x["account"] == nk),
             "retried": sum(1 for x in retried_ok if x["account"] == nk),
             "failed": sum(1 for x in batch1["failed"] + retried_fail if x["account"] == nk),
             "skipped": sum(1 for x in skipped_items if x["account"] == nk),
@@ -3114,7 +3153,7 @@ def _run_impl(
     pub_n = len(batch1["published"])
     ret_n = len(retried_ok)
     fail_n = len(batch1["failed"]) + len(retried_fail)
-    uns_n = len(batch1["unsure"])
+    uns_n = len(unsure_items)
     skip_n = len(skipped_items)
     blk_acc_n = len(batch_game_blocks)
     auto_dup_n = len(auto_dup_renamed)
@@ -3126,10 +3165,11 @@ def _run_impl(
         + (f"，整批串游戏拦截 {blk_acc_n} 个号" if blk_acc_n else "")
         + (f"，拦下异常 {skip_n} 条" if skip_n else "")
         + (f"，失败 {fail_n} 条" if fail_n else "")
+        + (f"，结果不明 {uns_n} 条，待核对" if uns_n else "")
         + (f"，发现问题封面 {len(black_items)} 条" if black_items else "，无黑封面")
         + "。"
     )
-    aplog.write("批次结束", summary, level=("WARN" if (fail_n or blk_acc_n or was_stopped) else "OK"), day_iso=day_iso)
+    aplog.write("批次结束", summary, level=("WARN" if (fail_n or uns_n or blk_acc_n or was_stopped) else "OK"), day_iso=day_iso)
     if (pub_n > 0 or ret_n > 0) and not deps:
         try:
             from . import wecom_sheet as _ws
@@ -3145,6 +3185,7 @@ def _run_impl(
         "retried_count": ret_n,
         "failed_count": fail_n,
         "unsure_count": uns_n,
+        "unsure_items": unsure_items,
         "skipped_count": skip_n,
         "converted_count": converted_count,
         "outro_cut_count": len(outro_cut_items),

@@ -183,6 +183,7 @@ class Records:
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_status_pub ON posts(status, published_at)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_acc_status ON posts(account, status)")
             self.conn.execute("CREATE INDEX IF NOT EXISTS i_posts_acc_fp ON posts(account, file_fp)")
+            self._startup_id = self.conn.execute("SELECT COALESCE(MAX(id),0) FROM posts").fetchone()[0]
             self._rev = int(self.conn.execute("SELECT COALESCE(MAX(sync_rev), 0) FROM posts").fetchone()[0] or 0)
             self.conn.commit()
             self._fill()
@@ -396,6 +397,8 @@ class Records:
             if self.status_of(v.path) in ("已发", "结果不明"):
                 return None
             if cap is not None and day:
+                if day != bj_str()[:10]:  # 跨午夜不能沿用旧计划的临时额度
+                    return -1
                 used = int(self.conn.execute(
                     "SELECT COUNT(DISTINCT pkey) FROM posts WHERE account=? "
                     "AND status IN ('已发','发布中','结果不明') "
@@ -443,8 +446,38 @@ class Records:
     def unsure_paths(self) -> list[dict]:
         """「发布中」(程序中途被关)/「结果不明」的接口记录,要人去后台确认。"""
         with _LOCK:
-            return [dict(r) for r in self.conn.execute(
+            from .unsure import AUTO_RETRY_TAG
+            rows = [dict(r) for r in self.conn.execute(
                 "SELECT * FROM posts WHERE employee='接口' AND status IN ('发布中','结果不明') ORDER BY id")]
+            for r in rows:
+                # 使用已有索引和历史记录里的重试标签，无需迁移旧表。
+                field = "file_fp" if r.get("file_fp") else "pkey"
+                history = self.conn.execute(
+                    f"SELECT note FROM posts WHERE account=? AND {field}=? AND date=? AND id<=?",
+                    (r["account"], r[field], r["date"], r["id"]))
+                r["retry_count"] = sum((x[0] or "").count(AUTO_RETRY_TAG) for x in history)
+            return rows
+
+    def resolve_snapshot(self, rid, status, rev, found, pub_time="", aid="", vid=""):
+        """仅提交仍与核查快照一致的记录。运行中的提交交给原任务收尾。"""
+        from .unsure import AUTO_RETRY_TAG
+        with _LOCK:
+            if status not in ("结果不明", "发布中") or (status == "发布中" and rid > self._startup_id):
+                return False
+            prefix = f"article_id={aid} vid={vid};" if found and aid else ""
+            tag = "(软件去企鹅号查到发出去了)" if found else AUTO_RETRY_TAG
+            cur = self.conn.execute(
+                "UPDATE posts SET status=?,published_at=?,note=?||COALESCE(note,'')||?,sync_rev=? "
+                "WHERE id=? AND status=? AND COALESCE(sync_rev,0)=?",
+                ("已发" if found else "没发成", (pub_time or bj_str()) if found else "",
+                 prefix, tag, self._next_rev(), rid, status, rev))
+            self.conn.commit()
+            if not cur.rowcount:
+                return False
+            row = self._row_by_id(rid) if found else None
+        if row:
+            self._emit_shared("sent", row)
+        return True
 
     def resolve_unsure(self, path: str, sent: bool, note_tag: str = "(人去后台确认过)") -> int:
         """人或 AI 助手去后台看过了:发了 → 已发;没发 → 没发成(能再发)。"""
@@ -834,11 +867,11 @@ class Records:
                     skipped += 1
                     continue
                 self.conn.execute(
-                    "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,moved_pkey,sync_rev) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,moved_pkey,sync_rev,file_fp) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (r.get("date") or "", r.get("account") or "", r.get("employee") or "", ttl, p,
                      r.get("cover_kind") or "", r.get("batch") or "", st_,
-                     r.get("prepared_at") or "", pub, r.get("note") or "", k, r.get("moved_pkey"), self._next_rev()))
+                     r.get("prepared_at") or "", pub, r.get("note") or "", k, r.get("moved_pkey"), self._next_rev(), r.get("file_fp") or ""))
                 seen.add(mk)
                 if st_ == "已发":
                     sent_keys.add(k)
@@ -857,10 +890,10 @@ class Records:
             return {"merged": 0, "unsent": 0, "moved": 0}
         self._fill()
         merged = unsent = moved = 0
-        aid_re = re.compile(r"article_id=(\w+)")
+        aid_re = re.compile(r"article_id=([\w-]+)")
         with _LOCK:
             sent_pkeys: set[str] = set()
-            sent_aids: set[str] = set()
+            sent_aids: set[tuple[str, str]] = set()
             sent_titles: set[tuple[str, str, str]] = set()
             for r in self.conn.execute("SELECT account, title, pkey, moved_pkey, published_at, note FROM posts WHERE status='已发'"):
                 if r["pkey"]:
@@ -869,7 +902,7 @@ class Records:
                     sent_pkeys.add(str(r["moved_pkey"]))
                 m = aid_re.search(str(r["note"] or ""))
                 if m:
-                    sent_aids.add(m.group(1))
+                    sent_aids.add((r["account"], m.group(1)))
                 nt = norm_name(str(r["title"] or ""))
                 d10 = str(r["published_at"] or "")[:10]
                 if nt and d10:
@@ -891,7 +924,7 @@ class Records:
                     if not pk:
                         pk = f"shared:{acc}:{d10}:{aid or nt or ttl}".lower()
                     dup = (
-                        (aid and aid in sent_aids)
+                        (aid and (acc, aid) in sent_aids)
                         or (pk in sent_pkeys)
                         or (mpk and mpk in sent_pkeys)
                         or (bool(nt and d10) and (acc, d10, nt) in sent_titles)
@@ -904,23 +937,25 @@ class Records:
                             )
                         continue
                     note = str(ev.get("note") or "")
+                    if aid and not aid_re.search(note):
+                        note = f"article_id={aid};{note}"
                     tag = f"[同步自 {host}]"
                     if tag not in note:
                         note = f"{note};{tag}" if note else tag
                     self.conn.execute(
-                        "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,moved_pkey,sync_rev) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO posts(date,account,employee,title,path,cover_kind,batch,status,prepared_at,published_at,note,pkey,moved_pkey,sync_rev,file_fp) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             str(ev.get("date") or ""), acc, str(ev.get("employee") or "接口"), ttl, path or pk,
                             str(ev.get("cover_kind") or ""), str(ev.get("batch") or "同步"), "已发",
-                            str(ev.get("prepared_at") or ""), pub, note, pk, mpk or None, self._next_rev(),
+                            str(ev.get("prepared_at") or ""), pub, note, pk, mpk or None, self._next_rev(), ev.get("file_fp") or "",
                         ),
                     )
                     sent_pkeys.add(pk)
                     if mpk:
                         sent_pkeys.add(mpk)
                     if aid:
-                        sent_aids.add(aid)
+                        sent_aids.add((acc, aid))
                     if nt and d10:
                         sent_titles.add((acc, d10, nt))
                     merged += 1
@@ -938,29 +973,31 @@ class Records:
                     if new_st not in ("没发成", "作废"):
                         new_st = "没发成"
                     extra_note = str(ev.get("note") or "") or f"(同步自 {host}:改回没发)"
-                    changed = 0
+                    if not acc or not (aid or pk):
+                        continue
+                    # 不以 SQL LIKE 匹配编号前缀；无编号的旧事件才按路径查。
                     if aid:
-                        cur = self.conn.execute(
-                            "UPDATE posts SET status=?, moved_pkey=NULL, note=note || ?, sync_rev=? "
-                            "WHERE status='已发' AND note LIKE ?",
-                            (new_st, extra_note, self._next_rev(), f"%article_id={aid}%"),
-                        )
-                        changed += cur.rowcount
-                    if not changed and pk:
-                        cur = self.conn.execute(
-                            "UPDATE posts SET status=?, moved_pkey=NULL, note=note || ?, sync_rev=? "
-                            "WHERE status='已发' AND (pkey=? OR moved_pkey=?)",
-                            (new_st, extra_note, self._next_rev(), pk, pk),
-                        )
-                        changed += cur.rowcount
-                    if changed:
-                        unsent += changed
-                        if pk:
-                            sent_pkeys.discard(pk)
-                        if mpk:
-                            sent_pkeys.discard(mpk)
-                        if aid:
-                            sent_aids.discard(aid)
+                        candidates = self.conn.execute(
+                            "SELECT * FROM posts WHERE status='已发' AND account=? AND instr(note,?)>0",
+                            (acc, "article_id=" + aid))
+                        matches = [r for r in candidates if aid in aid_re.findall(r["note"] or "")]
+                    else:
+                        matches = self.conn.execute(
+                            "SELECT * FROM posts WHERE status='已发' AND account=? AND (pkey=? OR moved_pkey=?)",
+                            (acc, pk, pk)).fetchall()
+                    if len(matches) != 1:
+                        continue
+                    row = matches[0]
+                    self.conn.execute(
+                        "UPDATE posts SET status=?, moved_pkey=NULL, note=COALESCE(note,'')||?, sync_rev=? WHERE id=?",
+                        (new_st, extra_note, self._next_rev(), row["id"]))
+                    unsent += 1
+                    for key in (row["pkey"], row["moved_pkey"]):
+                        if key:
+                            sent_pkeys.discard(key)
+                    for old_aid in aid_re.findall(row["note"] or ""):
+                        sent_aids.discard((acc, old_aid))
+                    sent_titles.discard((acc, str(row["published_at"] or "")[:10], norm_name(row["title"] or "")))
             if merged or unsent or moved:
                 self.conn.commit()
         return {"merged": merged, "unsent": unsent, "moved": moved}
@@ -976,7 +1013,7 @@ class Records:
 
 
 _POST_COLS = ("id", "date", "account", "employee", "title", "path", "cover_kind", "batch",
-              "status", "prepared_at", "published_at", "note", "pkey", "moved_pkey", "sync_rev")
+              "status", "prepared_at", "published_at", "note", "pkey", "moved_pkey", "sync_rev", "file_fp")
 
 
 class RemoteRecords:
@@ -991,6 +1028,9 @@ class RemoteRecords:
         self._mlock = threading.RLock()
         self._mirror = Records(self.path)
         self._mirror.conn.execute("CREATE TABLE IF NOT EXISTS _sync_meta(k TEXT PRIMARY KEY, v TEXT)")
+        # 老镜像缺少指纹，保留原行并请求一次全量同步。
+        if not self._mirror.conn.execute("SELECT 1 FROM _sync_meta WHERE k='fp_v1'").fetchone():
+            self._mirror.conn.execute("DELETE FROM _sync_meta WHERE k='inited'")
         self._mirror.conn.commit()
         self._last_sync = 0.0
 
@@ -1026,6 +1066,7 @@ class RemoteRecords:
         cols = ",".join(_POST_COLS)
         with _LOCK, self._mlock:
             self._mirror.conn.execute("DELETE FROM posts")
+            self._mirror.conn.execute("INSERT OR REPLACE INTO _sync_meta(k,v) VALUES('fp_v1','1')")
             if rows:
                 self._mirror.conn.executemany(f"INSERT OR REPLACE INTO posts({cols}) VALUES({ph})",
                                               [self._row_tuple(r) for r in rows])
@@ -1106,6 +1147,16 @@ class RemoteRecords:
                 out.setdefault(acc, set()).add(nt)
         return out
 
+    def sent_fps_by_account(self, accounts=None):
+        if not self.mirror_ready():
+            self.sync_now(strict=True)
+        return self._mirror.sent_fps_by_account(accounts)
+
+    def sent_in_dir(self, account, dir_path):
+        if not self.mirror_ready():
+            self.sync_now(strict=True)
+        return self._mirror.sent_in_dir(account, dir_path)
+
     def sent_title_meta(self, accounts=None) -> list[tuple[str, str, str, str]]:
         if self.mirror_ready():
             return self._mirror.sent_title_meta(accounts)
@@ -1141,7 +1192,7 @@ class RemoteRecords:
 for _m in (
     "prepared", "failed", "mark_batch_published", "manual_published",
     "api_result", "api_begin", "try_begin", "mark_moved", "relink",
-    "api_finish", "resolve_unsure", "resolve_found", "note_once", "repath",
+    "api_finish", "resolve_unsure", "resolve_found", "resolve_snapshot", "void_sent_by_id", "unstage_path", "note_once", "repath",
     "mark_sent", "mark_failed_published", "drop_batch", "mark_unsent", "undo_sent",
     "unsure_paths", "failed_in_batch", "ready_in_batch", "staged_rows_in_batch", "reconcile_staged",
     "rows", "sent_on", "published_on", "problems_on", "summary",

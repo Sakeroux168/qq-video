@@ -43,11 +43,11 @@ def is_junk_file(name: str) -> bool:
 
 
 def is_removable_subdir(name: str) -> bool:
-    """发空日期文件夹后可随手删掉的附属子目录:软件建的各类原片备份夹 + 点开头的隐藏缓存夹(如 .meowload)。"""
+    """发空日期文件夹后可随手删掉的附属子目录:软件建的各类原片备份夹 + 已知缓存夹(如 .meowload)。"""
     n = (name or "").strip()
     if not n:
         return False
-    return n in BACKUP_DIR_NAMES or n.lower() in JUNK_DIR_NAMES or n.startswith(".")
+    return n in BACKUP_DIR_NAMES or n.lower() in JUNK_DIR_NAMES
 
 
 def is_cleanable_vert_dir(path: str) -> bool:

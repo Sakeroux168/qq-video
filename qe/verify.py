@@ -350,9 +350,13 @@ def _open_web_tab(nick: str) -> dict | None:
     return _find_web_tab(nick)
 
 
+class IncompleteWebList(RuntimeError):
+    """页面可用，但没有读完所需分类。"""
+
+
 def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_pages: int = 200,
                 include_pending: bool = True, open_if_needed: bool = False,
-                include_extra: bool = False) -> list[dict] | None:
+                include_extra: bool = False, strict: bool = False) -> list[dict] | None:
     """若独立网页或创作罐头里正登着 nick 的企鹅号页面,直接只读 /marticle/article/list 拿实时列表(没有接口 1~2 小时延迟);找不到返回 None。
     2026-12-03: 严格按「已发布」(category=published) 查指定日期实发；
     include_pending=True 时再补读少量 category=processing(加工中) 与 category=auditing(审核中) 与 schedule(定时发布)；
@@ -379,7 +383,8 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
     try:
         out, seen = [], set()
 
-        def _fetch_cat(category: str, fixed_flag: str | None, page_cap: int, required: bool) -> bool:
+        def _fetch_cat(category: str, fixed_flag: str | None, page_cap: int) -> bool:
+            received = total = 0
             for page in range(1, page_cap + 1):
                 if stopped and stopped():
                     break
@@ -389,17 +394,25 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
                 try:
                     j = pg.ev(js, timeout=20)
                 except Exception:
-                    return False if (required and page == 1) else True
+                    return not strict and (category != "published" or page > 1)
                 code = (j.get("response") or {}).get("code", j.get("code")) if isinstance(j, dict) else None
                 if str(code) != "0":
-                    return False if (required and page == 1) else True
-                items = ((j.get("data") or {}).get("articles") or []) if isinstance(j, dict) else []
+                    return not strict and (category != "published" or page > 1)
+                data = j.get("data")
+                items = data.get("articles") if isinstance(data, dict) else None
+                if not isinstance(items, list):
+                    return False
+                if strict:
+                    total = max(total, int(data.get("total") or 0))
+                received += len(items)
                 if not items:
-                    break
+                    return received >= total
                 for a in items:
                     pub_t = str(a.get("pub_time") or a.get("update_time") or a.get("create_time") or a.get("date") or "")
                     aid = str(a.get("article_id") or "")
                     vid = str(a.get("vid") or (a.get("video") or {}).get("vid") or (a.get("article_video_info") or {}).get("vid") or "")
+                    if strict and not (aid or vid or a.get("title")):
+                        return False
                     key = aid or (("v:" + vid) if vid else "")
                     if key and key in seen:
                         continue
@@ -414,25 +427,25 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
                         "source": int(a.get("source") or 0) if str(a.get("source") or "").lstrip("-").isdigit() else 0,
                         "sub_source": int(a.get("sub_source") or 0) if str(a.get("sub_source") or "").lstrip("-").isdigit() else 0,
                     })
-                if len(items) < 10:
-                    break
-            return True
+                if len(items) < 10 or (total and received >= total):
+                    return received >= total
+            return not strict
 
-        if not _fetch_cat("published", "发布成功", max_pages, required=True):
-            return None
-        if include_pending and not (stopped and stopped()):
-            pend_cap = min(max_pages, 20)
-            _fetch_cat("processing", "加工中", pend_cap, required=False)
-            if not (stopped and stopped()):
-                _fetch_cat("auditing", "审核中", pend_cap, required=False)
-            if not (stopped and stopped()):
-                _fetch_cat("schedule", "定时发布", pend_cap, required=False)
+        categories = [("published", "发布成功", max_pages)]
+        if include_pending:
+            categories.extend((cat, label, min(max_pages, 20)) for cat, label in (
+                ("processing", "加工中"), ("auditing", "审核中"), ("schedule", "定时发布")))
+        for cat, label, limit in categories:
+            if not _fetch_cat(cat, label, limit):
+                if strict:
+                    raise IncompleteWebList(f"未查完 {label} 列表")
+                return None
         if include_extra and not (stopped and stopped()):
             extra_cap = min(max_pages, 15)
-            _fetch_cat("draft", "草稿", extra_cap, required=False)
+            _fetch_cat("draft", "草稿", extra_cap)
             if not (stopped and stopped()):
                 # 补查全量(category=all)：把「未通过 / 发布失败」等不在上述分类里的也拉出来（已查过的靠 seen 自动去重）
-                _fetch_cat("all", None, extra_cap, required=False)
+                _fetch_cat("all", None, extra_cap)
             # 再顺便看一眼这个号如果正好停在「内容发布」页，上面正摆着哪些还没点发布的视频
             try:
                 cur_path = pg.ev("location.pathname", timeout=5) or ""
@@ -453,7 +466,9 @@ def web_between(nick: str, start: str, end: str, cl=None, stopped=None, max_page
             except Exception:
                 pass
         return out
-    except Exception:
+    except Exception as exc:
+        if strict:
+            raise IncompleteWebList(str(exc)) from exc
         return None
     finally:
         pg.close()

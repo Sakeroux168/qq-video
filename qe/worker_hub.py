@@ -793,7 +793,9 @@ class WorkerHub:
                     else:
                         w["stats"]["fail"] += 1
                         err_s = str(res.get("error") or "")
-                        if any(k in err_s for k in ("共享盘找不到", "未找到 ffmpeg", "未找到视频")):
+                        if (res.get("error_code") in ("source_missing", "ffmpeg_missing")
+                                or err_s.lower().startswith(("source not found:", "missing ffmpeg.exe"))
+                                or any(k in err_s for k in ("共享盘找不到", "未找到 ffmpeg", "未找到视频"))):
                             w["consec_env_fail"] = int(w.get("consec_env_fail") or 0) + 1
                             w["last_error"] = err_s[:120]
                             # 连续 3 次找不到共享盘原片/ffmpeg → 自动熔断暂停，防止白派 80 次把主控拖卡

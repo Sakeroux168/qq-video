@@ -41,6 +41,18 @@ _LEDGER_OFFSETS: dict[tuple[str, str, str], int] = {}
 _BACKFILL_DONE: dict[tuple[str, str, str], int] = {}
 # 当前进程活跃锁注册，用于退出时兜底释放
 _HELD_LOCKS: dict[str, tuple[Path, str]] = {}
+_LOCK_DEPTH: dict[str, int] = {}
+_LOCK_IO = threading.RLock()
+
+
+def _serialize_lock(fn):
+    from functools import wraps
+
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _LOCK_IO:
+            return fn(*args, **kwargs)
+    return wrapped
 
 
 def _safe_name(s: str) -> str:
@@ -270,6 +282,7 @@ def _write_lock_atomic(p: Path, payload: dict[str, Any]) -> None:
         p.write_text(raw, "utf-8")
 
 
+@_serialize_lock
 def acquire_account(
     st,
     account: str,
@@ -316,7 +329,9 @@ def acquire_account(
                 except OSError:
                     pass
                 with _STATE_LOCK:
-                    _HELD_LOCKS[str(lp)] = (lp, me)
+                    key = os.path.normcase(str(lp))
+                    _HELD_LOCKS[key] = (lp, me)
+                    _LOCK_DEPTH[key] = _LOCK_DEPTH.get(key, 0) + 1
                 return True, None
             if cur and not _is_expired(cur, now):
                 age = max(0, int(now - float(cur.get("heartbeat_at") or now)))
@@ -345,7 +360,9 @@ def acquire_account(
         chk = _read_lock(lp)
         if chk and chk.get("owner_id") == me:
             with _STATE_LOCK:
-                _HELD_LOCKS[str(lp)] = (lp, me)
+                key = os.path.normcase(str(lp))
+                _HELD_LOCKS[key] = (lp, me)
+                _LOCK_DEPTH[key] = 1
             return True, None
         if chk and not _is_expired(chk, time.time()):
             age = max(0, int(time.time() - float(chk.get("heartbeat_at") or time.time())))
@@ -359,6 +376,7 @@ def acquire_account(
     return True, None
 
 
+@_serialize_lock
 def heartbeat_account(st, account: str, task: str | None = None, my_owner: str | None = None) -> bool:
     """刷新已持有施工牌的心跳时间。"""
     ld = _locks_dir(st, create=False)
@@ -379,6 +397,7 @@ def heartbeat_account(st, account: str, task: str | None = None, my_owner: str |
         return False
 
 
+@_serialize_lock
 def release_account(st, account: str, my_owner: str | None = None) -> None:
     """撤掉本机在该账号上的施工牌（仅当确实归本机持有时才删）。"""
     ld = _locks_dir(st, create=False)
@@ -389,19 +408,27 @@ def release_account(st, account: str, my_owner: str | None = None) -> None:
     cur = _read_lock(lp)
     if cur and cur.get("owner_id") != me:
         return
+    key = os.path.normcase(str(lp))
+    with _STATE_LOCK:
+        if _LOCK_DEPTH.get(key, 0) > 1:
+            _LOCK_DEPTH[key] -= 1
+            return
+        _LOCK_DEPTH.pop(key, None)
     try:
         lp.unlink()
     except OSError:
         pass
     with _STATE_LOCK:
-        _HELD_LOCKS.pop(str(lp), None)
+        _HELD_LOCKS.pop(key, None)
 
 
+@_serialize_lock
 def release_all_held() -> None:
     """软件退出时兜底清理本进程残留施工牌。"""
     with _STATE_LOCK:
         items = list(_HELD_LOCKS.values())
         _HELD_LOCKS.clear()
+        _LOCK_DEPTH.clear()
     for lp, me in items:
         try:
             cur = _read_lock(lp)
@@ -521,7 +548,7 @@ class AccountLockGroup:
 
 # ---------------- 3. 共享盘公共已发账本 + 自动汇总同步 ----------------
 
-_AID_RE = re.compile(r"article_id=(\w+)")
+_AID_RE = re.compile(r"article_id=([\w-]+)")
 
 
 def _extract_aid(note: str) -> str:
@@ -573,6 +600,7 @@ def emit_row_sent(st, row: dict[str, Any], mid: str | None = None) -> bool:
         "pkey": str(row.get("pkey") or ""),
         "moved_pkey": str(row.get("moved_pkey") or ""),
         "cover_kind": str(row.get("cover_kind") or ""),
+        "file_fp": str(row.get("file_fp") or ""),
         "batch": str(row.get("batch") or ""),
         "prepared_at": str(row.get("prepared_at") or ""),
         "published_at": pub_at,

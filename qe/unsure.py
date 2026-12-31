@@ -1,8 +1,4 @@
-"""「结果不明」的软件自己去企鹅号查(用户 2026-10-26:「既然都能核对了,那能不能直接自查看有没有发呢」,选了 B):
-- 查到了(按视频编号,找不到再按标题 + 时间)→ 记成已发(发布时间、文章编号用企鹅号上的);
-- 查不到、发出去已经 15 分钟了 → 不自动改(怕企鹅号慢,改了会重发一条),只提示「后台没找到,多半没发上」,人双击确认。
-只读:/article/clientlist。不发、不删。
-"""
+"""核查结果不明的视频。自动复查只认精确编号，查询不全或同名冲突时继续等待。"""
 import re
 from datetime import datetime, timedelta
 
@@ -16,7 +12,7 @@ _REJECT_FLAGS = ("审核不通过", "审核未通过", "未通过", "已下线",
 
 
 def _vid(note: str) -> str:
-    m = re.search(r"vid=(\w+)", note or "")
+    m = re.search(r"vid=([\w-]+)", note or "")
     return m.group(1) if m else ""
 
 
@@ -116,6 +112,12 @@ def probe_status(
     lo = (t0 - timedelta(minutes=10)) if t0 else None
     stop = (t0 - timedelta(days=1)) if t0 else None
 
+    def pending(reason):
+        return {"outcome": "wait", "vid": vid, "aid": "", "pub_time": "", "article": None,
+                "flag": "", "flag_label": "", "reason": reason}
+
+    incomplete = False
+    ambiguous = False
     # 1) 若创作罐头打开了该号网页，优先走实时网页（0 延迟，能立刻看到 加工中 / 审核中 / 已发布）
     if use_web and nick:
         try:
@@ -124,16 +126,22 @@ def probe_status(
             if w_fn is not None and t0 is not None:
                 s_day = (t0 - timedelta(days=1)).strftime("%Y-%m-%d")
                 e_day = (now_dt + timedelta(days=1)).strftime("%Y-%m-%d")
-                web_items = w_fn(nick, s_day, e_day, cl=cl)
+                web_items = w_fn(nick, s_day, e_day, cl=cl, **({"strict": True} if w_fn is verify.web_between else {}))
                 if web_items is not None:
+                    if not isinstance(web_items, list):
+                        raise ValueError("网页列表无效")
                     for p in web_items:
                         pv = str(p.get("vid") or "")
                         pt = _t(p.get("time") or "")
-                        if (vid and pv == vid) or (k and _key(p.get("title") or "") == k and (lo is None or pt is None or pt >= lo)):
+                        if k and _key(p.get("title") or "") == k and (lo is None or pt is None or pt >= lo):
+                            ambiguous = True
+                        if vid and pv == vid:
                             return _classify_match(
                                 str(p.get("aid") or ""), pv or vid, str(p.get("time") or ""),
                                 str(p.get("flag") or ""), bool(p.get("deleted")), p,
                             )
+                    if ambiguous or not vid:
+                        return pending("缺少匹配的视频编号，请人工确认")
                     if age_m >= WEB_CONFIRM_MIN:
                         return {
                             "outcome": "confirmed_missing", "article": None, "flag": "", "flag_label": "",
@@ -146,14 +154,21 @@ def probe_status(
                         "reason": f"实时后台暂未见，满 {WEB_CONFIRM_MIN} 分钟再确认",
                     }
         except Exception:
-            pass
+            incomplete = True
 
     # 2) OpenAPI /article/clientlist（实测包含 加工中=10、审核中、发布成功）
     newest_pt: datetime | None = None
     try:
+        seen = total = 0
         for page in range(1, max_pages + 1):
-            arts = (cl.list_articles(page, 10) or {}).get("articles") or []
+            data = cl.list_articles(page, 10)
+            arts = data.get("articles")
+            if not isinstance(arts, list):
+                raise ValueError("后台未返回文章列表")
+            total = max(total, int(data.get("total") or 0))
+            seen += len(arts)
             if not arts:
+                incomplete |= seen < total
                 break
             older = 0
             for a in arts:
@@ -161,15 +176,23 @@ def probe_status(
                 pt = _t(a.get("article_pub_time") or "")
                 if pt is not None and (newest_pt is None or pt > newest_pt):
                     newest_pt = pt
-                if (vid and v == vid) or (k and _key(a.get("article_title") or "") == k and (lo is None or pt is None or pt >= lo)):
+                if not (a.get("article_id") or v or a.get("article_title")):
+                    incomplete = True
+                if k and _key(a.get("article_title") or "") == k and (lo is None or pt is None or pt >= lo):
+                    ambiguous = True
+                if vid and v == vid:
                     aid = str(a.get("article_id") or "")
                     flag = str(a.get("article_pub_flag") or "")
                     deleted = str(a.get("article_del_flag") or "") == "已删除"
                     return _classify_match(aid, v or vid, str(a.get("article_pub_time") or ""), flag, deleted, a)
                 if stop and pt and pt < stop:
                     older += 1
-            if older == len(arts):
+            if older == len(arts) or (total and seen >= total):
                 break
+        else:
+            incomplete = True
+        if incomplete or ambiguous or not vid:
+            return pending("列表不完整或编号未核实，等待复查")
     except Exception as e:
         return {
             "outcome": "error", "article": None, "flag": "", "flag_label": "",
@@ -214,7 +237,7 @@ def find(cl, row: dict, max_pages: int = 30) -> dict | None:
             pt = _t(a.get("article_pub_time") or "")
             if vid and v == vid:
                 return a
-            if k and _key(a.get("article_title") or "") == k and (lo is None or pt is None or pt >= lo):
+            if not vid and k and _key(a.get("article_title") or "") == k and (lo is None or pt is None or pt >= lo):
                 return a
             if stop and pt and pt < stop:
                 older += 1
