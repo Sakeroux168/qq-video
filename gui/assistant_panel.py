@@ -1482,8 +1482,17 @@ class AssistantHub(QObject):
         self._start("action", action, f"正在{lbl}…")
 
     def stop(self):
+        stopped_any = False
         if self._worker is not None and self._worker.isRunning():
             self._worker.stop()
+            stopped_any = True
+        try:
+            from qe import leader_board as _lb
+            if _lb.stop_release().get("stopped"):
+                stopped_any = True
+        except Exception:
+            pass
+        if stopped_any:
             self.status_changed.emit("正在停止，请稍等…")
 
     def clear(self):
@@ -1507,6 +1516,11 @@ class AssistantHub(QObject):
         if self._worker is not None and self._worker.isRunning():
             self._worker.stop()
             self._worker.wait(5000)
+        try:
+            from qe import leader_board as _lb
+            _lb.stop_release()
+        except Exception:
+            pass
 
 
 def _make_metric_tile(value: str, label: str, tone: str = "normal", tip: str = "") -> tuple[QFrame, QLabel, QLabel, str]:

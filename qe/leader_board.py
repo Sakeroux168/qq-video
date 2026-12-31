@@ -59,6 +59,7 @@ _BG_PROBE_SEEN: set[str] = set()                    # 已排队后台探针的�
 _SCAN_CACHE: dict[str, Any] = {"ts": 0.0, "day": "", "data": None}
 _SCAN_COOLDOWN = 12.0                               # 组长手动刷新冷却秒数，防狂点打满磁盘/CPU
 _BOARD_RUNNING: dict[str, dict[str, Any]] = {}      # 本模块正在后台发布的账号 -> {stage, detail, started_at}
+_BOARD_STOP_EVENTS: dict[str, threading.Event] = {} # 正在后台发布的账号的急停信号 -> Event
 _BOARD_LAST_RESULT: dict[str, dict[str, Any]] = {}  # 上次点放行未发出/出错的原因 -> {day_iso, time, note, tone}
 _BOARD_CHECKING: dict[str, dict[str, Any]] = {}     # 本模块正在后台质检/转竖屏/剪片尾的账号 -> {done, total, detail, label, ...}
 _BOARD_SUBMISSIONS: dict[str, dict[str, Any]] = {}  # 成员已提交待组长复核的账号 -> {member, note, count, time, day_iso}
@@ -1546,8 +1547,12 @@ def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> di
     actor = str((auth or {}).get("name") or ("组长" if role == "leader" else "成员"))
 
     # 仅组长可执行的操作（严禁普通成员绕过前端直调）
-    if role != "leader" and action in ("approve_item", "trash_item", "check_account", "release_account", "dismiss_notice"):
+    if role != "leader" and action in ("approve_item", "trash_item", "check_account", "release_account", "stop_release", "dismiss_notice"):
         return {"ok": False, "err": "此操作仅组长口令可用，请先提交给组长复核"}
+
+    if action == "stop_release":
+        nick = str(body.get("nick") or "").strip()
+        return stop_release(nick, day_iso=day_iso, actor=actor)
 
     if action == "dismiss_notice":
         nid = int(body.get("id") or 0)
@@ -1968,63 +1973,95 @@ def handle_action(st, rec, body: dict, auth: dict[str, Any] | None = None) -> di
         nick = str(body.get("nick") or "").strip()
         if not nick:
             return {"ok": False, "err": "缺少账号名"}
+        # 原子占位防并发连点：在扫描与算封面（可能耗时几秒）之前先锁住该号，绝不允许同一个号同时起多条发布线程！
         if nick in _all_running(st):
             return {"ok": True, "already_running": True, "msg": f"「{nick}」已在发布中"}
         if _is_checking(nick):
             return {"ok": False, "err": f"「{nick}」正在检查中，请等几秒查完再点可发"}
-        is_api_acc, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
-        ready_vs = sc["ready_videos"]
-        if not ready_vs:
-            return {"ok": False, "err": f"「{nick}」目前没有可发的无问题视频（有问题的请先放行或等剪辑修改）"}
-
-        # 组长放行后自动消掉该号的成员待复核标记与未读通知
         with _LOCK:
-            _BOARD_SUBMISSIONS.pop(nick, None)
-            for it in _BOARD_NOTICES:
-                if it.get("nick") == nick:
-                    it["read"] = True
+            if nick in _BOARD_RUNNING or nick in _BOARD_CHECKING:
+                return {"ok": True, "already_running": True, "msg": f"「{nick}」已在发布或处理中"}
+            _BOARD_RUNNING[nick] = {"stage": "准备发布", "detail": "正在核对素材与封面…", "started_at": time.time()}
+        handed_off = False
+        try:
+            is_api_acc, sc = _scan_any_account(st, rec, nick, md, day_iso, vertical.ffmpeg_path(), allow_probe=False)
+            ready_vs = sc["ready_videos"]
+            if not ready_vs:
+                return {"ok": False, "err": f"「{nick}」目前没有可发的无问题视频（有问题的请先放行或等剪辑修改）"}
 
-        if not is_api_acc:
-            # 教育号：组长点「已检查，可发」后也直接走教育号极速直发（创作罐头/独立网页，自动补齐漏做的转竖屏/剪片尾/标题整理/封面调框）
-            left_n = plan.left_today(rec, st, nick, day=day_iso)
-            if left_n is not None and left_n <= 0:
-                return {"ok": False, "err": f"「{nick}」今天规定条数已发满，不再继续发"}
-            if left_n is not None and left_n > 0:
-                ready_vs = ready_vs[:left_n]
-            edu_vs, no_cov_n = _prepare_edu_release_videos(st, nick, ready_vs, md)
-            if not edu_vs:
-                return {"ok": False, "err": f"「{nick}」当前待发视频缺少无字封面(.png)，暂不能自动发布（请先补齐封面）"}
-            aplog.write(
-                "组长看板",
-                f"组长点「已检查，可发」：立即自动发布教育号「{nick}」（{len(edu_vs)} 条"
-                + (f"，另有 {no_cov_n} 条缺封面暂不发" if no_cov_n else "") + "）",
-                level="INFO", account=nick, day_iso=day_iso,
-            )
+            if not is_api_acc:
+                # 教育号：防呆护栏 —— 还没调完封面禁止自动发出去，避免发一堆没调框的封面！
+                cov_cnt = int(sc.get("cover_count") or 0)
+                cov_adj = int(sc.get("cover_adjusted_count") or 0)
+                if cov_cnt > 0 and cov_adj < cov_cnt and not bool(body.get("force_unadjusted_cover")):
+                    miss_adj = cov_cnt - cov_adj
+                    return {
+                        "ok": False,
+                        "err": f"「{nick}」还有 {miss_adj}/{cov_cnt} 条视频没有调封面，已拦下不发！请先点「看/调封面」调完再放行",
+                    }
+                left_n = plan.left_today(rec, st, nick, day=day_iso)
+                if left_n is not None and left_n <= 0:
+                    return {"ok": False, "err": f"「{nick}」今天规定条数已发满，不再继续发"}
+                if left_n is not None and left_n > 0:
+                    ready_vs = ready_vs[:left_n]
+                edu_vs, no_cov_n = _prepare_edu_release_videos(st, nick, ready_vs, md)
+                if not edu_vs:
+                    return {"ok": False, "err": f"「{nick}」当前待发视频缺少无字封面(.png)，暂不能自动发布（请先补齐封面）"}
+
+                with _LOCK:
+                    _BOARD_SUBMISSIONS.pop(nick, None)
+                    for it in _BOARD_NOTICES:
+                        if it.get("nick") == nick:
+                            it["read"] = True
+                aplog.write(
+                    "组长看板",
+                    f"组长点「已检查，可发」：立即自动发布教育号「{nick}」（{len(edu_vs)} 条"
+                    + (f"，另有 {no_cov_n} 条缺封面暂不发" if no_cov_n else "") + "）",
+                    level="INFO", account=nick, day_iso=day_iso,
+                )
+                with _LOCK:
+                    trig = _RUNTIME_HOOKS.get("trigger_publish")
+                if trig is not None:
+                    with _LOCK:
+                        _BOARD_RUNNING.pop(nick, None)
+                    handed_off = True
+                    ok, msg = trig(nick, edu_vs, day_iso)
+                    invalidate_cache()
+                    return {"ok": bool(ok), "msg": msg}
+                _spawn_edu_release(st, rec, nick, edu_vs, day_iso)
+                handed_off = True
+                invalidate_cache()
+                _notify_mutated()
+                extra = f"（另有 {no_cov_n} 条缺无字封面已跳过）" if no_cov_n else ""
+                return {"ok": True, "msg": f"已启动自动发布教育号「{nick}」（{len(edu_vs)} 条）{extra}"}
+
+            # API 接口号：消掉成员提交与未读通知
+            with _LOCK:
+                _BOARD_SUBMISSIONS.pop(nick, None)
+                for it in _BOARD_NOTICES:
+                    if it.get("nick") == nick:
+                        it["read"] = True
+            aplog.write("组长看板", f"组长点「已检查，可发」：立即触发发布「{nick}」（{len(ready_vs)} 条无硬伤视频）", level="INFO", account=nick, day_iso=day_iso)
+
             with _LOCK:
                 trig = _RUNTIME_HOOKS.get("trigger_publish")
             if trig is not None:
-                ok, msg = trig(nick, edu_vs, day_iso)
+                with _LOCK:
+                    _BOARD_RUNNING.pop(nick, None)
+                handed_off = True
+                ok, msg = trig(nick, ready_vs, day_iso)
                 invalidate_cache()
                 return {"ok": bool(ok), "msg": msg}
-            _spawn_edu_release(st, rec, nick, edu_vs, day_iso)
+
+            # 兜底：无主窗口回调时直接后台线程调用 autopilot.run
+            _spawn_direct_release(st, rec, nick, ready_vs, day_iso)
+            handed_off = True
             invalidate_cache()
-            _notify_mutated()
-            extra = f"（另有 {no_cov_n} 条缺无字封面已跳过）" if no_cov_n else ""
-            return {"ok": True, "msg": f"已启动自动发布教育号「{nick}」（{len(edu_vs)} 条）{extra}"}
-
-        aplog.write("组长看板", f"组长点「已检查，可发」：立即触发发布「{nick}」（{len(ready_vs)} 条无硬伤视频）", level="INFO", account=nick, day_iso=day_iso)
-
-        with _LOCK:
-            trig = _RUNTIME_HOOKS.get("trigger_publish")
-        if trig is not None:
-            ok, msg = trig(nick, ready_vs, day_iso)
-            invalidate_cache()
-            return {"ok": bool(ok), "msg": msg}
-
-        # 兜底：无主窗口回调时直接后台线程调用 autopilot.run
-        _spawn_direct_release(st, rec, nick, ready_vs, day_iso)
-        invalidate_cache()
-        return {"ok": True, "msg": f"已启动发布「{nick}」（{len(ready_vs)} 条）"}
+            return {"ok": True, "msg": f"已启动发布「{nick}」（{len(ready_vs)} 条）"}
+        finally:
+            if not handed_off:
+                with _LOCK:
+                    _BOARD_RUNNING.pop(nick, None)
 
     return {"ok": False, "err": f"不支持的操作：{action}"}
 
@@ -2773,12 +2810,37 @@ def _prepare_edu_release_videos(st, nick: str, ready_vs: list, md: str) -> tuple
     return out, no_cov
 
 
+def stop_release(nick: str = "", *, day_iso: str = "", actor: str = "主机") -> dict[str, Any]:
+    """紧急叫停看板触发的后台发布（指定账号或全部正在发的看板任务），当前条做完立即停，绝不继续发下一条。"""
+    stopped: list[str] = []
+    with _LOCK:
+        targets = [nick] if nick else list(_BOARD_STOP_EVENTS.keys())
+        for nk in targets:
+            ev = _BOARD_STOP_EVENTS.get(nk)
+            if ev is not None:
+                ev.set()
+                stopped.append(nk)
+                if nk in _BOARD_RUNNING:
+                    _BOARD_RUNNING[nk]["stage"] = "正在停止"
+                    _BOARD_RUNNING[nk]["detail"] = "已收到急停指令，当前条结束后立即停止…"
+    if stopped:
+        for nk in stopped:
+            aplog.write("组长看板", f"「{actor}」紧急停止了「{nk}」的自动发布", level="WARN", account=nk, day_iso=day_iso or bj_now().strftime("%Y-%m-%d"))
+        invalidate_cache()
+        _notify_mutated()
+        return {"ok": True, "stopped": stopped, "msg": f"已通知停止发布：{'、'.join(stopped)}（当前条收尾后立即停止）"}
+    return {"ok": False, "stopped": [], "err": f"「{nick}」当前没有在看板后台运行中的发布任务" if nick else "当前没有运行中的看板发布任务"}
+
+
 def _spawn_edu_release(st, rec, nick: str, edu_vs: list, day_iso: str, *, deps: dict | None = None):
     """后台线程自动发布组长放行的教育号视频（走 edu_direct.run_batch，自动补齐漏做的转竖屏/剪片尾/标题整理/封面调框）。"""
     from . import edu_direct, wecom_sheet
     total = len(edu_vs)
+    stop_ev = threading.Event()
     with _LOCK:
         _EDU_RELEASED.pop(nick, None)
+        _BOARD_LAST_RESULT.pop(nick, None)
+        _BOARD_STOP_EVENTS[nick] = stop_ev
         _BOARD_RUNNING[nick] = {
             "stage": "发布中",
             "detail": f"组长放行，正在自动发布教育号 {total} 条…",
@@ -2811,7 +2873,7 @@ def _spawn_edu_release(st, rec, nick: str, edu_vs: list, day_iso: str, *, deps: 
                         pass
                     aplog.write("组长看板", f"教育号发布成功：《{v.title[:30]}》({aid_or_err})", level="OK", account=nick, day_iso=day_iso)
                     with _LOCK:
-                        if nick in _BOARD_RUNNING:
+                        if nick in _BOARD_RUNNING and not stop_ev.is_set():
                             _BOARD_RUNNING[nick]["detail"] = f"已发布 {ok_n}/{total} 条…"
                     invalidate_cache()
                     _notify_mutated()
@@ -2829,18 +2891,22 @@ def _spawn_edu_release(st, rec, nick: str, edu_vs: list, day_iso: str, *, deps: 
                 max_workers=2,
                 on_one=_on_one,
                 log=_log,
+                stopped=stop_ev.is_set,
                 st=st,
             )
-            if ok_n == 0 and first_err:
+            if stop_ev.is_set():
+                err_s = f"已手动停止（已发 {ok_n} 条，其余未发）"
+            elif ok_n == 0 and first_err:
                 err_s = first_err
             aplog.write(
                 "组长看板",
-                f"教育号「{nick}」本批自动发布结束：成功 {ok_n} 条" + (f"，失败 {fail_n} 条（{first_err[:60]}）" if fail_n else ""),
-                level=("OK" if ok_n > 0 and fail_n == 0 else "WARN"),
+                (f"教育号「{nick}」已手动停止：已发 {ok_n} 条" if stop_ev.is_set()
+                 else f"教育号「{nick}」本批自动发布结束：成功 {ok_n} 条" + (f"，失败 {fail_n} 条（{first_err[:60]}）" if fail_n else "")),
+                level=("OK" if ok_n > 0 and fail_n == 0 and not stop_ev.is_set() else "WARN"),
                 account=nick,
                 day_iso=day_iso,
             )
-            if ok_n > 0:
+            if ok_n > 0 and not stop_ev.is_set():
                 try:
                     wecom_sheet.schedule_auto_fill(st, rec, day_iso)
                 except Exception:
@@ -2850,7 +2916,14 @@ def _spawn_edu_release(st, rec, nick: str, edu_vs: list, day_iso: str, *, deps: 
             aplog.write("组长看板", f"教育号「{nick}」自动发布异常：{e}", level="ERROR", account=nick, day_iso=day_iso)
         finally:
             with _LOCK:
+                if _BOARD_STOP_EVENTS.get(nick) is stop_ev:
+                    _BOARD_STOP_EVENTS.pop(nick, None)
                 _BOARD_RUNNING.pop(nick, None)
+                if stop_ev.is_set():
+                    _BOARD_LAST_RESULT[nick] = {
+                        "day_iso": day_iso, "time": bj_now().strftime("%H:%M"),
+                        "note": f"已手动急停（已发 {ok_n} 条）", "tone": "warn",
+                    }
             invalidate_cache()
             rep = {
                 "published_count": ok_n,
@@ -2869,8 +2942,10 @@ def _spawn_edu_release(st, rec, nick: str, edu_vs: list, day_iso: str, *, deps: 
 
 def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
     from . import autopilot as AP
+    stop_ev = threading.Event()
     with _LOCK:
         _BOARD_LAST_RESULT.pop(nick, None)
+        _BOARD_STOP_EVENTS[nick] = stop_ev
         _BOARD_RUNNING[nick] = {"stage": "发布中", "detail": f"组长放行，正在发布 {len(ready_vs)} 条…", "started_at": time.time()}
     _emit_release_event("start", nick, {"count": len(ready_vs), "day_iso": day_iso})
 
@@ -2880,7 +2955,7 @@ def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
         try:
             def _on_prog(msg: str):
                 with _LOCK:
-                    if nick in _BOARD_RUNNING:
+                    if nick in _BOARD_RUNNING and not stop_ev.is_set():
                         _BOARD_RUNNING[nick]["detail"] = str(msg or "")[:60]
 
             rep = AP.run(
@@ -2889,6 +2964,7 @@ def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
                 accounts=[nick],
                 explicit_videos=ready_vs,
                 on_progress=_on_prog,
+                stopped=stop_ev.is_set,
             )
         except Exception as e:
             err_s = str(e)
@@ -2896,7 +2972,10 @@ def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
         finally:
             note_s = ""
             note_tone = "warn"
-            if err_s:
+            if stop_ev.is_set():
+                pub_c = int((rep or {}).get("published_count") or 0) if isinstance(rep, dict) else 0
+                note_s = f"已手动急停（已发 {pub_c} 条）"
+            elif err_s:
                 note_s = f"上次放行出错：{err_s[:80]}"
                 note_tone = "bad"
             elif isinstance(rep, dict) and int(rep.get("published_count") or 0) == 0:
@@ -2920,6 +2999,8 @@ def _spawn_direct_release(st, rec, nick: str, ready_vs: list, day_iso: str):
                     uniq = list(dict.fromkeys(reasons))
                     note_s = "上次放行未发出：" + " / ".join(uniq[:2])[:90]
             with _LOCK:
+                if _BOARD_STOP_EVENTS.get(nick) is stop_ev:
+                    _BOARD_STOP_EVENTS.pop(nick, None)
                 _BOARD_RUNNING.pop(nick, None)
                 if note_s:
                     _BOARD_LAST_RESULT[nick] = {
@@ -5131,6 +5212,7 @@ function renderCorkboard(){
         <div class="n-prog" style="flex:1"><i style="width:${pct}%"></i></div>
         <span style="font:700 11px Consolas,monospace;color:#2d6cdf">${a.sent}/${a.rule||'不限'}</span>
       </div>
+      <div class="n-foot"><button class="btn-sm btn-danger" onclick="stopRelease('${esc(a.nick)}')">⏹ 紧急停止</button></div>
     </div>`;
   });
   c3Cards.push(`<div class="dropzone" id="corkDrop" ondragover="onCorkDragOver(event)" ondragleave="onCorkDragLeave(event)" ondrop="onCorkDrop(event)">
@@ -5337,7 +5419,8 @@ function renderFilmstrip(){
       // 构建胶片格内容
       let filmInner = '';
       if(a.state === 'running'){
-        filmInner = `<div class="film-msg"><strong style="color:#93c5fd;font-size:14px">✈ ${esc(a.badge)}</strong><span>${esc(a.detail)}</span></div>`;
+        const stopBtn = !isMember ? `<button class="btn-sm btn-danger" style="margin-top:6px" onclick="stopRelease('${esc(a.nick)}')">⏹ 紧急停止发布</button>` : '';
+        filmInner = `<div class="film-msg"><strong style="color:#93c5fd;font-size:14px">✈ ${esc(a.badge)}</strong><span>${esc(a.detail)}</span>${stopBtn}</div>`;
       } else if(a.state === 'checking' && a.check_progress){
         const cp = a.check_progress;
         const pills = (cp.steps||[]).map(s=>{
@@ -5685,6 +5768,18 @@ async function releaseAccount(nick, cnt, unchecked){
   const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'release_account',nick,day_iso:STATE?.day_iso})});
   if(!j.ok){toast(j.err||'启动失败'); return;}
   toast(j.msg||'已开始发布'); await loadState(false);
+}
+async function stopRelease(nick){
+  const ok = await ask({
+    title:`紧急停止 · ${nick}`,
+    head:`立刻停止「${nick}」的自动发布？`,
+    text:`当前正在上传的这一条收尾后会马上停下，后面还没发的视频不再发出。`,
+    yes:'立刻停止', no:'继续发', danger:true
+  });
+  if(!ok) return;
+  const j = await api('/board/api/action',{method:'POST',body:JSON.stringify({action:'stop_release',nick,day_iso:STATE?.day_iso})});
+  if(!j.ok){toast(j.err||'停止失败'); return;}
+  toast(j.msg||'已发送急停指令'); await loadState(false);
 }
 
 /* 预览弹窗 */
