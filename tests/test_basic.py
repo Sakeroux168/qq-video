@@ -5271,7 +5271,7 @@ def test_misfire_edu(tmp: Path):
         _wait(app, lambda: not (w.cover_worker and w.cover_worker.isRunning()))
         asks = []
 
-        def rec_ask(title, text, yes, no, default_no=False, head="", danger=False):
+        def rec_ask(title, text, yes, no, default_no=False, head="", danger=False, **_kw):
             asks.append({"title": title, "text": text, "yes": yes, "default_no": default_no, "head": head, "danger": danger})
             return False
         w._ask = rec_ask

@@ -2679,12 +2679,25 @@ class ApiTab(QWidget):
             k = pkey(r["path"])
             outcome = str(res.get("outcome") or "")
             if outcome == "found_on":
-                self.rec.resolve_found(
-                    r["id"],
-                    str(res.get("pub_time") or ""),
-                    str(res.get("aid") or ""),
-                    str(res.get("vid") or ""),
-                )
+                if hasattr(self.rec, "resolve_snapshot"):
+                    changed = self.rec.resolve_snapshot(
+                        int(r["id"]),
+                        str(r.get("status") or ""),
+                        int(r.get("sync_rev") or 0),
+                        True,
+                        str(res.get("pub_time") or ""),
+                        str(res.get("aid") or ""),
+                        str(res.get("vid") or ""),
+                    )
+                    if not changed:
+                        continue
+                else:
+                    self.rec.resolve_found(
+                        r["id"],
+                        str(res.get("pub_time") or ""),
+                        str(res.get("aid") or ""),
+                        str(res.get("vid") or ""),
+                    )
                 self._unsure_hint.pop(k, None)
                 found += 1
                 path = str(r.get("path") or "")
@@ -2720,6 +2733,7 @@ class ApiTab(QWidget):
                 tried = max(
                     str(r.get("note") or "").count(unsure.AUTO_RETRY_TAG),
                     self._unsure_retries.get(k, 0),
+                    int(r.get("retry_count") or 0),
                 )
                 age_m = unsure.elapsed_min(r, now)
                 can_auto = (
@@ -2729,10 +2743,19 @@ class ApiTab(QWidget):
                     and bool(path and os.path.isfile(path))
                 )
                 if can_auto:
-                    try:
-                        self.rec.resolve_unsure(path, sent=False, note_tag=unsure.AUTO_RETRY_TAG)
-                    except TypeError:
-                        self.rec.resolve_unsure(path, sent=False)
+                    if hasattr(self.rec, "resolve_snapshot"):
+                        if not self.rec.resolve_snapshot(
+                            int(r["id"]),
+                            str(r.get("status") or ""),
+                            int(r.get("sync_rev") or 0),
+                            False,
+                        ):
+                            continue
+                    else:
+                        try:
+                            self.rec.resolve_unsure(path, sent=False, note_tag=unsure.AUTO_RETRY_TAG)
+                        except TypeError:
+                            self.rec.resolve_unsure(path, sent=False)
                     self._unsure_retries[k] = tried + 1
                     self._unsure_hint.pop(k, None)
                     requeued += 1
