@@ -1,0 +1,9 @@
+/target/
+/config.json
+/worker.json
+/worker_config.json
+*.log
+__pycache__/
+*.exe
+*.bak
+*.result.json
