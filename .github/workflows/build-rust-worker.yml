@@ -1,0 +1,53 @@
+name: Build Rust worker
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'worker_rs/**'
+      - '.github/workflows/build-rust-worker.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      CARGO_TARGET_DIR: ${{ github.workspace }}/worker_rs/target
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust for Windows x64
+        shell: pwsh
+        run: rustup toolchain install stable --profile minimal --target $env:TARGET
+
+      - name: Build locked Release binary
+        working-directory: worker_rs
+        shell: pwsh
+        run: cargo +stable build --release --locked --target $env:TARGET --bin worker_rs
+
+      - name: Stage executable and SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/worker_rs.exe"
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item -LiteralPath $exe -Destination dist/worker_rs.exe
+          $sha = (Get-FileHash -LiteralPath dist/worker_rs.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  worker_rs.exe" | Set-Content -LiteralPath dist/worker_rs.exe.sha256 -Encoding ascii
+          "SHA-256 of worker_rs.exe" >> $env:GITHUB_STEP_SUMMARY
+          $sha >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload Windows executable and checksum
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: worker_rs-windows-x64-msvc-${{ github.sha }}
+          path: |
+            dist/worker_rs.exe
+            dist/worker_rs.exe.sha256
+          if-no-files-found: error
